@@ -659,6 +659,22 @@ static int pick_account(const char *clientModel, ClaudeAcct **cap, char **modelO
     return 0;
 }
 
+// earliest future cooldown among usable accounts; 0 if none
+static long earliest_cd_ms(void) {
+    JVal *accs = g_pool ? pool_accounts(g_pool) : NULL;
+    if (!accs) return 0;
+    long now = now_ms(), best = 0;
+    for (size_t i = 0; i < accs->len; i++) {
+        JVal *a = accs->items[i];
+        const char *st = jstr(jget(a, "status"));
+        if (st && !strcmp(st, "expired")) continue;
+        if (!acctj_session_key(a) || !*acctj_session_key(a)) continue;
+        long cd = acctj_cd(a);
+        if (cd > now && (!best || cd < best)) best = cd;
+    }
+    return best;
+}
+
 // ---------- /v1/messages ----------
 // build exhaustion note: only cdSrc=="429" counts as actually burned on quota;
 // "error" cooldowns are transient retries and reported separately.
@@ -817,15 +833,24 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     int sentHeaders = 0;
     if (stream) { sse_headers(c); sentHeaders = 1; stream_message_start(&r); }
 
-    // rotation loop
-    int attempts = 0, maxAttempts = 8;
+    // rotation loop: hold the request across cooldowns instead of erroring;
+    // only fail if nothing recovers within the deadline
+    int attempts = 0, maxAttempts = 16;
+    long deadline = now_ms() + 300000;   // 5 min max hold
     int last429 = 0;
     char lastErr[512] = "all accounts exhausted";
     int done = 0, failedMidStream = 0;
 
-    while (attempts < maxAttempts && !done) {
+    while (attempts < maxAttempts && !done && now_ms() < deadline) {
         ClaudeAcct *ca = NULL; char *upModel = NULL; int think = 0;
-        if (!pick_account(model, &ca, &upModel, &think)) break;
+        if (!pick_account(model, &ca, &upModel, &think)) {
+            long cd = earliest_cd_ms();
+            long remain = deadline - now_ms();
+            if (!cd || cd - now_ms() > remain) break;
+            long wait = cd - now_ms();
+            for (long s = 0; s < wait; s += 500) usleep(500000);
+            continue;
+        }
         attempts++;
         r.acct = ca;
         char err[512] = {0};
