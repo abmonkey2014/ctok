@@ -24,6 +24,7 @@ struct ClaudeAcct {
     int paprika_set;      // 0 unknown, 1 off, 2 on
     char anonId[40];      // per-account anthropic-anonymous-id
     char deviceId[40];    // per-account anthropic-device-id
+    pthread_mutex_t mu;   // guards j, paprika_set, warmed
 };
 
 static long now_ms(void) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); return ts.tv_sec * 1000L + ts.tv_nsec / 1000000; }
@@ -81,6 +82,7 @@ static void seed_uuid(const char *seed, char out[40]) {
 // ---------- accessors over the account JSON ----------
 ClaudeAcct *acct_new(JVal *acctJson) {
     ClaudeAcct *a = calloc(1, sizeof *a);
+    pthread_mutex_init(&a->mu, NULL);
     a->j = acctJson;
     const char *id = jstr(jget(acctJson, "id"));
     const char *em = jstr(jget(acctJson, "email"));
@@ -127,16 +129,18 @@ ClaudeAcct *acct_new(JVal *acctJson) {
     }
     return a;
 }
-void acct_free(ClaudeAcct *a) { if (a) { free(a->jar); free(a); } }
+void acct_free(ClaudeAcct *a) { if (a) { pthread_mutex_destroy(&a->mu); free(a->jar); free(a); } }
+void acct_lock(ClaudeAcct *a) { pthread_mutex_lock(&a->mu); }
+void acct_unlock(ClaudeAcct *a) { pthread_mutex_unlock(&a->mu); }
 JVal *acct_json(ClaudeAcct *a) { return a->j; }
 const char *acct_email(ClaudeAcct *a) { const char *s = jstr(jget(a->j, "email")); return s ? s : ""; }
 const char *acct_name(ClaudeAcct *a) { const char *s = jstr(jget(a->j, "name")); return s ? s : acct_email(a); }
 const char *acct_id(ClaudeAcct *a) { const char *s = jstr(jget(a->j, "id")); return s ? s : ""; }
 const char *acct_session_key(ClaudeAcct *a) { const char *s = jstr(jget(a->j, "sessionKey")); return s ? s : ""; }
 long acct_cd(ClaudeAcct *a) { return jnum(jget(a->j, "cd"), 0); }
-void acct_set_cd(ClaudeAcct *a, long ms) { jobj_set(a->j, "cd", jnum_new((double)ms)); }
+void acct_set_cd(ClaudeAcct *a, long ms) { pthread_mutex_lock(&a->mu); jobj_set(a->j, "cd", jnum_new((double)ms)); pthread_mutex_unlock(&a->mu); }
 const char *acct_status(ClaudeAcct *a) { const char *s = jstr(jget(a->j, "status")); return s ? s : ""; }
-void acct_set_status(ClaudeAcct *a, const char *s) { jobj_set(a->j, "status", jstr_new(s)); }
+void acct_set_status(ClaudeAcct *a, const char *s) { pthread_mutex_lock(&a->mu); jobj_set(a->j, "status", jstr_new(s)); pthread_mutex_unlock(&a->mu); }
 static const char *acct_org(ClaudeAcct *a) { const char *s = jstr(jget(a->j, "org")); return s ? s : ""; }
 static const char *acct_plan(ClaudeAcct *a) { const char *s = jstr(jget(a->j, "plan")); return s ? s : ""; }
 
@@ -397,27 +401,30 @@ static int get_user_info(ClaudeAcct *a, char *err, size_t errlen) {
         // keep freshest email
         jobj_set(a->j, "email", jstr_new(email));
     }
-    acct_set_status(a, "active");
+    jobj_set(a->j, "status", jstr_new("active"));
     jobj_set(a->j, "lastInfo", jnum_new((double)now_ms()));
     jfree(j);
     return 0;
 }
 
 int acct_ready_upstream(ClaudeAcct *a, char *err, size_t errlen) {
+    pthread_mutex_lock(&a->mu);
     // warmup persists across restarts: skip /new if warmed within 30 min
     if (!a->warmed) {
         long warmAt = jnum(jget(a->j, "warmAt"), 0);
         if (warmAt && now_ms() - warmAt < 30 * 60000) a->warmed = 1;
     }
     if (!a->warmed) {
-        if (warmup(a, err, errlen)) { acct_set_status(a, "error"); return -1; }
+        if (warmup(a, err, errlen)) { jobj_set(a->j, "status", jstr_new("error")); pthread_mutex_unlock(&a->mu); return -1; }
     }
     const char *org = acct_org(a);
     long modelsAt = jnum(jget(a->j, "modelsAt"), 0);
+    int rc = 0;
     if (!org[0] || now_ms() - modelsAt > 10 * 60000) {
-        if (get_user_info(a, err, errlen)) return -1;
+        if (get_user_info(a, err, errlen)) rc = -1;
     }
-    return 0;
+    pthread_mutex_unlock(&a->mu);
+    return rc;
 }
 
 static int update_paprika(ClaudeAcct *a, int think, char *err, size_t errlen) {
@@ -509,7 +516,7 @@ static char *completion_body(const char *model, const char *promptText,
     return js;
 }
 
-typedef struct { ClaudeAcct *a; char *conv; } DelArg;
+typedef struct { ClaudeAcct *a; char org[80]; char *conv; } DelArg;
 static void *del_thread(void *p) {
     DelArg *d = p;
     JVal *body = jobj_new();
@@ -517,25 +524,36 @@ static void *del_thread(void *p) {
     char *js = jdump(body); jfree(body);
     char url[512], ref[600];
     snprintf(ref, sizeof ref, "/chat/%s", d->conv);
-    snprintf(url, sizeof url, BASE "/api/organizations/%s/chat_conversations/%s", acct_org(d->a), d->conv);
+    snprintf(url, sizeof url, BASE "/api/organizations/%s/chat_conversations/%s", d->org, d->conv);
     char err[128]; char *resp = NULL; size_t rl = 0;
     claude_req_body(d->a, "DELETE", url, js, strlen(js), ref, &resp, &rl, err, sizeof err);
     free(resp); free(js); free(d->conv); free(d);
     return NULL;
 }
 
-void acct_delete_conv(ClaudeAcct *a, const char *convId) {
-    if (!convId || !*convId || !acct_org(a)[0]) return;
+static void spawn_delete(ClaudeAcct *a, const char *convId) {
+    // caller must hold a->mu; org is copied so the thread never touches j
     DelArg *d = malloc(sizeof *d);
     d->a = a; d->conv = strdup(convId);
+    snprintf(d->org, sizeof d->org, "%s", acct_org(a));
     pthread_t t;
     if (pthread_create(&t, NULL, del_thread, d) == 0) pthread_detach(t);
     else { free(d->conv); free(d); }
 }
 
+void acct_delete_conv(ClaudeAcct *a, const char *convId) {
+    if (!convId || !*convId) return;
+    pthread_mutex_lock(&a->mu);
+    if (acct_org(a)[0]) spawn_delete(a, convId);
+    pthread_mutex_unlock(&a->mu);
+}
+
 int acct_complete(ClaudeAcct *a, const char *model, int think, const char *promptText,
                   JVal *opts, ClaudeCB *cb, char *err, size_t errlen, long *http_status) {
+    pthread_mutex_lock(&a->mu);
+    char org[80]; snprintf(org, sizeof org, "%s", acct_org(a));
     char *conv = create_conversation(a, model, think, err, errlen);
+    pthread_mutex_unlock(&a->mu);
     if (!conv) return -1;
     double temp = 0, topp = 0; int has_temp = 0, has_topp = 0;
     JVal *stopSeqs = NULL;
@@ -549,7 +567,7 @@ int acct_complete(ClaudeAcct *a, const char *model, int think, const char *promp
     char url[512];
     char ref[600];
     snprintf(ref, sizeof ref, "/chat/%s", conv);
-    snprintf(url, sizeof url, BASE "/api/organizations/%s/chat_conversations/%s/completion", acct_org(a), conv);
+    snprintf(url, sizeof url, BASE "/api/organizations/%s/chat_conversations/%s/completion", org, conv);
     long st = claude_req(a, "POST", url, body, strlen(body), ref, 1, cb, err, errlen);
     free(body);
     if (http_status) *http_status = st;
@@ -572,7 +590,15 @@ static void strip_date(char *s) {
 }
 static int model_thinking(JVal *m) { return jbool(jget(m, "thinking"), 0); }
 
+static char *acct_pick_model_locked(ClaudeAcct *a, const char *clientModel, int *think);
 char *acct_pick_model(ClaudeAcct *a, const char *clientModel, int *think) {
+    pthread_mutex_lock(&a->mu);
+    char *out = acct_pick_model_locked(a, clientModel, think);
+    pthread_mutex_unlock(&a->mu);
+    return out;
+}
+
+static char *acct_pick_model_locked(ClaudeAcct *a, const char *clientModel, int *think) {
     JVal *models = jget(a->j, "models");
     if (!models || models->t != J_ARR || !models->len) return NULL;
     const char *plan = acct_plan(a);

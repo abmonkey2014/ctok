@@ -25,7 +25,16 @@ static size_t g_naccts;
 static int g_rr;
 
 void proxy_set_pool(JVal *pool) { g_pool = pool; }
-void proxy_save_pool(void) { pool_save_current(g_pool); }
+void proxy_save_pool(void) {
+    // hold every account lock so jdump can't race a mutation
+    pthread_mutex_lock(&g_mu);
+    ClaudeAcct **snap = g_accts;
+    size_t nn = g_naccts;
+    pthread_mutex_unlock(&g_mu);
+    if (snap) for (size_t i = 0; i < nn; i++) if (snap[i]) acct_lock(snap[i]);
+    pool_save_current(g_pool);
+    if (snap) for (size_t i = 0; i < nn; i++) if (snap[i]) acct_unlock(snap[i]);
+}
 
 static long now_ms(void) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); return ts.tv_sec * 1000L + ts.tv_nsec / 1000000; }
 
@@ -637,16 +646,25 @@ static int pick_account(const char *clientModel, ClaudeAcct **cap, char **modelO
     for (size_t k = 0; k < n; k++) {
         size_t idx = (size_t)((start + (int)k) % (int)n);
         JVal *aj = accs->items[idx];
-        if (acctj_cd(aj) > now_ms()) continue;
-        const char *st = jstr(jget(aj, "status"));
-        if (st && !strcmp(st, "expired")) continue;
-        if (!acctj_session_key(aj) || !*acctj_session_key(aj)) continue;
         ClaudeAcct *ca = acct_for(idx, aj);
+        int skip = 0;
+        acct_lock(ca);
+        if (acct_cd(ca) > now_ms()) skip = 1;
+        const char *st = acct_status(ca);
+        if (st && !strcmp(st, "expired")) skip = 1;
+        const char *sk = acct_session_key(ca);
+        if (!sk || !*sk) skip = 1;
+        acct_unlock(ca);
+        if (skip) continue;
         char err[256] = {0};
         if (acct_ready_upstream(ca, err, sizeof err)) {
-            fprintf(stderr, "[ctok] %s warmup failed: %s\n", acct_email(ca), err);
+            char em[256]; acct_lock(ca); snprintf(em, sizeof em, "%s", acct_email(ca)); acct_unlock(ca);
+            fprintf(stderr, "[ctok] %s warmup failed: %s\n", em, err);
             if (strstr(err, "account_session_invalid")) acct_set_status(ca, "expired");
-            else { acct_set_status(ca, "error"); acct_set_cd(ca, now_ms() + 120000); jobj_set(acct_json(ca), "cdSrc", jstr_new("error")); }
+            else {
+                acct_set_status(ca, "error"); acct_set_cd(ca, now_ms() + 120000);
+                acct_lock(ca); jobj_set(acct_json(ca), "cdSrc", jstr_new("error")); acct_unlock(ca);
+            }
             proxy_save_pool();
             continue;
         }
@@ -665,11 +683,14 @@ static long earliest_cd_ms(void) {
     if (!accs) return 0;
     long now = now_ms(), best = 0;
     for (size_t i = 0; i < accs->len; i++) {
-        JVal *a = accs->items[i];
-        const char *st = jstr(jget(a, "status"));
-        if (st && !strcmp(st, "expired")) continue;
-        if (!acctj_session_key(a) || !*acctj_session_key(a)) continue;
-        long cd = acctj_cd(a);
+        ClaudeAcct *ca = acct_for(i, accs->items[i]);
+        acct_lock(ca);
+        const char *st = acct_status(ca);
+        int expired = st && !strcmp(st, "expired");
+        const char *sk = acct_session_key(ca);
+        int usable = !expired && sk && *sk;
+        long cd = usable ? acct_cd(ca) : 0;
+        acct_unlock(ca);
         if (cd > now && (!best || cd < best)) best = cd;
     }
     return best;
@@ -682,28 +703,31 @@ static void cooldown_note(char *buf, size_t n) {
     JVal *accs = g_pool ? pool_accounts(g_pool) : NULL;
     long now = now_ms();
     long bestQ = 0, bestE = 0;
-    const char *qem = NULL, *eem = NULL;
+    char qem[256] = "", eem[256] = "";
     int total = 0, burned = 0, erring = 0;
     if (accs) {
         for (size_t i = 0; i < accs->len; i++) {
-            JVal *a = accs->items[i];
-            const char *st = jstr(jget(a, "status"));
-            if (st && !strcmp(st, "expired")) continue;
+            ClaudeAcct *ca = acct_for(i, accs->items[i]);
+            char em[256] = "", src[32] = "", st[32] = "";
+            long cd = 0;
+            acct_lock(ca);
+            snprintf(st, sizeof st, "%s", acct_status(ca));
+            snprintf(em, sizeof em, "%s", acct_email(ca));
+            cd = acct_cd(ca);
+            JVal *sj = jget(acct_json(ca), "cdSrc");
+            const char *ss = jstr(sj); if (ss) snprintf(src, sizeof src, "%s", ss);
+            acct_unlock(ca);
+            if (!strcmp(st, "expired")) continue;
             total++;
-            long cd = acctj_cd(a);
             if (cd <= now) continue;
-            const char *src = jstr(jget(a, "cdSrc"));
-            const char *em = jstr(jget(a, "email"));
-            if (!em || !*em) em = NULL;
             // legacy cds have no cdSrc: status=="error" => transient, else quota
-            int isErr = src && *src ? !strcmp(src, "error")
-                                    : (st && !strcmp(st, "error"));
+            int isErr = *src ? !strcmp(src, "error") : !strcmp(st, "error");
             if (isErr) {
                 erring++;
-                if (!bestE || cd < bestE) { bestE = cd; eem = em; }
+                if (!bestE || cd < bestE) { bestE = cd; snprintf(eem, sizeof eem, "%s", em); }
             } else {
                 burned++;
-                if (!bestQ || cd < bestQ) { bestQ = cd; qem = em; }
+                if (!bestQ || cd < bestQ) { bestQ = cd; snprintf(qem, sizeof qem, "%s", em); }
             }
         }
     }
@@ -712,10 +736,10 @@ static void cooldown_note(char *buf, size_t n) {
     if (bestE) { time_t t = bestE / 1000; struct tm tmv; localtime_r(&t, &tmv); strftime(te, sizeof te, "%I:%M %p", &tmv); }
     if (bestQ)
         snprintf(buf, n, "burned %d of %d account(s) on quota — first back: %s at %s%s",
-                 burned, total, qem ? qem : "?", tq, erring ? " (+erroring accounts retrying)" : "");
+                 burned, total, *qem ? qem : "?", tq, erring ? " (+erroring accounts retrying)" : "");
     else if (bestE)
         snprintf(buf, n, "%d of %d account(s) erroring — first retry: %s at %s",
-                 erring, total, eem ? eem : "?", te);
+                 erring, total, *eem ? eem : "?", te);
     else
         snprintf(buf, n, "all %d account(s) exhausted", total);
 }
@@ -858,7 +882,11 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
         if (wantThink) think = 1;
         int rc = try_complete(&r, ca, upModel, think, promptText, opts, err, sizeof err);
         free(upModel);
-        if (rc == 0) { acct_set_status(ca, "active"); jobj_set(acct_json(ca), "cdSrc", jstr_new("")); done = 1; break; }
+        if (rc == 0) {
+            acct_set_status(ca, "active");
+            acct_lock(ca); jobj_set(acct_json(ca), "cdSrc", jstr_new("")); acct_unlock(ca);
+            done = 1; break;
+        }
         if (rc == -3) {
             if (r.upErrFlag) {
                 // upstream sent an error event mid-stream: retryable if nothing emitted
@@ -873,15 +901,22 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             // cooldown: use resets_at if seen, else 1h
             long cd = r.maxResetMs > now_ms() ? r.maxResetMs : now_ms() + 3600L * 1000;
             acct_set_cd(ca, cd);
-            jobj_set(acct_json(ca), "cdSrc", jstr_new("429"));
+            acct_lock(ca); jobj_set(acct_json(ca), "cdSrc", jstr_new("429")); acct_unlock(ca);
             proxy_save_pool();
+            char em[256]; acct_lock(ca); snprintf(em, sizeof em, "%s", acct_email(ca)); acct_unlock(ca);
+            fprintf(stderr, "[ctok] %s rate limited (429), cd until %ld\n", em, cd);
             snprintf(lastErr, sizeof lastErr, "rate limited (429)");
             if (r.emitted) { failedMidStream = 1; break; }
             continue;
         }
         // other failure
+        char em[256]; acct_lock(ca); snprintf(em, sizeof em, "%s", acct_email(ca)); acct_unlock(ca);
+        fprintf(stderr, "[ctok] %s attempt failed rc=%d: %s\n", em, rc, err[0] ? err : "(no detail)");
         if (strstr(err, "account_session_invalid")) acct_set_status(ca, "expired");
-        else if (rc == -1 && !r.emitted) { acct_set_status(ca, "error"); acct_set_cd(ca, now_ms() + 120000); jobj_set(acct_json(ca), "cdSrc", jstr_new("error")); }
+        else if (rc == -1 && !r.emitted) {
+            acct_set_status(ca, "error"); acct_set_cd(ca, now_ms() + 120000);
+            acct_lock(ca); jobj_set(acct_json(ca), "cdSrc", jstr_new("error")); acct_unlock(ca);
+        }
         proxy_save_pool();
         snprintf(lastErr, sizeof lastErr, "%s", err[0] ? err : "upstream error");
         if (r.emitted) { failedMidStream = 1; break; }
@@ -1023,25 +1058,30 @@ static void handle_models(Client *c) {
         JVal *accs = pool_accounts(g_pool);
         for (size_t i = 0; i < accs->len; i++) {
             JVal *aj = accs->items[i];
-            if (acctj_cd(aj) > now_ms()) continue;
-            const char *st = jstr(jget(aj, "status"));
-            if (st && !strcmp(st, "expired")) continue;
-            JVal *models = jget(aj, "models");
-            if (!models || models->t != J_ARR) continue;
-            for (size_t k = 0; k < models->len; k++) {
-                const char *mid = jstr(jget(models->items[k], "id"));
-                if (!mid || !*mid) continue;
-                int dup = 0;
-                for (size_t s = 0; s < seen->len; s++) if (!strcmp(jstr(seen->items[s]), mid)) dup = 1;
-                if (dup) continue;
-                jarr_push(seen, jstr_new(mid));
-                JVal *mo = jobj_new();
-                jobj_set(mo, "id", jstr_new(mid));
-                jobj_set(mo, "type", jstr_new("model"));
-                jobj_set(mo, "display_name", jstr_new(mid));
-                jobj_set(mo, "created_at", jstr_new("2025-01-01T00:00:00Z"));
-                jarr_push(data, mo);
+            ClaudeAcct *ca = acct_for(i, aj);
+            acct_lock(ca);
+            int skip = acct_cd(ca) > now_ms();
+            const char *st = acct_status(ca);
+            if (st && !strcmp(st, "expired")) skip = 1;
+            JVal *models = skip ? NULL : jget(acct_json(ca), "models");
+            if (models && models->t == J_ARR) {
+                // copy ids while locked; models array can be replaced by get_user_info
+                for (size_t k = 0; k < models->len; k++) {
+                    const char *mid = jstr(jget(models->items[k], "id"));
+                    if (!mid || !*mid) continue;
+                    int dup = 0;
+                    for (size_t s = 0; s < seen->len; s++) if (!strcmp(jstr(seen->items[s]), mid)) dup = 1;
+                    if (dup) continue;
+                    jarr_push(seen, jstr_new(mid));
+                    JVal *mo = jobj_new();
+                    jobj_set(mo, "id", jstr_new(mid));
+                    jobj_set(mo, "type", jstr_new("model"));
+                    jobj_set(mo, "display_name", jstr_new(mid));
+                    jobj_set(mo, "created_at", jstr_new("2025-01-01T00:00:00Z"));
+                    jarr_push(data, mo);
+                }
             }
+            acct_unlock(ca);
         }
     }
     if (!data->len) {

@@ -8,6 +8,9 @@ typedef struct ClaudeAcct ClaudeAcct;
 // Wraps a pool account JSON node (borrowed; pool must outlive acct).
 ClaudeAcct *acct_new(JVal *acctJson);
 void acct_free(ClaudeAcct *a);
+// per-account lock: required around direct acct_json()/jget reads and writes
+void acct_lock(ClaudeAcct *a);
+void acct_unlock(ClaudeAcct *a);
 JVal *acct_json(ClaudeAcct *a);
 const char *acct_email(ClaudeAcct *a);
 const char *acct_name(ClaudeAcct *a);
