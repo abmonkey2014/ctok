@@ -1,0 +1,47 @@
+// Tagged tool-call protocol: claude.ai web only emits text, so tools are
+// negotiated through a strict XML-like tag DSL parsed server-side.
+//
+// Model contract:
+//   <think>...</think>
+//   <tool_calls>[{"name":"Read","arguments":{...}}]</tool_calls>
+//   <final_answer>...</final_answer>
+#ifndef TAGGED_H
+#define TAGGED_H
+#include "json.h"
+
+// Build the upstream prompt for a request that includes tools.
+// normMsgs: JVal array of {"role","content","tool_calls":[{id,name,arguments}],"tool_call_id"}
+// tools: raw Anthropic/OpenAI tools array (may be OpenAI {type:function,function:{...}} or direct)
+// toolChoice: raw JSON (string or object) or NULL
+// Returns malloc'd prompt text.
+char *tagged_build_prompt(JVal *normMsgs, JVal *tools, JVal *toolChoice);
+
+// Build the plain (no-tools) prompt: concatenated sanitized contents.
+char *plain_build_prompt(JVal *normMsgs);
+
+// Sanitize client boilerplate out of a system prompt (Claude Code / Codex preamble).
+char *sanitize_system(const char *s);
+
+typedef enum { TE_MSG_START, TE_BLOCK_START, TE_BLOCK_DELTA, TE_BLOCK_END, TE_TOOL_CALL } TEType;
+typedef struct {
+    TEType type;
+    int block;          // TE_BLOCK_*: 0=text 1=thinking
+    char *text;         // delta text (owned by event; freed after callback)
+    char *name;         // TE_TOOL_CALL
+    char *argsJson;     // TE_TOOL_CALL: compact JSON arguments object
+} TaggedEvent;
+
+typedef struct TaggedParser TaggedParser;
+TaggedParser *tp_new(void);
+void tp_free(TaggedParser *p);
+// Feed a chunk of upstream display text. cb invoked per event; cb returns nonzero to abort.
+// Event fields are valid only during the callback.
+int tp_feed(TaggedParser *p, const char *chunk, size_t n,
+            int (*cb)(const TaggedEvent *, void *), void *ctx);
+int tp_finish(TaggedParser *p, int (*cb)(const TaggedEvent *, void *), void *ctx);
+
+// Non-streaming tolerant parse of a complete model response.
+// Returns JVal object: {"thinking","tool_calls":[{name,arguments}...],"final_answer","has_final"}
+JVal *tp_parse_tolerant(const char *text);
+
+#endif

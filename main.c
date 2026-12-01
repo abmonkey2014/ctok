@@ -1,0 +1,415 @@
+// ctok — Claude account pool CLI + local Anthropic-compatible proxy.
+//
+//   ctok import <file.tok>   import addon-exported encrypted token bundle
+//   ctok list                show pooled accounts
+//   ctok unlock / lock       manage the cached pool key
+//   ctok serve [--port N] [--daemon]   run the local proxy
+//   ctok setup               create profile + claude wrapper, offer PATH replace
+//   ctok uninstall           restore original claude, remove wrapper
+//   ctok status              pool + proxy status
+#include "json.h"
+#include "tok.h"
+#include "pool.h"
+#include "claude.h"
+#include "proxy.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <mach-o/dyld.h>
+#include <time.h>
+
+static int ensure_unlocked(void) {
+    if (pool_is_unlocked()) return 0;
+    char *pp = pool_file(POOL_TOK);
+    int exists = access(pp, R_OK) == 0;
+    free(pp);
+    if (!exists) {
+        fprintf(stderr, "No pool yet. Run: ctok import <file.tok>\n");
+        return -1;
+    }
+    char *pass = prompt_pass("Pool passphrase: ");
+    if (!pass) { fprintf(stderr, "cancelled\n"); return -1; }
+    char err[256];
+    int rc = pool_unlock(pass, err, sizeof err);
+    memset(pass, 0, strlen(pass)); free(pass);
+    if (rc) { fprintf(stderr, "%s\n", err); return -1; }
+    return 0;
+}
+
+static JVal *load_pool_or_err(void) {
+    if (ensure_unlocked()) return NULL;
+    char err[256];
+    JVal *p = pool_load_cached(err, sizeof err);
+    if (!p) fprintf(stderr, "%s\n", err);
+    return p;
+}
+
+static void print_accounts(JVal *pool, int verbose) {
+    JVal *accs = pool_accounts(pool);
+    if (!accs->len) { printf("No accounts in pool.\n"); return; }
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+    long now = ts.tv_sec * 1000L + ts.tv_nsec / 1000000;
+    for (size_t i = 0; i < accs->len; i++) {
+        JVal *a = accs->items[i];
+        const char *email = jstr(jget(a, "email"));
+        const char *name = jstr(jget(a, "name"));
+        const char *status = jstr(jget(a, "status"));
+        long cd = acctj_cd(a);
+        printf("%2zu. %-28s %-10s %s", i + 1, email && *email ? email : "(unknown)",
+               status ? status : "?", name && *name ? name : "");
+        if (cd > now) {
+            long mins = (cd - now) / 60000;
+            printf("  [cooldown %ldm]", mins);
+        } else if (cd) {
+            printf("  [ready]");
+        }
+        if (verbose) {
+            const char *plan = jstr(jget(a, "plan"));
+            JVal *models = jget(a, "models");
+            printf("  plan=%s models=%zu", plan && *plan ? plan : "?", models && models->t == J_ARR ? models->len : 0);
+        }
+        printf("\n");
+    }
+}
+
+// kill any running proxy and relaunch it detached so it reloads pool state
+static void restart_proxy(void) {
+    system("pkill -f 'ctok serve' 2>/dev/null");
+    char self[1200]; uint32_t sz = sizeof self;
+    if (_NSGetExecutablePath(self, &sz) == 0) {
+        char cmd[1700];
+        snprintf(cmd, sizeof cmd, "'%s' serve --daemon >/dev/null 2>&1 &", self);
+        system(cmd);
+    }
+}
+
+static int cmd_import(int argc, char **argv) {
+    if (argc < 2) { fprintf(stderr, "usage: ctok import <file.tok>\n"); return 2; }
+    char *pass = prompt_pass("Token file password: ");
+    if (!pass) { fprintf(stderr, "cancelled\n"); return 1; }
+    char err[512];
+    int rc = pool_import(argv[1], pass, err, sizeof err);
+    memset(pass, 0, strlen(pass)); free(pass);
+    if (rc) { fprintf(stderr, "import failed: %s\n", err); return 1; }
+    restart_proxy();
+    printf("Pool ready at %s/%s (proxy restarted)\n", pool_home(), POOL_TOK);
+    return 0;
+}
+
+// reset transient state on all non-expired accounts and re-warm on next use
+static int cmd_refresh(int argc, char **argv) {
+    (void)argc; (void)argv;
+    JVal *p = load_pool_or_err();
+    if (!p) return 1;
+    JVal *accs = pool_accounts(p);
+    int n = 0;
+    for (size_t i = 0; i < accs->len; i++) {
+        JVal *a = accs->items[i];
+        const char *st = jstr(jget(a, "status"));
+        if (st && !strcmp(st, "expired")) continue;
+        jobj_set(a, "status", jstr_new("active"));
+        jobj_set(a, "cd", jnum_new(0));
+        jobj_set(a, "modelsAt", jnum_new(0));
+        n++;
+    }
+    pool_save_current(p);
+    jfree(p);
+    restart_proxy();
+    printf("Refreshed %d account(s); proxy restarted.\n", n);
+    return 0;
+}
+
+static int cmd_list(int argc, char **argv) {
+    (void)argc; (void)argv;
+    JVal *p = load_pool_or_err();
+    if (!p) return 1;
+    print_accounts(p, 1);
+    jfree(p);
+    return 0;
+}
+
+static int cmd_unlock(int argc, char **argv) {
+    (void)argc; (void)argv;
+    char *pass = prompt_pass("Pool passphrase: ");
+    if (!pass) { fprintf(stderr, "cancelled\n"); return 1; }
+    char err[256];
+    int rc = pool_unlock(pass, err, sizeof err);
+    memset(pass, 0, strlen(pass)); free(pass);
+    if (rc) { fprintf(stderr, "%s\n", err); return 1; }
+    printf("Unlocked.\n");
+    return 0;
+}
+
+static int cmd_lock(int argc, char **argv) {
+    (void)argc; (void)argv;
+    pool_lock();
+    printf("Locked (cached key removed).\n");
+    return 0;
+}
+
+// overwrite argv strings so ps/top show a custom title (comm is capped ~15 chars).
+// keeps "ctok serve" prefix so pkill -f 'ctok serve' still matches.
+static void rename_argv(int argc, char **argv) {
+    extern char **environ;
+    const char *title = "ctok serve — breaking ToS by getting free claude code";
+    if (strlen(title) + 1 > 400) return;
+    char *start = argv[0];
+    // argv strings are contiguous on macOS; env strings follow them
+    char *end = start;
+    for (int i = 0; i < argc; i++) end = argv[i] + strlen(argv[i]) + 1;
+    if (environ && environ[0]) {
+        char *e0 = environ[0];
+        if (e0 >= end && e0 < end + 128) {
+            for (char **ep = environ; *ep; ep++) end = *ep + strlen(*ep) + 1;
+        }
+    }
+    if ((size_t)(end - start) < strlen(title) + 1) return;
+    memset(start, 0, (size_t)(end - start));
+    strcpy(start, title);
+    for (int i = 1; i < argc; i++) argv[i] = NULL;
+}
+
+static int cmd_serve(int argc, char **argv) {
+    int port = POOL_PORT, daemon = 0;
+    for (int i = 0; i < argc; i++) {
+        if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--daemon")) daemon = 1;
+    }
+    JVal *p = load_pool_or_err();
+    if (!p) return 1;
+    proxy_set_pool(p);
+    if (daemon) {
+        pid_t pid = fork();
+        if (pid < 0) { perror("fork"); return 1; }
+        if (pid > 0) { printf("ctok proxy started (pid %d) on :%d\n", (int)pid, port); return 0; }
+        // child: detach
+        setsid();
+        freopen("/dev/null", "r", stdin);
+        freopen("/dev/null", "a", stdout);
+        freopen("/dev/null", "a", stderr);
+    }
+    rename_argv(argc, argv);
+    char err[256];
+    proxy_serve(port, err, sizeof err);
+    return 0;
+}
+
+// ---------- setup / wrapper ----------
+static char *which(const char *name) {
+    const char *path = getenv("PATH");
+    if (!path) path = "/usr/bin:/bin";
+    char *copy = strdup(path), *save = NULL;
+    for (char *d = strtok_r(copy, ":", &save); d; d = strtok_r(NULL, ":", &save)) {
+        char cand[1200];
+        snprintf(cand, sizeof cand, "%s/%s", d, name);
+        if (access(cand, X_OK) == 0) { char *r = strdup(cand); free(copy); return r; }
+    }
+    free(copy);
+    return NULL;
+}
+
+static void write_file(const char *path, const char *content, int mode) {
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fputs(content, f);
+    fclose(f);
+    chmod(path, mode);
+}
+
+static const char *WRAPPER_TMPL =
+"#!/bin/sh\n"
+"# ctok claude wrapper — routes Claude Code through the local account pool\n"
+"POOL=\"$HOME/.claude-pool\"\n"
+"if ! curl -sf -m 2 http://127.0.0.1:%d/health >/dev/null 2>&1; then\n"
+"  \"$POOL/bin/ctok\" serve --daemon >/dev/null 2>&1 &\n"
+"fi\n"
+"export ANTHROPIC_BASE_URL=\"http://127.0.0.1:%d\"\n"
+"export ANTHROPIC_AUTH_TOKEN=\"ctok-local\"\n"
+"export CLAUDE_CONFIG_DIR=\"$POOL/profile\"\n"
+"exec \"%s\" \"$@\"\n";
+
+// Resolve the real claude binary for the wrapper to exec.
+// Order: explicit path arg > <wrapper>.real sibling > claude.real on PATH.
+static char *resolve_real_claude(const char *wrapperpath) {
+    char cand[1400];
+    snprintf(cand, sizeof cand, "%s.real", wrapperpath);
+    if (access(cand, X_OK) == 0) return strdup(cand);
+    char *r = which("claude.real");
+    if (r) return r;
+    return NULL;
+}
+
+static int is_our_wrapper(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    char head[64] = {0};
+    size_t n = fread(head, 1, 63, f);
+    fclose(f);
+    head[n] = 0;
+    return strstr(head, "ctok claude wrapper") != NULL;
+}
+
+static int cmd_setup(int argc, char **argv) {
+    (void)argc; (void)argv;
+    const char *home = getenv("HOME");
+    char bindir[1200], ctdir[1200];
+    snprintf(bindir, sizeof bindir, "%s/.claude-pool/bin", home);
+    snprintf(ctdir, sizeof ctdir, "%s/.claude-pool/profile", home);
+    ensure_dir(bindir); mkdir(bindir, 0755);
+    ensure_dir(ctdir);  mkdir(ctdir, 0755);
+
+    // copy ourselves as ctok binary for the daemon path
+    char self[1200], dst[1400];
+    uint32_t sz = sizeof self;
+    _NSGetExecutablePath(self, &sz);
+    snprintf(dst, sizeof dst, "%s/ctok", bindir);
+    {
+        FILE *in = fopen(self, "rb"); FILE *out = fopen(dst, "wb");
+        if (in && out) { char b[65536]; size_t n; while ((n = fread(b, 1, sizeof b, in))) fwrite(b, 1, n, out); }
+        if (in) fclose(in); if (out) { fclose(out); chmod(dst, 0755); }
+    }
+
+    char *real = which("claude");
+    if (real && is_our_wrapper(real)) {
+        printf("claude is already the ctok wrapper (%s).\n", real);
+        char *re = resolve_real_claude(real);
+        if (!re) { fprintf(stderr, "warning: cannot locate real claude binary (.real)\n"); }
+        free(real); free(re);
+        printf("Profile dir: %s\n", ctdir);
+        return 0;
+    }
+    if (!real) {
+        printf("No claude binary found on PATH.\n");
+        printf("Install Claude Code first (e.g. npm i -g @anthropic-ai/claude-code),\n");
+        printf("then re-run: ctok setup\n");
+        printf("Profile dir ready: %s\n", ctdir);
+        return 0;
+    }
+
+    fprintf(stderr, "Found claude at %s\n", real);
+    fprintf(stderr, "Replace it with the ctok wrapper? [y/N] ");
+    char ans[8] = {0};
+    int yes = fgets(ans, sizeof ans, stdin) && (ans[0] == 'y' || ans[0] == 'Y');
+    if (!yes) {
+        fprintf(stderr, "Skipped replace; installing wrapper at %s/claude instead.\n", bindir);
+    }
+
+    char realpath[1400];
+    const char *wrapperpath;
+    char poolwrapper[1400];
+    snprintf(poolwrapper, sizeof poolwrapper, "%s/claude", bindir);
+
+    if (yes) {
+        snprintf(realpath, sizeof realpath, "%s.real", real);
+        if (rename(real, realpath) != 0) {
+            FILE *in = fopen(real, "rb"); FILE *out = fopen(realpath, "wb");
+            if (in && out) { char b[65536]; size_t n; while ((n = fread(b,1,sizeof b,in))) fwrite(b,1,n,out); }
+            if (in) fclose(in); if (out) { fclose(out); chmod(realpath, 0755); }
+            if (access(realpath, X_OK) != 0) {
+                fprintf(stderr, "could not move %s aside — install manually\n", real);
+                free(real);
+                return 1;
+            }
+        }
+        wrapperpath = real;
+    } else {
+        wrapperpath = poolwrapper;
+        // for the pool wrapper, exec the found real claude directly
+        snprintf(realpath, sizeof realpath, "%s", real);
+    }
+
+    char w[4096];
+    snprintf(w, sizeof w, WRAPPER_TMPL, POOL_PORT, POOL_PORT, realpath);
+    write_file(wrapperpath, w, 0755);
+    printf("Wrapper installed: %s -> %s\n", wrapperpath, realpath);
+    if (!yes) {
+        printf("Add %s to your PATH, e.g.:\n  export PATH=\"$HOME/.claude-pool/bin:$PATH\"\n", bindir);
+    }
+    printf("Profile dir: %s\n", ctdir);
+    printf("Next: ctok import <addon-export.tok>  then run claude normally.\n");
+    free(real);
+    return 0;
+}
+
+static int cmd_uninstall(int argc, char **argv) {
+    (void)argc; (void)argv;
+    const char *home = getenv("HOME");
+    int removed = 0;
+    // scan PATH dirs + pool bin for our wrapper / .real pairs
+    char dirs[64][1200]; int nd = 0;
+    const char *path = getenv("PATH");
+    if (path) {
+        char *copy = strdup(path), *save = NULL;
+        for (char *d = strtok_r(copy, ":", &save); d && nd < 60; d = strtok_r(NULL, ":", &save))
+            snprintf(dirs[nd++], 1200, "%s", d);
+        free(copy);
+    }
+    snprintf(dirs[nd++], 1200, "%s/.claude-pool/bin", home);
+    for (int i = 0; i < nd; i++) {
+        char wp[1400], rp[1400], op[1400];
+        snprintf(wp, sizeof wp, "%s/claude", dirs[i]);
+        snprintf(rp, sizeof rp, "%s/claude.real", dirs[i]);
+        snprintf(op, sizeof op, "%s/claude", dirs[i]);
+        if (is_our_wrapper(wp) && access(rp, F_OK) == 0) {
+            char tmp[1400];
+            snprintf(tmp, sizeof tmp, "%s/ctok-removed-claude", dirs[i]);
+            rename(op, tmp);
+            rename(rp, op);
+            printf("Restored %s\n", op);
+            removed = 1;
+        } else if (is_our_wrapper(wp)) {
+            unlink(wp);
+            printf("Removed wrapper %s\n", wp);
+            removed = 1;
+        }
+    }
+    // also drop the pool-side wrapper if present
+    char pw[1400];
+    snprintf(pw, sizeof pw, "%s/.claude-pool/bin/claude", home);
+    if (is_our_wrapper(pw)) { unlink(pw); removed = 1; }
+    printf(removed ? "Uninstalled.\n" : "Nothing to remove.\n");
+    return 0;
+}
+
+static int cmd_status(int argc, char **argv) {
+    (void)argc; (void)argv;
+    printf("pool dir: %s\n", pool_home());
+    printf("unlocked: %s\n", pool_is_unlocked() ? "yes" : "no");
+    // probe proxy
+    int up = system("curl -sf -m 2 -o /dev/null http://127.0.0.1:8317/health 2>/dev/null") == 0;
+    printf("proxy :8317 -> %s\n", up ? "running" : "not running");
+    JVal *pool = load_pool_or_err();
+    if (pool) { print_accounts(pool, 0); jfree(pool); }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr,
+            "ctok — Claude account pool\n"
+            "  ctok import <file.tok>   import addon .tok export\n"
+            "  ctok refresh             reset account state + restart proxy\n"
+            "  ctok list                list accounts\n"
+            "  ctok unlock|lock         key cache\n"
+            "  ctok serve [--port N] [--daemon]\n"
+            "  ctok setup               install claude wrapper + profile\n"
+            "  ctok uninstall           restore claude\n"
+            "  ctok status\n");
+        return 2;
+    }
+    const char *cmd = argv[1];
+    if (!strcmp(cmd, "import")) return cmd_import(argc - 1, argv + 1);
+    if (!strcmp(cmd, "refresh")) return cmd_refresh(argc - 1, argv + 1);
+    if (!strcmp(cmd, "list")) return cmd_list(argc - 1, argv + 1);
+    if (!strcmp(cmd, "unlock")) return cmd_unlock(argc - 1, argv + 1);
+    if (!strcmp(cmd, "lock")) return cmd_lock(argc - 1, argv + 1);
+    if (!strcmp(cmd, "serve")) return cmd_serve(argc - 1, argv + 1);
+    if (!strcmp(cmd, "setup")) return cmd_setup(argc - 1, argv + 1);
+    if (!strcmp(cmd, "uninstall")) return cmd_uninstall(argc - 1, argv + 1);
+    if (!strcmp(cmd, "status")) return cmd_status(argc - 1, argv + 1);
+    fprintf(stderr, "unknown command: %s\n", cmd);
+    return 2;
+}

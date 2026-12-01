@@ -1,0 +1,296 @@
+#include "pool.h"
+#include "tok.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <termios.h>
+
+static char g_home[1200];
+static int g_home_ok = 0;
+
+const char *pool_home(void) {
+    if (g_home_ok) return g_home;
+    const char *h = getenv("HOME");
+    if (!h) h = "/tmp";
+    snprintf(g_home, sizeof g_home, "%s/%s", h, POOL_DIR_NAME);
+    ensure_dir(g_home);          // parents
+    mkdir(g_home, 0755);         // the dir itself
+    g_home_ok = 1;
+    return g_home;
+}
+
+char *pool_file(const char *name) {
+    char *p = malloc(strlen(pool_home()) + strlen(name) + 2);
+    sprintf(p, "%s/%s", pool_home(), name);
+    return p;
+}
+
+static void b64enc(const unsigned char *in, size_t n, char *out) {
+    static const char *t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t o = 0;
+    for (size_t i = 0; i < n; i += 3) {
+        unsigned v = in[i] << 16 | (i + 1 < n ? in[i+1] << 8 : 0) | (i + 2 < n ? in[i+2] : 0);
+        out[o++] = t[(v >> 18) & 63]; out[o++] = t[(v >> 12) & 63];
+        out[o++] = i + 1 < n ? t[(v >> 6) & 63] : '=';
+        out[o++] = i + 2 < n ? t[v & 63] : '=';
+    }
+    out[o] = 0;
+}
+static int b64dec(const char *in, unsigned char *out, size_t outcap) {
+    // minimal decoder for our own alphabet output
+    int tbl[256]; for (int i = 0; i < 256; i++) tbl[i] = -1;
+    const char *t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (int i = 0; i < 64; i++) tbl[(unsigned char)t[i]] = i;
+    size_t n = 0, acc = 0; int bits = 0;
+    for (const char *p = in; *p && *p != '='; p++) {
+        int v = tbl[(unsigned char)*p]; if (v < 0) continue;
+        acc = (acc << 6) | v; bits += 6;
+        if (bits >= 8) { bits -= 8; if (n < outcap) out[n++] = (unsigned char)(acc >> bits); }
+    }
+    return (int)n;
+}
+
+int pool_ensure_salt(unsigned char salt[16]) {
+    char *sp = pool_file(POOL_SALT);
+    size_t n = 0;
+    unsigned char *b = slurp(sp, &n);
+    if (b && n >= 16) { memcpy(salt, b, 16); free(b); free(sp); return 0; }
+    free(b);
+    arc4random_buf(salt, 16);
+    FILE *f = fopen(sp, "wb");
+    if (f) { fwrite(salt, 1, 16, f); fclose(f); chmod(sp, 0600); }
+    free(sp);
+    return 0;
+}
+
+char *prompt_pass(const char *prompt) {
+    fprintf(stderr, "%s", prompt);
+    fflush(stderr);
+    struct termios old, nw;
+    int has_tty = isatty(STDIN_FILENO);
+    if (has_tty) { tcgetattr(STDIN_FILENO, &old); nw = old; nw.c_lflag &= ~(ECHO | ECHONL); tcsetattr(STDIN_FILENO, TCSAFLUSH, &nw); }
+    char buf[512];
+    if (!fgets(buf, sizeof buf, stdin)) { if (has_tty) tcsetattr(STDIN_FILENO, TCSAFLUSH, &old); fprintf(stderr, "\n"); return NULL; }
+    if (has_tty) tcsetattr(STDIN_FILENO, TCSAFLUSH, &old);
+    fprintf(stderr, "\n");
+    buf[strcspn(buf, "\r\n")] = 0;
+    if (!buf[0]) return NULL;
+    return strdup(buf);
+}
+
+void pool_derive(const char *pass, const unsigned char *salt, unsigned char dk[64]) {
+    tok_derive(pass, salt, 16, dk);
+}
+
+// ---------- canonical pool payload ----------
+static long now_ms(void) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); return ts.tv_sec * 1000L + ts.tv_nsec / 1000000; }
+
+JVal *pool_accounts(JVal *pool) {
+    JVal *a = jget(pool, "accounts");
+    if (!a || a->t != J_ARR) { a = jarr_new(); jobj_set(pool, "accounts", a); }
+    return a;
+}
+JVal *acct_by_id(JVal *pool, const char *id) {
+    JVal *accs = pool_accounts(pool);
+    for (size_t i = 0; i < accs->len; i++) {
+        const char *aid = jstr(jget(accs->items[i], "id"));
+        if (aid && !strcmp(aid, id)) return accs->items[i];
+    }
+    return NULL;
+}
+const char *acctj_session_key(JVal *acct) { return jstr(jget(acct, "sessionKey")); }
+long acctj_cd(JVal *acct) { return jnum(jget(acct, "cd"), 0); }
+int acctj_ready(JVal *acct) { return acctj_cd(acct) <= now_ms(); }
+void acctj_set_cd(JVal *acct, long ms) { jobj_set(acct, "cd", jnum_new((double)ms)); }
+void pool_touch(JVal *pool) { jobj_set(pool, "updated", jnum_new((double)now_ms())); }
+
+// ---------- import addon .tok ----------
+static const char *find_session_key(JVal *cookies) {
+    if (!cookies || cookies->t != J_ARR) return NULL;
+    for (size_t i = 0; i < cookies->len; i++) {
+        JVal *c = cookies->items[i];
+        const char *nm = jstr(jget(c, "name"));
+        if (nm && !strcmp(nm, "sessionKey")) return jstr(jget(c, "value"));
+    }
+    return NULL;
+}
+
+int pool_import(const char *tokpath, const char *pass, char *err, size_t errlen) {
+    JVal *src = tok_read(tokpath, pass, err, errlen);
+    if (!src) return -1;
+    if (jnum(jget(src, "v"), 0) != 1) { snprintf(err, errlen, "unsupported .tok version"); jfree(src); return -1; }
+    JVal *accounts = jget(src, "accounts");
+    JVal *sessions = jget(src, "sessions");
+    if (!accounts || accounts->t != J_ARR) { snprintf(err, errlen, "no accounts in .tok"); jfree(src); return -1; }
+
+    // load or create pool
+    unsigned char salt[16];
+    pool_ensure_salt(salt);
+    unsigned char dk[64];
+    pool_derive(pass, salt, dk);
+
+    char *pp = pool_file(POOL_TOK);
+    JVal *pool = tok_read_dk(pp, dk, err, errlen);   // may not exist yet
+    if (!pool) pool = jobj_new();
+    free(pp);
+    pool_accounts(pool);   // ensure array
+    JVal *dst = jget(pool, "accounts");
+
+    int added = 0, updated = 0;
+    for (size_t i = 0; i < accounts->len; i++) {
+        JVal *a = accounts->items[i];
+        const char *id = jstr(jget(a, "id"));
+        if (!id) continue;
+        JVal *sess = sessions ? jget(sessions, id) : NULL;
+        JVal *cookies = sess ? jget(sess, "cookies") : NULL;
+        const char *sk = find_session_key(cookies);
+        if (!sk) continue;
+        JVal *ex = acct_by_id(pool, id);
+        JVal *t = ex ? ex : jnew(J_OBJ);
+        if (!ex) jarr_push(dst, t);
+        else updated++;
+        jobj_set(t, "id", jstr_new(id));
+        jobj_set(t, "uuid", jstr_new(jstr(jget(a, "uuid")) ? jstr(jget(a, "uuid")) : ""));
+        jobj_set(t, "email", jstr_new(jstr(jget(a, "email")) ? jstr(jget(a, "email")) : ""));
+        jobj_set(t, "name", jstr_new(jstr(jget(a, "name")) ? jstr(jget(a, "name")) : "account"));
+        jobj_set(t, "cd", jnum_new(jnum(jget(a, "cd"), 0)));
+        jobj_set(t, "cds", jnum_new(jnum(jget(a, "cds"), 0)));
+        jobj_set(t, "cdSrc", jstr_new(jstr(jget(a, "cdSrc")) ? jstr(jget(a, "cdSrc")) : ""));
+        JVal *uv = jget(a, "usage");
+        if (uv) { char *us = jdump(uv); JVal *up = jparse(us, strlen(us)); free(us); jobj_set(t, "usage", up ? up : jnull_new()); }
+        else jobj_set(t, "usage", jnull_new());
+        jobj_set(t, "nc", jnum_new(jnum(jget(a, "nc"), 0)));
+        jobj_set(t, "sessionKey", jstr_new(sk));
+        // keep the full cookie set for the upstream jar
+        if (cookies && cookies->t == J_ARR) {
+            JVal *cp = jarr_new();
+            for (size_t ci = 0; ci < cookies->len; ci++) {
+                JVal *c = cookies->items[ci];
+                const char *cn = jstr(jget(c, "name"));
+                const char *cv = jstr(jget(c, "value"));
+                const char *cd = jstr(jget(c, "domain"));
+                const char *cpa = jstr(jget(c, "path"));
+                if (!cn || !cv || !cd) continue;
+                JVal *co = jobj_new();
+                jobj_set(co, "name", jstr_new(cn));
+                jobj_set(co, "value", jstr_new(cv));
+                jobj_set(co, "domain", jstr_new(cd));
+                jobj_set(co, "path", jstr_new(cpa && *cpa ? cpa : "/"));
+                jobj_set(co, "secure", jbool_new(jbool(jget(c, "secure"), 1)));
+                jarr_push(cp, co);
+            }
+            jobj_set(t, "cookies", cp);
+        }
+        jobj_set(t, "status", jstr_new("active"));
+        jobj_set(t, "rr", jnum_new(0));
+        if (!ex) added++;
+    }
+    jobj_set(pool, "v", jnum_new(1));
+    jobj_set(pool, "app", jstr_new("claude-pool"));
+    pool_touch(pool);
+
+    char *pp2 = pool_file(POOL_TOK);
+    int rc = tok_write_dk(pp2, salt, dk, pool, err, errlen);
+    free(pp2);
+    if (rc == 0) {
+        // cache derived key so serve/ensure don't need the passphrase
+        char kb[128];
+        b64enc(dk, 64, kb);
+        char *kp = pool_file(POOL_KEY);
+        FILE *f = fopen(kp, "wb");
+        if (f) { fputs(kb, f); fclose(f); chmod(kp, 0600); }
+        free(kp);
+        memset(dk, 0, sizeof dk);
+    }
+    jfree(src); jfree(pool);
+    if (rc) return -1;
+    fprintf(stderr, "Imported %d account%s (%d refreshed).\n", added + updated, (added + updated) == 1 ? "" : "s", updated);
+    return 0;
+}
+
+// ---------- load / save / unlock ----------
+static int read_cached_dk(unsigned char dk[64]) {
+    char *kp = pool_file(POOL_KEY);
+    size_t n = 0;
+    unsigned char *b = slurp(kp, &n);
+    free(kp);
+    if (!b || n < 80) { free(b); return -1; }
+    char tmp[128]; memcpy(tmp, b, n > 100 ? 100 : n); tmp[n > 100 ? 100 : n] = 0;
+    int got = b64dec(tmp, dk, 64);
+    free(b);
+    return got == 64 ? 0 : -1;
+}
+
+JVal *pool_load_cached(char *err, size_t errlen) {
+    unsigned char dk[64];
+    if (read_cached_dk(dk)) { snprintf(err, errlen, "pool is locked (run: ctok unlock)"); return NULL; }
+    return pool_load_dk(dk, err, errlen);
+}
+
+JVal *pool_load_dk(const unsigned char dk[64], char *err, size_t errlen) {
+    char *pp = pool_file(POOL_TOK);
+    JVal *p = tok_read_dk(pp, dk, err, errlen);
+    free(pp);
+    return p;
+}
+
+int pool_save_dk(const unsigned char dk[64], JVal *pool, char *err, size_t errlen) {
+    unsigned char salt[16];
+    pool_ensure_salt(salt);
+    pool_touch(pool);
+    char *pp = pool_file(POOL_TOK);
+    int rc = tok_write_dk(pp, salt, dk, pool, err, errlen);
+    free(pp);
+    return rc;
+}
+
+int pool_save_current(JVal *pool) {
+    unsigned char dk[64];
+    if (read_cached_dk(dk)) return -1;
+    char err[256];
+    return pool_save_dk(dk, pool, err, sizeof err);
+}
+
+int pool_unlock(const char *pass, char *err, size_t errlen) {
+    char *pp = pool_file(POOL_TOK);
+    // verify passphrase against existing file by deriving with ITS salt
+    size_t n = 0;
+    unsigned char *buf = slurp(pp, &n);
+    free(pp);
+    if (!buf) { snprintf(err, errlen, "no pool yet — run: ctok import <file.tok>"); return -1; }
+    // parse salt out of header
+    if (n < 24 || memcmp(buf, "CTK1", 4)) { snprintf(err, errlen, "corrupt pool.tok"); free(buf); return -1; }
+    uint32_t saltlen = (uint32_t)buf[8] | ((uint32_t)buf[9] << 8) | ((uint32_t)buf[10] << 16) | ((uint32_t)buf[11] << 24);
+    if (saltlen > 4096 || 12 + saltlen > n) { snprintf(err, errlen, "corrupt pool.tok"); free(buf); return -1; }
+    unsigned char dk[64];
+    tok_derive(pass, buf + 12, saltlen, dk);
+    free(buf);
+    // verify by attempting load
+    char *pp2 = pool_file(POOL_TOK);
+    JVal *v = tok_read_dk(pp2, dk, err, errlen);
+    free(pp2);
+    if (!v) return -1;
+    jfree(v);
+    // cache dk
+    char kb[128]; b64enc(dk, 64, kb);
+    char *kp = pool_file(POOL_KEY);
+    FILE *f = fopen(kp, "wb");
+    if (f) { fputs(kb, f); fclose(f); chmod(kp, 0600); }
+    free(kp);
+    memset(dk, 0, sizeof dk);
+    return 0;
+}
+
+void pool_lock(void) {
+    char *kp = pool_file(POOL_KEY);
+    unlink(kp);
+    free(kp);
+}
+
+int pool_is_unlocked(void) {
+    unsigned char dk[64];
+    return read_cached_dk(dk) == 0;
+}
