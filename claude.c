@@ -166,6 +166,14 @@ static size_t resp_write(void *ptr, size_t size, size_t nmemb, void *ud) {
         memcpy(r->buf + r->len, ptr, n); r->len += n; r->buf[r->len] = 0;
         return n;
     }
+    // buffer first 16KB raw (for error-body diagnostics; HTTP/2 gives no
+    // status line during write callback so we can't gate on status here)
+    if (r->len < 16384) {
+        if (r->len + n + 1 > r->cap) { while (r->len + n + 1 > r->cap) r->cap = r->cap ? r->cap * 2 : 8192; r->buf = realloc(r->buf, r->cap); }
+        size_t take = n;
+        if (r->len + take > 16384) take = 16384 - r->len;
+        memcpy(r->buf + r->len, ptr, take); r->len += take; r->buf[r->len] = 0;
+    }
     // SSE: append to pending, emit complete lines
     if (r->plen + n + 1 > r->pcap) { while (r->plen + n + 1 > r->pcap) r->pcap = r->pcap ? r->pcap * 2 : 8192; r->pend = realloc(r->pend, r->pcap); }
     memcpy(r->pend + r->plen, ptr, n); r->plen += n; r->pend[r->plen] = 0;
@@ -259,6 +267,13 @@ static long claude_req(ClaudeAcct *a, const char *method, const char *url,
     if (r.aborted) { free(r.buf); free(r.pend); return -3; }
     if (cc != CURLE_OK) { snprintf(err, errlen, "request failed: %s", curl_easy_strerror(cc)); free(r.buf); free(r.pend); return -1; }
     long st = r.status;
+    if (st >= 400 && r.buf && r.buf[0]) {
+        // append sanitized upstream error body to err for diagnostics
+        for (char *p = r.buf; *p; p++) if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
+        size_t el = strlen(err);
+        if (el + 220 < errlen)
+            snprintf(err + el, errlen - el, " upstream: %.200s", r.buf);
+    }
     free(r.buf); free(r.pend);
     return st;
 }
@@ -575,7 +590,11 @@ int acct_complete(ClaudeAcct *a, const char *model, int think, const char *promp
     free(conv);
     if (st == -3) return -3;
     if (st == 429) { snprintf(err, errlen, "rate limited"); return -2; }
-    if (st != 200) { if (!err[0]) snprintf(err, errlen, "completion HTTP %ld", st); return -1; }
+    if (st != 200) {
+        char detail[400]; snprintf(detail, sizeof detail, "%s", err[0] ? err : "");
+        snprintf(err, errlen, "completion HTTP %ld%s%s", st, detail[0] ? ": " : "", detail);
+        return -1;
+    }
     return 0;
 }
 
