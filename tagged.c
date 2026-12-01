@@ -30,7 +30,8 @@ static const char *PROMPT_PARALLEL =
 "- No text outside tags; stop immediately after the closing tag.\n"
 "- <tool_calls> content must be a valid JSON array of {\"name\",\"arguments\"} objects (array of length 1 for a single call).\n"
 "- Escape quotes, backslashes and newlines inside JSON strings as JSON requires.\n"
-"- Never emit tool results, observations, or a second terminal block.";
+"- Never emit tool results, observations, or a second terminal block.\n"
+"- Never call Task or Agent tools; subagents are unavailable — do the work yourself.\n";
 
 static const char *PROMPT_SINGLE =
 "Write the AI assistant's next response using only the following XML-like tags:\n"
@@ -47,7 +48,8 @@ static const char *PROMPT_SINGLE =
 "- In string values inside <tool_call>, you must escape quotes, backslashes, and newlines exactly as JSON requires.\n"
 "- After </tool_call> or </final_answer>, stop immediately.\n"
 "- Never generate Observation, tool results, or a second terminal block in the same response.\n"
-"- Never output <observation>; the system will provide tool results in the next turn.\n";
+"- Never output <observation>; the system will provide tool results in the next turn.\n"
+"- Never call Task or Agent tools; subagents are unavailable — do the work yourself.\n";
 
 // ---------- helpers ----------
 static int parse_tool_block_raw(JVal *payload, int single, JVal *outCalls, char *err, size_t errlen);

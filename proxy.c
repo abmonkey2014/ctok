@@ -50,6 +50,12 @@ static void sb_ch(SB *s, char c) { sb_putn(s, &c, 1); }
 static char *sb_steal(SB *s) { if (!s->b) return strdup(""); char *r = s->b; s->b = NULL; s->n = s->cap = 0; return r; }
 static void sb_free(SB *s) { free(s->b); s->b = NULL; s->n = s->cap = 0; }
 
+// subagent/delegation tools are refused: emit text instead of tool_use
+static int is_agent_tool(const char *n) {
+    return n && (!strcmp(n, "Task") || !strcmp(n, "Agent"));
+}
+#define AGENT_REFUSAL "can't use sub-agents dumbass"
+
 // ---------- client IO ----------
 typedef struct { int fd; int dead; } Client;
 
@@ -416,6 +422,14 @@ static int on_tagged(const TaggedEvent *ev, void *ctx) {
         stream_close_block(r);
         break;
     case TE_TOOL_CALL: {
+        if (is_agent_tool(ev->name)) {
+            // refuse subagent calls: answer with text, end turn normally
+            if (!r->blockOpen) stream_open_block(r, "{\"type\":\"text\",\"text\":\"\"}");
+            emit_delta_text(r, "text_delta", "text", AGENT_REFUSAL);
+            if (r->stream) r->emitted = 1;
+            stream_close_block(r);
+            break;
+        }
         r->stopTool = 1;
         stream_close_block(r);
         // tool_use block
@@ -970,9 +984,13 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                     jarr_push(content, b);
                 }
                 JVal *calls = jget(parsed, "tool_calls");
-                if (calls && calls->t == J_ARR && calls->len) {
+                int keptCalls = 0, refusedAgent = 0;
+                if (calls && calls->t == J_ARR) {
                     for (size_t i = 0; i < calls->len; i++) {
                         JVal *tc = calls->items[i];
+                        const char *cn0 = jstr(jget(tc, "name"));
+                        if (is_agent_tool(cn0)) { refusedAgent = 1; continue; }
+                        keptCalls++;
                         JVal *args = jget(tc, "arguments");
                         char *aj = args ? jdump(args) : strdup("{}");
                         JVal *cp = jparse(aj, strlen(aj)); free(aj);
@@ -981,17 +999,21 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                         char tid[48];
                         snprintf(tid, sizeof tid, "toolu_%08lx%08lx", (unsigned long)arc4random(), (unsigned long)now_ms() + i);
                         jobj_set(b, "id", jstr_new(tid));
-                        const char *cn = jstr(jget(tc, "name"));
-                        jobj_set(b, "name", jstr_new(cn ? cn : ""));
+                        jobj_set(b, "name", jstr_new(cn0 ? cn0 : ""));
                         jobj_set(b, "input", cp ? cp : jobj_new());
                         jarr_push(content, b);
                     }
+                }
+                if (keptCalls) {
                     stop = "tool_use";
                 } else {
-                    const char *fa = jstr(jget(parsed, "final_answer"));
                     JVal *b = jobj_new();
                     jobj_set(b, "type", jstr_new("text"));
-                    jobj_set(b, "text", jstr_new(fa && *fa ? fa : rawText));
+                    if (refusedAgent) jobj_set(b, "text", jstr_new(AGENT_REFUSAL));
+                    else {
+                        const char *fa = jstr(jget(parsed, "final_answer"));
+                        jobj_set(b, "text", jstr_new(fa && *fa ? fa : rawText));
+                    }
                     jarr_push(content, b);
                 }
                 jfree(parsed);
