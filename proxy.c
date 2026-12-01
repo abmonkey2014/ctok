@@ -755,7 +755,8 @@ static void http_json(Client *c, long code, const char *json) {
     csend(c, json, strlen(json));
 }
 static void sse_headers(Client *c) {
-    csend(c, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n", 98);
+    static const char hdr[] = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n";
+    csend(c, hdr, sizeof hdr - 1);
 }
 
 static void json_err(Client *c, long code, const char *msg) {
