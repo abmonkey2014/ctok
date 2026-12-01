@@ -28,6 +28,33 @@ struct ClaudeAcct {
 
 static long now_ms(void) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); return ts.tv_sec * 1000L + ts.tv_nsec / 1000000; }
 
+// shared connection cache: reuse keep-alive/HTTP2 connections across requests
+static CURLSH *g_share;
+static pthread_mutex_t g_share_mu = PTHREAD_MUTEX_INITIALIZER;
+static void share_lock(CURL *e, curl_lock_data d, curl_lock_access a, void *u) {
+    (void)e; (void)d; (void)a; (void)u;
+    pthread_mutex_lock(&g_share_mu);
+}
+static void share_unlock(CURL *e, curl_lock_data d, curl_lock_access a, void *u) {
+    (void)e; (void)d; (void)a; (void)u;
+    pthread_mutex_unlock(&g_share_mu);
+}
+static void share_setup(void) {
+    if (g_share) return;
+    g_share = curl_share_init();
+    curl_share_setopt(g_share, CURLSHOPT_LOCKFUNC, share_lock);
+    curl_share_setopt(g_share, CURLSHOPT_UNLOCKFUNC, share_unlock);
+    curl_share_setopt(g_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);
+}
+static void http_common(CURL *h) {
+    share_setup();
+    curl_easy_impersonate(h, "chrome146", 1);
+    curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(h, CURLOPT_ACCEPT_ENCODING, "");
+    if (g_share) curl_easy_setopt(h, CURLOPT_SHARE, g_share);
+}
+
 static void uuid4(char out[37]) {
     unsigned char b[16];
     arc4random_buf(b, 16);
@@ -177,17 +204,14 @@ static long claude_req(ClaudeAcct *a, const char *method, const char *url,
                        char *err, size_t errlen) {
     CURL *h = curl_easy_init();
     if (!h) { snprintf(err, errlen, "curl init failed"); return -1; }
-    curl_easy_impersonate(h, "chrome146", 1);
+    http_common(h);
     curl_easy_setopt(h, CURLOPT_URL, url);
     curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, method);
-    curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(h, CURLOPT_TIMEOUT, 300L);
     curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 30L);
     curl_easy_setopt(h, CURLOPT_COOKIEFILE, a->jar);
     curl_easy_setopt(h, CURLOPT_COOKIEJAR, a->jar);
     curl_easy_setopt(h, CURLOPT_USERAGENT, UA);
-    curl_easy_setopt(h, CURLOPT_ACCEPT_ENCODING, "");
-    curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
 
     struct curl_slist *hdr = NULL;
     hdr = curl_slist_append(hdr, "accept-language: en-US,en;q=0.9");
@@ -242,17 +266,14 @@ static long claude_req_body(ClaudeAcct *a, const char *method, const char *url,
                             char *err, size_t errlen) {
     CURL *h = curl_easy_init();
     if (!h) { snprintf(err, errlen, "curl init failed"); return -1; }
-    curl_easy_impersonate(h, "chrome146", 1);
+    http_common(h);
     curl_easy_setopt(h, CURLOPT_URL, url);
     curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, method);
-    curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(h, CURLOPT_TIMEOUT, 120L);
     curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 30L);
     curl_easy_setopt(h, CURLOPT_COOKIEFILE, a->jar);
     curl_easy_setopt(h, CURLOPT_COOKIEJAR, a->jar);
     curl_easy_setopt(h, CURLOPT_USERAGENT, UA);
-    curl_easy_setopt(h, CURLOPT_ACCEPT_ENCODING, "");
-    curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
     struct curl_slist *hdr = NULL;
     hdr = curl_slist_append(hdr, "accept: */*");
     hdr = curl_slist_append(hdr, "accept-language: en-US,en;q=0.9");
@@ -296,14 +317,12 @@ static long claude_req_body(ClaudeAcct *a, const char *method, const char *url,
 static int warmup(ClaudeAcct *a, char *err, size_t errlen) {
     CURL *h = curl_easy_init();
     if (!h) { snprintf(err, errlen, "curl init failed"); return -1; }
-    curl_easy_impersonate(h, "chrome146", 1);
+    http_common(h);
     curl_easy_setopt(h, CURLOPT_URL, BASE "/new");
-    curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(h, CURLOPT_TIMEOUT, 60L);
     curl_easy_setopt(h, CURLOPT_COOKIEFILE, a->jar);
     curl_easy_setopt(h, CURLOPT_COOKIEJAR, a->jar);
     curl_easy_setopt(h, CURLOPT_USERAGENT, UA);
-    curl_easy_setopt(h, CURLOPT_ACCEPT_ENCODING, "");
     struct curl_slist *hdr = NULL;
     hdr = curl_slist_append(hdr, "accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8");
     hdr = curl_slist_append(hdr, "accept-language: en-US,en;q=0.9");
@@ -323,6 +342,7 @@ static int warmup(ClaudeAcct *a, char *err, size_t errlen) {
     if (cc != CURLE_OK) { snprintf(err, errlen, "warmup failed: %s", curl_easy_strerror(cc)); return -1; }
     if (st >= 400) { snprintf(err, errlen, "warmup HTTP %ld", st); return -1; }
     a->warmed = 1;
+    jobj_set(a->j, "warmAt", jnum_new((double)now_ms()));
     return 0;
 }
 
@@ -384,6 +404,11 @@ static int get_user_info(ClaudeAcct *a, char *err, size_t errlen) {
 }
 
 int acct_ready_upstream(ClaudeAcct *a, char *err, size_t errlen) {
+    // warmup persists across restarts: skip /new if warmed within 30 min
+    if (!a->warmed) {
+        long warmAt = jnum(jget(a->j, "warmAt"), 0);
+        if (warmAt && now_ms() - warmAt < 30 * 60000) a->warmed = 1;
+    }
     if (!a->warmed) {
         if (warmup(a, err, errlen)) { acct_set_status(a, "error"); return -1; }
     }
