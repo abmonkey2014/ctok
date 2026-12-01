@@ -33,24 +33,6 @@ static const char *PROMPT_PARALLEL =
 "- Never emit tool results, observations, or a second terminal block.\n"
 "- Never call Task or Agent tools; subagents are unavailable — do the work yourself.\n";
 
-static const char *PROMPT_SINGLE =
-"Write the AI assistant's next response using only the following XML-like tags:\n"
-"\n"
-"- <think>...</think>\n"
-"- <tool_call>{\"name\":\"ToolName\",\"arguments\":{...}}</tool_call>\n"
-"- <final_answer>...</final_answer>\n"
-"\n"
-"Rules:\n"
-"- You may output one or more <think> blocks.\n"
-"- You must then output exactly one terminal block: either <tool_call> or <final_answer>.\n"
-"- Do not output any text outside these tags.\n"
-"- In <tool_call>, the content must be a valid JSON object with keys \"name\" and \"arguments\".\n"
-"- In string values inside <tool_call>, you must escape quotes, backslashes, and newlines exactly as JSON requires.\n"
-"- After </tool_call> or </final_answer>, stop immediately.\n"
-"- Never generate Observation, tool results, or a second terminal block in the same response.\n"
-"- Never output <observation>; the system will provide tool results in the next turn.\n"
-"- Never call Task or Agent tools; subagents are unavailable — do the work yourself.\n";
-
 // ---------- helpers ----------
 static int parse_tool_block_raw(JVal *payload, int single, JVal *outCalls, char *err, size_t errlen);
 
@@ -204,11 +186,9 @@ char *sanitize_system(const char *s) {
 }
 
 // ---------- prompt builders ----------
-static void sb_jstr(SB *s, const char *v) { if (v) sb_puts(s, v); }
-
 static void append_assistant(SB *parts, JVal *m, int parallel) {
     const char *content = jstr(jget(m, "content"));
-    JVal *calls = jget(m, "tool_calls");
+    const JVal *calls = jget(m, "tool_calls");
     size_t ncalls = (calls && calls->t == J_ARR) ? calls->len : 0;
     if (!ncalls) {
         if (content && *content) { sb_puts(parts, "**Assistant**:\n\n"); sb_puts(parts, content); }
@@ -360,7 +340,7 @@ static int parse_tool_call_item(JVal *item, char **name, char **argsJson, char *
 // Parse <tool_call>{obj}</tool_call> or <tool_calls>[...]</tool_calls>
 // Appends results into outCalls (JVal array of {name,arguments}).
 static int parse_tool_block(const char *raw, size_t n, int single, JVal *outCalls, char *err, size_t errlen) {
-    char *end = raw + n;
+    const char *end = raw + n;
     const char *p = skip_ws(raw, end);
     if (p >= end) { snprintf(err, errlen, "empty tool payload"); return -1; }
     char *trim = strndup(p, (size_t)(end - p));
@@ -507,7 +487,7 @@ void tp_free(TaggedParser *p) {
     free(p);
 }
 
-static void emit(TaggedParser *p, TaggedEvent *ev, int (*cb)(const TaggedEvent *, void *), void *ctx, int *abort) {
+static void emit(TaggedEvent *ev, int (*cb)(const TaggedEvent *, void *), void *ctx, int *abort) {
     if (cb) *abort = cb(ev, ctx);
 }
 static void ev_free_fields(TaggedEvent *ev) { free(ev->text); free(ev->name); free(ev->argsJson); ev->text = ev->name = ev->argsJson = NULL; }
@@ -516,13 +496,13 @@ static void ensure_started(TaggedParser *p, int (*cb)(const TaggedEvent *, void 
     if (p->messageStarted) return;
     p->messageStarted = 1;
     TaggedEvent ev = { .type = TE_MSG_START };
-    emit(p, &ev, cb, ctx, ab);
+    emit(&ev, cb, ctx, ab);
 }
 static void flush_text(TaggedParser *p, int (*cb)(const TaggedEvent *, void *), void *ctx, int *ab) {
     if (!p->textBuf.n || p->openBlock < 0) { sb_free(&p->textBuf); p->textBuf.b = NULL; p->textBuf.n = p->textBuf.cap = 0; return; }
     TaggedEvent ev = { .type = TE_BLOCK_DELTA, .block = p->openBlock };
     ev.text = sb_steal(&p->textBuf);
-    emit(p, &ev, cb, ctx, ab);
+    emit(&ev, cb, ctx, ab);
     ev_free_fields(&ev);
     sb_init(&p->textBuf);
 }
@@ -530,7 +510,7 @@ static void close_block(TaggedParser *p, int (*cb)(const TaggedEvent *, void *),
     if (p->openBlock < 0) return;
     flush_text(p, cb, ctx, ab);
     TaggedEvent ev = { .type = TE_BLOCK_END, .block = p->openBlock };
-    emit(p, &ev, cb, ctx, ab);
+    emit(&ev, cb, ctx, ab);
     p->openBlock = -1;
 }
 static void append_text(TaggedParser *p, const char *s, size_t n, int (*cb)(const TaggedEvent *, void *), void *ctx, int *ab) {
@@ -542,7 +522,7 @@ static void append_text(TaggedParser *p, const char *s, size_t n, int (*cb)(cons
         flush_text(p, cb, ctx, ab);
         close_block(p, cb, ctx, ab);
         TaggedEvent ev = { .type = TE_BLOCK_START, .block = p->textMode };
-        emit(p, &ev, cb, ctx, ab);
+        emit(&ev, cb, ctx, ab);
         p->openBlock = p->textMode;
     }
     sb_putn(&p->textBuf, s, n);
@@ -584,9 +564,9 @@ static void finish_tool_json(TaggedParser *p, int single, int (*cb)(const Tagged
         JVal *c = calls->items[i];
         TaggedEvent ev = { .type = TE_TOOL_CALL };
         ev.name = strdup(jstr(jget(c, "name")) ? jstr(jget(c, "name")) : "");
-        JVal *args = jget(c, "arguments");
+        const JVal *args = jget(c, "arguments");
         ev.argsJson = args ? jdump(args) : strdup("{}");
-        emit(p, &ev, cb, ctx, ab);
+        emit(&ev, cb, ctx, ab);
         ev_free_fields(&ev);
     }
     jfree(calls);
@@ -734,13 +714,13 @@ int tp_finish(TaggedParser *p, int (*cb)(const TaggedEvent *, void *), void *ctx
     if (!p->tagSeen && p->pre.n) {
         ensure_started(p, cb, ctx, &ab);
         TaggedEvent ev = { .type = TE_BLOCK_START, .block = 0 };
-        emit(p, &ev, cb, ctx, &ab);
+        emit(&ev, cb, ctx, &ab);
         p->openBlock = 0;
         ev.type = TE_BLOCK_DELTA; ev.block = 0; ev.text = sb_steal(&p->pre);
-        emit(p, &ev, cb, ctx, &ab); ev_free_fields(&ev);
+        emit(&ev, cb, ctx, &ab); ev_free_fields(&ev);
         sb_init(&p->pre);
         ev.type = TE_BLOCK_END; ev.block = 0; ev.text = NULL;
-        emit(p, &ev, cb, ctx, &ab);
+        emit(&ev, cb, ctx, &ab);
         p->openBlock = -1;
         p->tagSeen = 1;
     }

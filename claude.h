@@ -42,7 +42,7 @@ typedef struct {
 } ClaudeCB;
 
 // Run one completion. model = upstream model id, think = extended mode.
-// promptText = full prompt. opts may be NULL or {"temperature","top_p","stop_sequences"}.
+// promptText = full prompt. opts may be NULL or {"temperature","top_p"}.
 // Returns 0 on completed stream, -2 on 429, -3 on abort, <0 other failure.
 int acct_complete(ClaudeAcct *a, const char *model, int think, const char *promptText,
                   JVal *opts, ClaudeCB *cb, char *err, size_t errlen, long *http_status);

@@ -68,7 +68,7 @@ static void print_accounts(JVal *pool, int verbose) {
         }
         if (verbose) {
             const char *plan = jstr(jget(a, "plan"));
-            JVal *models = jget(a, "models");
+            const JVal *models = jget(a, "models");
             printf("  plan=%s models=%zu", plan && *plan ? plan : "?", models && models->t == J_ARR ? models->len : 0);
         }
         printf("\n");
@@ -187,7 +187,7 @@ static int cmd_serve(int argc, char **argv) {
     if (daemon) {
         pid_t pid = fork();
         if (pid < 0) { perror("fork"); return 1; }
-        if (pid > 0) { printf("ctok proxy started (pid %d) on :%d\n", (int)pid, port); return 0; }
+        if (pid > 0) { printf("ctok proxy started (pid %d) on :%d\n", (int)pid, port); jfree(p); return 0; }
         // child: detach
         setsid();
         freopen("/dev/null", "r", stdin);
@@ -196,8 +196,9 @@ static int cmd_serve(int argc, char **argv) {
     }
     rename_argv(argc, argv);
     char err[256];
-    proxy_serve(port, err, sizeof err);
-    return 0;
+    int rc = proxy_serve(port, err, sizeof err);
+    if (rc) fprintf(stderr, "proxy failed: %s\n", err);
+    return rc;
 }
 
 // ---------- setup / wrapper ----------

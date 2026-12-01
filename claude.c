@@ -105,7 +105,7 @@ ClaudeAcct *acct_new(JVal *acctJson) {
     if (!exists) {
         f = fopen(a->jar, "w");
         if (f) {
-            JVal *cookies = jget(acctJson, "cookies");
+            const JVal *cookies = jget(acctJson, "cookies");
             if (cookies && cookies->t == J_ARR) {
                 for (size_t i = 0; i < cookies->len; i++) {
                     JVal *c = cookies->items[i];
@@ -379,8 +379,8 @@ static int get_user_info(ClaudeAcct *a, char *err, size_t errlen) {
     if (!j) { snprintf(err, errlen, "account parse failed"); return -1; }
     // memberships[0].organization
     const char *email = jstr(jget(j, "email_address"));
-    JVal *mems = jget(j, "memberships");
-    JVal *org = NULL;
+    const JVal *mems = jget(j, "memberships");
+    const JVal *org = NULL;
     if (mems && mems->t == J_ARR && mems->len) {
         JVal *m0 = mems->items[0];
         org = jget(jget(m0, "organization"), "uuid") ? jget(m0, "organization") : NULL;
@@ -391,7 +391,7 @@ static int get_user_info(ClaudeAcct *a, char *err, size_t errlen) {
         if (ouuid) jobj_set(a->j, "org", jstr_new(ouuid));
         if (plan) jobj_set(a->j, "plan", jstr_new(plan));
         // models
-        JVal *cfg = jget(org, "claude_ai_bootstrap_models_config");
+        const JVal *cfg = jget(org, "claude_ai_bootstrap_models_config");
         if (cfg && cfg->t == J_ARR) {
             JVal *models = jarr_new();
             for (size_t i = 0; i < cfg->len; i++) {
@@ -401,7 +401,7 @@ static int get_user_info(ClaudeAcct *a, char *err, size_t errlen) {
                 const char *mid = jstr(jget(m, "model"));
                 jobj_set(mo, "id", jstr_new(mid ? mid : ""));
                 jobj_set(mo, "name", jstr_new(jstr(jget(m, "name")) ? jstr(jget(m, "name")) : ""));
-                JVal *pm = jget(m, "paprika_modes");
+                const JVal *pm = jget(m, "paprika_modes");
                 int think = 0;
                 if (pm && pm->t == J_ARR) for (size_t k = 0; k < pm->len; k++) { const char *s = jstr(pm->items[k]); if (s && !strcmp(s, "extended")) think = 1; }
                 jobj_set(mo, "thinking", jbool_new(think));
@@ -491,8 +491,7 @@ static char *create_conversation(ClaudeAcct *a, const char *model, int think, ch
 }
 
 static char *completion_body(const char *model, const char *promptText,
-                             double temperature, int has_temp, double top_p, int has_top_p,
-                             JVal *stopSeqs) {
+                             double temperature, int has_temp, double top_p, int has_top_p) {
     JVal *style = jobj_new();
     jobj_set(style, "type", jstr_new("default"));
     jobj_set(style, "key", jstr_new("Default"));
@@ -525,7 +524,6 @@ static char *completion_body(const char *model, const char *promptText,
     jobj_set(body, "timezone", jstr_new("America/Los_Angeles"));
     if (has_temp) jobj_set(body, "temperature", jnum_new(temperature));
     if (has_top_p) jobj_set(body, "top_p", jnum_new(top_p));
-    if (stopSeqs) jobj_set(body, "stop_sequences", stopSeqs);
     char *js = jdump(body);
     jfree(body);
     return js;
@@ -571,14 +569,11 @@ int acct_complete(ClaudeAcct *a, const char *model, int think, const char *promp
     pthread_mutex_unlock(&a->mu);
     if (!conv) return -1;
     double temp = 0, topp = 0; int has_temp = 0, has_topp = 0;
-    JVal *stopSeqs = NULL;
     if (opts) {
-        JVal *tv = jget(opts, "temperature"); if (tv && tv->t == J_NUM) { temp = tv->num; has_temp = 1; }
-        JVal *pv = jget(opts, "top_p"); if (pv && pv->t == J_NUM) { topp = pv->num; has_topp = 1; }
-        JVal *sv = jget(opts, "stop_sequences");
-        if (sv) { char *ss = jdump(sv); stopSeqs = jparse(ss, strlen(ss)); free(ss); }
+        const JVal *tv = jget(opts, "temperature"); if (tv && tv->t == J_NUM) { temp = tv->num; has_temp = 1; }
+        const JVal *pv = jget(opts, "top_p"); if (pv && pv->t == J_NUM) { topp = pv->num; has_topp = 1; }
     }
-    char *body = completion_body(model, promptText, temp, has_temp, topp, has_topp, stopSeqs);
+    char *body = completion_body(model, promptText, temp, has_temp, topp, has_topp);
     char url[512];
     char ref[600];
     snprintf(ref, sizeof ref, "/chat/%s", conv);
@@ -607,7 +602,7 @@ static void strip_date(char *s) {
         if (dig) s[n-9] = 0;
     }
 }
-static int model_thinking(JVal *m) { return jbool(jget(m, "thinking"), 0); }
+static int model_thinking(const JVal *m) { return jbool(jget(m, "thinking"), 0); }
 
 static char *acct_pick_model_locked(ClaudeAcct *a, const char *clientModel, int *think);
 char *acct_pick_model(ClaudeAcct *a, const char *clientModel, int *think) {
@@ -618,7 +613,7 @@ char *acct_pick_model(ClaudeAcct *a, const char *clientModel, int *think) {
 }
 
 static char *acct_pick_model_locked(ClaudeAcct *a, const char *clientModel, int *think) {
-    JVal *models = jget(a->j, "models");
+    const JVal *models = jget(a->j, "models");
     if (!models || models->t != J_ARR || !models->len) return NULL;
     const char *plan = acct_plan(a);
     int wantThink = 0;
@@ -639,7 +634,7 @@ static char *acct_pick_model_locked(ClaudeAcct *a, const char *clientModel, int 
         if (!mid || !*mid) continue;
         if (isFree && strncmp(mid, "claude-sonnet-", 14) && strncmp(mid, "claude-haiku-", 13)) continue;
         char norm[128]; snprintf(norm, sizeof norm, "%s", mid); strip_date(norm);
-        int match = !strcmp(norm, want) || !strcmp(mid, base) || !strcmp(norm, clientModel);
+        int match = !strcmp(norm, want) || !strcmp(mid, base) || (clientModel && !strcmp(norm, clientModel));
         if (match && (!wantThink || model_thinking(m))) {
             *think = wantThink && model_thinking(m);
             return strdup(mid);

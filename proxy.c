@@ -105,6 +105,10 @@ typedef struct {
     int emitted;            // client already received content
     int dead;
     SB utf;                 // pending bytes held for UTF-8 boundary alignment
+    char **stops; int nstops; size_t maxStop;   // client stop_sequences
+    SB pend;                // withheld tail pending stop-seq check
+    int stopHit;
+    char stopSeq[256];      // matched stop sequence
     long maxResetMs;        // cooldown hint from message_limit
     char upErr[512];        // upstream error event message
     int upErrFlag;
@@ -132,8 +136,8 @@ static char *ev_display_text(Req *r, JVal *ev) {
     }
     // message_limit -> cooldown bookkeeping
     if (!strcmp(type, "message_limit")) {
-        JVal *ml = jget(ev, "message_limit");
-        JVal *wins = ml ? jget(ml, "windows") : NULL;
+        const JVal *ml = jget(ev, "message_limit");
+        const JVal *wins = ml ? jget(ml, "windows") : NULL;
         if (wins && wins->t == J_OBJ) {
             for (size_t i = 0; i < wins->klen; i++) {
                 JVal *w = wins->vals[i];
@@ -159,7 +163,7 @@ static char *ev_display_text(Req *r, JVal *ev) {
         return sb_steal(&b);
     }
     if (strcmp(type, "content_block_delta")) return NULL;
-    JVal *d = jget(ev, "delta");
+    const JVal *d = jget(ev, "delta");
     const char *dt = jstr(jget(d, "type"));
     if (!dt) return NULL;
     if (!strcmp(dt, "text_delta")) {
@@ -369,13 +373,13 @@ static char *utf8_clean_str(const char *s, size_t n) {
     return sb_steal(&out);
 }
 
-static void stream_message_stop(Req *r, const char *stop, long outTok) {
+static void stream_message_stop(Req *r, const char *stop, const char *stopSeq, long outTok) {
     stream_close_block(r);
     JVal *o = jobj_new();
     jobj_set(o, "type", jstr_new("message_delta"));
     JVal *d = jobj_new();
     jobj_set(d, "stop_reason", jstr_new(stop));
-    jobj_set(d, "stop_sequence", jnull_new());
+    jobj_set(d, "stop_sequence", stopSeq ? jstr_new(stopSeq) : jnull_new());
     JVal *u = jobj_new();
     jobj_set(u, "output_tokens", jnum_new(outTok));
     jobj_set(o, "delta", d);
@@ -471,6 +475,48 @@ typedef struct {
     int plainAccum;   // non-stream: accumulate only
 } UpCtx;
 
+// claude.ai rejects stop_sequences, so the proxy enforces them: withhold
+// the last maxStop-1 bytes of output until no stop sequence can still
+// match, then cut at the first occurrence. Returns malloc'd text or NULL.
+static char *stop_filter(Req *r, const char *txt) {
+    if (r->stopHit || !txt || !*txt) return NULL;
+    if (!r->nstops) return strdup(txt);
+    SB b; sb_init(&b);
+    if (r->pend.n) sb_putn(&b, r->pend.b, r->pend.n);
+    sb_puts(&b, txt);
+    size_t best = (size_t)-1; const char *hit = NULL;
+    for (int i = 0; i < r->nstops; i++) {
+        const char *p = strstr(b.b, r->stops[i]);
+        if (p && (size_t)(p - b.b) < best) { best = (size_t)(p - b.b); hit = r->stops[i]; }
+    }
+    char *out = NULL;
+    if (hit) {
+        if (best) out = strndup(b.b, best);
+        r->stopHit = 1;
+        snprintf(r->stopSeq, sizeof r->stopSeq, "%s", hit);
+        sb_free(&r->pend); sb_init(&r->pend);
+    } else {
+        size_t keep = r->maxStop - 1;
+        size_t emitLen = b.n > keep ? b.n - keep : 0;
+        if (emitLen) out = strndup(b.b, emitLen);
+        sb_free(&r->pend); sb_init(&r->pend);
+        if (b.n > emitLen) sb_putn(&r->pend, b.b + emitLen, b.n - emitLen);
+    }
+    sb_free(&b);
+    return out;
+}
+
+// append confirmed display text to raw + client; shared by upstream_on_event
+// and the end-of-stream stop-seq tail flush
+static int emit_chunk(Req *r, const char *txt) {
+    sb_puts(&r->raw, txt);
+    if (!r->stream) return 0;
+    if (r->hasTools) return tp_feed(r->tp, txt, strlen(txt), on_tagged, r);
+    if (!r->blockOpen) stream_open_block(r, "{\"type\":\"text\",\"text\":\"\"}");
+    emit_delta_text(r, "text_delta", "text", txt);
+    return r->c->dead ? 1 : 0;
+}
+
 static int upstream_on_event(void *vctx, JVal *ev) {
     UpCtx *u = vctx;
     Req *r = u->r;
@@ -481,19 +527,12 @@ static int upstream_on_event(void *vctx, JVal *ev) {
         if (df) { fwrite(txt, 1, strlen(txt), df); fputc('\n', df); fclose(df); }
     }
     if (r->upErrFlag) { free(txt); return 1; }   // upstream error event: abort stream
-    if (!txt || !*txt) { free(txt); return 0; }
-    sb_puts(&r->raw, txt);
-    if (!r->stream) { free(txt); return 0; }
-    if (r->hasTools) {
-        int ab = tp_feed(r->tp, txt, strlen(txt), on_tagged, r);
-        free(txt);
-        return ab;
-    }
-    // plain path: open text block lazily, emit delta
-    if (!r->blockOpen) stream_open_block(r, "{\"type\":\"text\",\"text\":\"\"}");
-    emit_delta_text(r, "text_delta", "text", txt);
+    char *f = stop_filter(r, txt);
     free(txt);
-    return r->c->dead ? 1 : 0;
+    if (!f || !*f) { free(f); return 0; }
+    int ab = emit_chunk(r, f);
+    free(f);
+    return ab;
 }
 
 // ---------- message normalization ----------
@@ -510,7 +549,7 @@ static void norm_push(JVal *out, const char *role, const char *content,
 
 // content may be J_STR or J_ARR of blocks. Returns malloc'd text for string/simple,
 // or fills parts. For arrays we handle blocks inline.
-static char *content_text(JVal *content) {
+static char *content_text(const JVal *content) {
     if (!content) return strdup("");
     if (content->t == J_STR) return strdup(content->str ? content->str : "");
     if (content->t == J_ARR) {
@@ -523,7 +562,7 @@ static char *content_text(JVal *content) {
                 if (x) sb_puts(&b, x);
             } else if (t && !strcmp(t, "tool_result")) {
                 // stringify inner content as text
-                JVal *inner = jget(bl, "content");
+                const JVal *inner = jget(bl, "content");
                 char *s = NULL;
                 if (inner && inner->t == J_STR) s = strdup(inner->str);
                 else if (inner) { char *j = jdump(inner); s = j; }
@@ -541,14 +580,14 @@ static char *content_text(JVal *content) {
 }
 
 // Normalize Anthropic messages[] into normMsg array.
-static JVal *normalize_messages(JVal *msgs) {
+static JVal *normalize_messages(const JVal *msgs) {
     JVal *out = jarr_new();
     if (!msgs || msgs->t != J_ARR) return out;
     for (size_t i = 0; i < msgs->len; i++) {
         JVal *m = msgs->items[i];
         const char *role = jstr(jget(m, "role"));
         if (!role) continue;
-        JVal *content = jget(m, "content");
+        const JVal *content = jget(m, "content");
         // string content fast path
         if (content && content->t == J_STR) {
             norm_push(out, role, content->str, NULL, NULL);
@@ -580,14 +619,14 @@ static JVal *normalize_messages(JVal *msgs) {
                     const char *cn = jstr(jget(bl, "name"));
                     jobj_set(c, "id", jstr_new(cid ? cid : ""));
                     jobj_set(c, "name", jstr_new(cn ? cn : ""));
-                    JVal *inp = jget(bl, "input");
+                    const JVal *inp = jget(bl, "input");
                     char *ij = inp ? jdump(inp) : strdup("{}");
                     jobj_set(c, "arguments", jstr_new(ij));
                     free(ij);
                     jarr_push(calls, c);
                 } else if (bt && !strcmp(bt, "tool_result")) {
                     FLUSH_MSG();
-                    JVal *inner = jget(bl, "content");
+                    const JVal *inner = jget(bl, "content");
                     char *payload;
                     if (inner && inner->t == J_STR) payload = strdup(inner->str ? inner->str : "");
                     else if (inner) payload = jdump(inner);
@@ -614,7 +653,7 @@ static JVal *normalize_messages(JVal *msgs) {
     return out;
 }
 
-static char *flatten_system(JVal *sys) {
+static char *flatten_system(const JVal *sys) {
     if (!sys) return strdup("");
     if (sys->t == J_STR) return strdup(sys->str ? sys->str : "");
     if (sys->t == J_ARR) {
@@ -728,7 +767,7 @@ static void cooldown_note(char *buf, size_t n) {
             snprintf(st, sizeof st, "%s", acct_status(ca));
             snprintf(em, sizeof em, "%s", acct_email(ca));
             cd = acct_cd(ca);
-            JVal *sj = jget(acct_json(ca), "cdSrc");
+            const JVal *sj = jget(acct_json(ca), "cdSrc");
             const char *ss = jstr(sj); if (ss) snprintf(src, sizeof src, "%s", ss);
             acct_unlock(ca);
             if (!strcmp(st, "expired")) continue;
@@ -791,8 +830,18 @@ static int try_complete(Req *r, ClaudeAcct *ca, const char *model, int think,
     UpCtx u = { r, 0 };
     ClaudeCB cb = { &u, upstream_on_event, NULL };
     long hs = 0;
+    // retries only happen when nothing was emitted; reset stop-seq state
+    sb_free(&r->pend); sb_init(&r->pend);
+    r->stopHit = 0; r->stopSeq[0] = 0;
     int rc = acct_complete(ca, model, think, promptText, opts, &cb, err, errlen, &hs);
-    if (rc == 0 && r->tp) tp_finish(r->tp, on_tagged, r);
+    if (rc == 0) {
+        if (r->pend.n && !r->stopHit) {
+            char *f = sb_steal(&r->pend);
+            emit_chunk(r, f);
+            free(f);
+        }
+        if (r->tp) tp_finish(r->tp, on_tagged, r);
+    }
     return rc;
 }
 
@@ -802,7 +851,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     const char *model = jstr(jget(req, "model"));
     if (!model || !*model) model = "claude-sonnet-4-5";
     int stream = jbool(jget(req, "stream"), 0);
-    JVal *msgs = jget(req, "messages");
+    const JVal *msgs = jget(req, "messages");
     if (!msgs || msgs->t != J_ARR || !msgs->len) { jfree(req); json_err(c, 400, "messages is required"); return; }
 
     // normalize
@@ -824,13 +873,15 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     }
     free(sys);
 
-    JVal *tools = jget(req, "tools");
+    // tools/toolChoice go to tagged_build_prompt which takes mutable JVal*
+    // (though it only reads) — use jget_mut on the mutable req tree.
+    JVal *tools = jget_mut(req, "tools");
     int hasTools = tools && tools->t == J_ARR && tools->len > 0;
-    JVal *toolChoice = jget(req, "tool_choice");
+    JVal *toolChoice = jget_mut(req, "tool_choice");
 
     // client-requested thinking (Anthropic "thinking" param) -> upstream extended mode
     int wantThink = 0;
-    JVal *th = jget(req, "thinking");
+    const JVal *th = jget(req, "thinking");
     if (th) {
         if (th->t == J_STR) wantThink = th->str && *th->str && strcmp(th->str, "disabled");
         else if (th->t == J_OBJ) {
@@ -850,11 +901,11 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     free(prompt);
     char *promptText = sb_steal(&pb);
 
-    // options passthrough
+    // options passthrough (stop_sequences is enforced client-side; claude.ai rejects it)
     JVal *opts = jobj_new();
-    const char *okeys[] = { "temperature", "top_p", "stop_sequences" };
-    for (int i = 0; i < 3; i++) {
-        JVal *v = jget(req, okeys[i]);
+    const char *okeys[] = { "temperature", "top_p" };
+    for (int i = 0; i < 2; i++) {
+        const JVal *v = jget(req, okeys[i]);
         if (v) { char *s = jdump(v); JVal *cp = jparse(s, strlen(s)); free(s); jobj_set(opts, okeys[i], cp ? cp : jnull_new()); }
     }
 
@@ -865,12 +916,23 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     r.c = c; r.stream = stream; r.hasTools = hasTools; r.model = model;
     r.inTok = inTok; r.maxResetMs = 0; r.blockOpen = 0; r.blockIdx = 0;
     r.language[0] = 0; strcpy(r.language, "md");
-    sb_init(&r.raw); sb_init(&r.utf);
+    sb_init(&r.raw); sb_init(&r.utf); sb_init(&r.pend);
+    const JVal *ss = jget(req, "stop_sequences");
+    if (ss && ss->t == J_ARR) {
+        for (size_t i = 0; i < ss->len && r.nstops < 8; i++) {
+            const char *s = jstr(jarr_at(ss, i));
+            if (s && *s) {
+                r.stops = realloc(r.stops, (r.nstops + 1) * sizeof(char *));
+                r.stops[r.nstops] = strdup(s);
+                if (strlen(s) > r.maxStop) r.maxStop = strlen(s);
+                r.nstops++;
+            }
+        }
+    }
     snprintf(r.msgId, sizeof r.msgId, "msg_%08lx%08lx", (unsigned long)arc4random(), (unsigned long)now_ms());
     if (hasTools) r.tp = tp_new();
 
-    int sentHeaders = 0;
-    if (stream) { sse_headers(c); sentHeaders = 1; stream_message_start(&r); }
+    if (stream) { sse_headers(c); stream_message_start(&r); }
 
     // rotation loop: hold the request across cooldowns instead of erroring;
     // only fail if nothing recovers within the deadline
@@ -939,7 +1001,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     }
 
     long outTok = est_tokens(r.raw.b ? r.raw.b : "");
-    const char *stop = r.stopTool ? "tool_use" : "end_turn";
+    const char *stop = r.stopTool ? "tool_use" : (r.stopHit ? "stop_sequence" : "end_turn");
     char exhaustMsg[512] = {0};
     if (!done) cooldown_note(exhaustMsg, sizeof exhaustMsg);
 
@@ -953,9 +1015,9 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             jobj_set(d, "text", jstr_new(em));
             char *js = jdump(d); jfree(d);
             stream_delta(&r, js); free(js);
-            stream_message_stop(&r, "error", outTok);
+            stream_message_stop(&r, "error", NULL, outTok);
         } else if (done) {
-            stream_message_stop(&r, stop, outTok);
+            stream_message_stop(&r, stop, r.stopHit ? r.stopSeq : NULL, outTok);
         } else {
             // never emitted anything: close gracefully with error text
             stream_open_block(&r, "{\"type\":\"text\",\"text\":\"\"}");
@@ -965,7 +1027,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             jobj_set(d, "text", jstr_new(em));
             char *js = jdump(d); jfree(d);
             stream_delta(&r, js); free(js);
-            stream_message_stop(&r, last429 ? "rate_limit" : "error", outTok);
+            stream_message_stop(&r, last429 ? "rate_limit" : "error", NULL, outTok);
         }
     } else {
         if (done) {
@@ -983,7 +1045,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                     jobj_set(b, "signature", jstr_new(""));
                     jarr_push(content, b);
                 }
-                JVal *calls = jget(parsed, "tool_calls");
+                const JVal *calls = jget(parsed, "tool_calls");
                 int keptCalls = 0, refusedAgent = 0;
                 if (calls && calls->t == J_ARR) {
                     for (size_t i = 0; i < calls->len; i++) {
@@ -991,7 +1053,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                         const char *cn0 = jstr(jget(tc, "name"));
                         if (is_agent_tool(cn0)) { refusedAgent = 1; continue; }
                         keptCalls++;
-                        JVal *args = jget(tc, "arguments");
+                        const JVal *args = jget(tc, "arguments");
                         char *aj = args ? jdump(args) : strdup("{}");
                         JVal *cp = jparse(aj, strlen(aj)); free(aj);
                         JVal *b = jobj_new();
@@ -1030,7 +1092,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             jobj_set(o, "model", jstr_new(model));
             jobj_set(o, "content", content);
             jobj_set(o, "stop_reason", jstr_new(stop));
-            jobj_set(o, "stop_sequence", jnull_new());
+            jobj_set(o, "stop_sequence", r.stopHit ? jstr_new(r.stopSeq) : jnull_new());
             JVal *u = jobj_new();
             jobj_set(u, "input_tokens", jnum_new(inTok));
             jobj_set(u, "output_tokens", jnum_new(outTok));
@@ -1044,7 +1106,9 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     }
 
     if (r.tp) tp_free(r.tp);
-    sb_free(&r.raw); sb_free(&r.utf);
+    sb_free(&r.raw); sb_free(&r.utf); sb_free(&r.pend);
+    for (int i = 0; i < r.nstops; i++) free(r.stops[i]);
+    free(r.stops);
     jfree(opts); jfree(norm); jfree(req);
 }
 
@@ -1055,7 +1119,7 @@ static void handle_count_tokens(Client *c, const char *body, size_t blen) {
     if (req) {
         char *s = flatten_system(jget(req, "system"));
         total += est_tokens(s); free(s);
-        JVal *msgs = jget(req, "messages");
+        const JVal *msgs = jget(req, "messages");
         if (msgs && msgs->t == J_ARR) {
             for (size_t i = 0; i < msgs->len; i++) {
                 JVal *m = msgs->items[i];
@@ -1063,7 +1127,7 @@ static void handle_count_tokens(Client *c, const char *body, size_t blen) {
                 total += est_tokens(t); free(t);
             }
         }
-        JVal *tools = jget(req, "tools");
+        const JVal *tools = jget(req, "tools");
         if (tools) { char *tj = jdump(tools); total += est_tokens(tj); free(tj); }
         jfree(req);
     }
@@ -1086,7 +1150,7 @@ static void handle_models(Client *c) {
             int skip = acct_cd(ca) > now_ms();
             const char *st = acct_status(ca);
             if (st && !strcmp(st, "expired")) skip = 1;
-            JVal *models = skip ? NULL : jget(acct_json(ca), "models");
+            const JVal *models = skip ? NULL : jget(acct_json(ca), "models");
             if (models && models->t == J_ARR) {
                 // copy ids while locked; models array can be replaced by get_user_info
                 for (size_t k = 0; k < models->len; k++) {
@@ -1159,6 +1223,7 @@ static void *conn_thread(void *arg) {
         if (!strncasecmp(p, "transfer-encoding:", 18) && strstr(p, "chunked")) chunked = 1;
         p = eol + 2;
     }
+    if (contentLength > 64 * 1024 * 1024) contentLength = 64 * 1024 * 1024; // cap body alloc
     // body
     char *body = NULL; size_t blen = 0;
     if (chunked) {
@@ -1196,7 +1261,8 @@ static void *conn_thread(void *arg) {
         }
     chunk_done:
         sb_free(&raw);
-        body = sb_steal(&out); blen = out.n;
+        blen = out.n;              // read before sb_steal resets it
+        body = sb_steal(&out);
     } else if (contentLength > 0) {
         size_t buffered = hdr.n - headLen;
         size_t need = (size_t)contentLength;

@@ -167,6 +167,9 @@ const JVal *jget(const JVal *obj, const char *key) {
     for (size_t i = 0; i < obj->klen; i++) if (!strcmp(obj->keys[i], key)) return obj->vals[i];
     return NULL;
 }
+JVal *jget_mut(JVal *obj, const char *key) {
+    return (JVal *)jget(obj, key);
+}
 const char *jstr(const JVal *v) {
     if (!v) return NULL;
     if (v->t == J_STR) return v->str;

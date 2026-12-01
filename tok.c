@@ -70,7 +70,13 @@ static int parse_header(const unsigned char *buf, size_t n,
     return 0;
 }
 
-static JVal *decrypt_payload(const char *path, const unsigned char *buf, size_t n,
+static int ct_memeq(const unsigned char *a, const unsigned char *b, size_t n) {
+    unsigned char d = 0;
+    for (size_t i = 0; i < n; i++) d |= (unsigned char)(a[i] ^ b[i]);
+    return d == 0;
+}
+
+static JVal *decrypt_payload(const unsigned char *buf, size_t n,
                              const unsigned char dk[64], char *err, size_t errlen) {
     const unsigned char *salt, *iv, *ct, *mac;
     uint32_t saltlen, ivlen, ctlen;
@@ -80,8 +86,9 @@ static JVal *decrypt_payload(const char *path, const unsigned char *buf, size_t 
     (void)salt; (void)saltlen;
     unsigned char calc[MAC_LEN];
     CCHmac(kCCHmacAlgSHA256, dk + KEY_LEN, KEY_LEN, buf, n - MAC_LEN, calc);
-    if (memcmp(calc, mac, MAC_LEN)) { snprintf(err, errlen, "bad password or corrupted file"); return NULL; }
+    if (!ct_memeq(calc, mac, MAC_LEN)) { snprintf(err, errlen, "bad password or corrupted file"); return NULL; }
     unsigned char *pt = malloc(ctlen + 16);
+    if (!pt) { snprintf(err, errlen, "out of memory"); return NULL; }
     size_t ptlen = 0;
     CCCryptorStatus st = CCCrypt(kCCDecrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding,
                                  dk, KEY_LEN, iv, ct, ctlen, pt, ctlen + 16, &ptlen);
@@ -99,7 +106,7 @@ JVal *tok_read_dk(const char *path, const unsigned char dk[64], char *err, size_
     if (!buf) { snprintf(err, errlen, "cannot read %s", path); return NULL; }
     if (n < 8 || memcmp(buf, "CTK1", 4)) { snprintf(err, errlen, "not a .tok file"); free(buf); return NULL; }
     // derive nothing here; dk must correspond to this file's salt (caller's job)
-    JVal *v = decrypt_payload(path, buf, n, dk, err, errlen);
+    JVal *v = decrypt_payload(buf, n, dk, err, errlen);
     free(buf);
     return v;
 }
@@ -115,7 +122,7 @@ JVal *tok_read(const char *path, const char *pass, char *err, size_t errlen) {
     }
     unsigned char dk[DK_LEN];
     tok_derive(pass, salt, saltlen, dk);
-    JVal *v = decrypt_payload(path, buf, n, dk, err, errlen);
+    JVal *v = decrypt_payload(buf, n, dk, err, errlen);
     free(buf);
     return v;
 }
@@ -177,6 +184,7 @@ unsigned char *slurp(const char *path, size_t *len) {
 
 int ensure_dir(const char *path) {
     char tmp[1200];
+    if (strlen(path) >= sizeof tmp) return -1;
     snprintf(tmp, sizeof tmp, "%s", path);
     for (char *p = tmp + 1; *p; p++) {
         if (*p == '/') {

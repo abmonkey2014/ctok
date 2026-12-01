@@ -89,7 +89,7 @@ void pool_derive(const char *pass, const unsigned char *salt, unsigned char dk[6
 static long now_ms(void) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); return ts.tv_sec * 1000L + ts.tv_nsec / 1000000; }
 
 JVal *pool_accounts(JVal *pool) {
-    JVal *a = jget(pool, "accounts");
+    JVal *a = jget_mut(pool, "accounts");
     if (!a || a->t != J_ARR) { a = jarr_new(); jobj_set(pool, "accounts", a); }
     return a;
 }
@@ -108,7 +108,7 @@ void acctj_set_cd(JVal *acct, long ms) { jobj_set(acct, "cd", jnum_new((double)m
 void pool_touch(JVal *pool) { jobj_set(pool, "updated", jnum_new((double)now_ms())); }
 
 // ---------- import addon .tok ----------
-static const char *find_session_key(JVal *cookies) {
+static const char *find_session_key(const JVal *cookies) {
     if (!cookies || cookies->t != J_ARR) return NULL;
     for (size_t i = 0; i < cookies->len; i++) {
         JVal *c = cookies->items[i];
@@ -122,8 +122,8 @@ int pool_import(const char *tokpath, const char *pass, char *err, size_t errlen)
     JVal *src = tok_read(tokpath, pass, err, errlen);
     if (!src) return -1;
     if (jnum(jget(src, "v"), 0) != 1) { snprintf(err, errlen, "unsupported .tok version"); jfree(src); return -1; }
-    JVal *accounts = jget(src, "accounts");
-    JVal *sessions = jget(src, "sessions");
+    const JVal *accounts = jget(src, "accounts");
+    const JVal *sessions = jget(src, "sessions");
     if (!accounts || accounts->t != J_ARR) { snprintf(err, errlen, "no accounts in .tok"); jfree(src); return -1; }
 
     // load or create pool
@@ -137,15 +137,15 @@ int pool_import(const char *tokpath, const char *pass, char *err, size_t errlen)
     if (!pool) pool = jobj_new();
     free(pp);
     pool_accounts(pool);   // ensure array
-    JVal *dst = jget(pool, "accounts");
+    JVal *dst = jget_mut(pool, "accounts");
 
     int added = 0, updated = 0;
     for (size_t i = 0; i < accounts->len; i++) {
         JVal *a = accounts->items[i];
         const char *id = jstr(jget(a, "id"));
         if (!id) continue;
-        JVal *sess = sessions ? jget(sessions, id) : NULL;
-        JVal *cookies = sess ? jget(sess, "cookies") : NULL;
+        const JVal *sess = sessions ? jget(sessions, id) : NULL;
+        const JVal *cookies = sess ? jget(sess, "cookies") : NULL;
         const char *sk = find_session_key(cookies);
         if (!sk) continue;
         JVal *ex = acct_by_id(pool, id);
@@ -159,7 +159,7 @@ int pool_import(const char *tokpath, const char *pass, char *err, size_t errlen)
         jobj_set(t, "cd", jnum_new(jnum(jget(a, "cd"), 0)));
         jobj_set(t, "cds", jnum_new(jnum(jget(a, "cds"), 0)));
         jobj_set(t, "cdSrc", jstr_new(jstr(jget(a, "cdSrc")) ? jstr(jget(a, "cdSrc")) : ""));
-        JVal *uv = jget(a, "usage");
+        const JVal *uv = jget(a, "usage");
         if (uv) { char *us = jdump(uv); JVal *up = jparse(us, strlen(us)); free(us); jobj_set(t, "usage", up ? up : jnull_new()); }
         else jobj_set(t, "usage", jnull_new());
         jobj_set(t, "nc", jnum_new(jnum(jget(a, "nc"), 0)));

@@ -22,6 +22,7 @@ const char *jerr(void);
 
 // accessors (NULL-safe)
 const JVal *jget(const JVal *obj, const char *key);
+JVal *jget_mut(JVal *obj, const char *key);      // mutable tree only
 const char *jstr(const JVal *v);                // J_STR -> str, J_NUM -> raw, else NULL
 long jnum(const JVal *v, long dflt);
 double jdouble(const JVal *v, double dflt);
