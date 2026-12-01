@@ -166,8 +166,11 @@ static void rename_argv(int argc, char **argv) {
             for (char **ep = environ; *ep; ep++) end = *ep + strlen(*ep) + 1;
         }
     }
-    if ((size_t)(end - start) < strlen(title) + 1) return;
-    memset(start, 0, (size_t)(end - start));
+    // argv/env strings are contiguous on macOS, but verify before memset:
+    // reject insane spans (launchd can lay them out differently)
+    size_t span = end > start ? (size_t)(end - start) : 0;
+    if (span < strlen(title) + 1 || span > 8192) return;
+    memset(start, 0, span);
     strcpy(start, title);
     for (int i = 1; i < argc; i++) argv[i] = NULL;
 }
