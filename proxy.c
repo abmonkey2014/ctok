@@ -527,7 +527,9 @@ static int upstream_on_event(void *vctx, JVal *ev) {
         if (df) { fwrite(txt, 1, strlen(txt), df); fputc('\n', df); fclose(df); }
     }
     if (r->upErrFlag) { free(txt); return 1; }   // upstream error event: abort stream
-    char *f = stop_filter(r, txt);
+    // never stop-filter tool-call DSL: a cut inside <tool_calls> JSON corrupts
+    // the protocol and the client sees raw markup instead of tool_use
+    char *f = !txt || !*txt ? NULL : (r->hasTools ? strdup(txt) : stop_filter(r, txt));
     free(txt);
     if (!f || !*f) { free(f); return 0; }
     int ab = emit_chunk(r, f);

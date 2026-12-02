@@ -702,12 +702,9 @@ int tp_finish(TaggedParser *p, int (*cb)(const TaggedEvent *, void *), void *ctx
             sb_free(&p->tagBuf); p->tagBuf.b = NULL; p->tagBuf.n = p->tagBuf.cap = 0;
         }
         if (p->inToolJSON) {
-            SB tmp; sb_init(&tmp);
-            sb_puts(&tmp, "<"); sb_puts(&tmp, p->toolTag); sb_puts(&tmp, ">");
-            sb_puts(&tmp, p->toolBuf.b ? p->toolBuf.b : "");
-            append_text(p, tmp.b, tmp.n, cb, ctx, &ab);
-            sb_free(&tmp);
-            p->inToolJSON = 0;
+            // stream ended mid-block: salvage if the JSON is complete,
+            // else finish_tool_json falls back to emitting it as text
+            finish_tool_json(p, !strcmp(p->toolTag, "tool_call"), cb, ctx, &ab);
         }
     }
     // model ignored the protocol entirely: emit buffered text as a plain answer
