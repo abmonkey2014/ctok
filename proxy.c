@@ -539,6 +539,23 @@ static int upstream_on_event(void *vctx, JVal *ev) {
 
 // ---------- message normalization ----------
 // normMsg: {"role","content","tool_calls":[{id,name,arguments}],"tool_call_id"}
+
+// upstream is stateless: the full history is resent every turn, so stale
+// tool payloads (file dumps, command output) dominate token cost. Keep the
+// tail of long strings so errors/results at the end survive.
+static char *trunc_mid(const char *s, size_t maxlen) {
+    size_t n = strlen(s);
+    if (n <= maxlen) return strdup(s);
+    size_t head = maxlen * 2 / 3, tail = maxlen - head;
+    SB b; sb_init(&b);
+    sb_putn(&b, s, head);
+    char m[96];
+    snprintf(m, sizeof m, "\n\n…[%zu chars truncated]…\n\n", n - maxlen);
+    sb_puts(&b, m);
+    sb_puts(&b, s + n - tail);
+    return sb_steal(&b);
+}
+
 static void norm_push(JVal *out, const char *role, const char *content,
                       JVal *calls, const char *tcid) {
     JVal *m = jobj_new();
@@ -581,18 +598,28 @@ static char *content_text(const JVal *content) {
     return strdup("");
 }
 
+#define NORM_KEEP_RECENT 6    // trailing messages sent verbatim
+#define NORM_TOOL_MAX   1200  // chars kept per stale tool_result payload
+#define NORM_ARGS_MAX   1500  // chars kept per stale tool_call arguments JSON
+#define NORM_TEXT_MAX   8000  // chars kept per stale plain-text message
+
 // Normalize Anthropic messages[] into normMsg array.
 static JVal *normalize_messages(const JVal *msgs) {
     JVal *out = jarr_new();
     if (!msgs || msgs->t != J_ARR) return out;
-    for (size_t i = 0; i < msgs->len; i++) {
+    size_t total = msgs->len;
+    for (size_t i = 0; i < total; i++) {
+        int recent = total - i <= NORM_KEEP_RECENT;
         JVal *m = msgs->items[i];
         const char *role = jstr(jget(m, "role"));
         if (!role) continue;
         const JVal *content = jget(m, "content");
         // string content fast path
         if (content && content->t == J_STR) {
-            norm_push(out, role, content->str, NULL, NULL);
+            char *txt = recent ? strdup(content->str ? content->str : "")
+                               : trunc_mid(content->str ? content->str : "", NORM_TEXT_MAX);
+            norm_push(out, role, txt, NULL, NULL);
+            free(txt);
             continue;
         }
         if (content && content->t == J_ARR) {
@@ -603,6 +630,7 @@ static JVal *normalize_messages(const JVal *msgs) {
             #define FLUSH_MSG() do { \
                 if (text.n || calls) { \
                     char *t = sb_steal(&text); \
+                    if (!recent) { char *tt = trunc_mid(t, NORM_TEXT_MAX); free(t); t = tt; } \
                     JVal *cc = calls; calls = NULL; \
                     norm_push(out, role, t, cc, NULL); \
                     free(t); \
@@ -623,6 +651,10 @@ static JVal *normalize_messages(const JVal *msgs) {
                     jobj_set(c, "name", jstr_new(cn ? cn : ""));
                     const JVal *inp = jget(bl, "input");
                     char *ij = inp ? jdump(inp) : strdup("{}");
+                    if (!recent && strlen(ij) > NORM_ARGS_MAX) {
+                        char *tj = trunc_mid(ij, NORM_ARGS_MAX);
+                        free(ij); ij = tj;
+                    }
                     jobj_set(c, "arguments", jstr_new(ij));
                     free(ij);
                     jarr_push(calls, c);
@@ -633,6 +665,10 @@ static JVal *normalize_messages(const JVal *msgs) {
                     if (inner && inner->t == J_STR) payload = strdup(inner->str ? inner->str : "");
                     else if (inner) payload = jdump(inner);
                     else payload = strdup("");
+                    if (!recent) {
+                        char *tp = trunc_mid(payload, NORM_TOOL_MAX);
+                        free(payload); payload = tp;
+                    }
                     char *js = jescape(payload, strlen(payload));
                     SB qb; sb_init(&qb); sb_ch(&qb, '"'); sb_puts(&qb, js); sb_ch(&qb, '"');
                     free(js);
