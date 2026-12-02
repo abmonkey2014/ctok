@@ -1334,6 +1334,39 @@ static void *conn_thread(void *arg) {
     return NULL;
 }
 
+// background warmer: acct_ready_upstream early-outs when warmAt/modelsAt are
+// fresh, so calling it on a timer keeps every account's upstream session hot
+// and pick_account never stalls a request on warmup/account-info fetches
+static void *prewarm_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        if (g_pool) {
+            JVal *accs = pool_accounts(g_pool);
+            size_t n = accs->len;
+            long now = now_ms();
+            for (size_t i = 0; i < n; i++) {
+                ClaudeAcct *ca = acct_for(i, accs->items[i]);
+                acct_lock(ca);
+                int skip = acct_cd(ca) > now;
+                const char *st = acct_status(ca);
+                if (st && !strcmp(st, "expired")) skip = 1;
+                const char *sk = acct_session_key(ca);
+                if (!sk || !*sk) skip = 1;
+                acct_unlock(ca);
+                if (skip) continue;
+                char err[256] = {0};
+                if (acct_ready_upstream(ca, err, sizeof err)) {
+                    char em[256];
+                    acct_lock(ca); snprintf(em, sizeof em, "%s", acct_email(ca)); acct_unlock(ca);
+                    fprintf(stderr, "[ctok] prewarm %s: %s\n", em, err);
+                }
+            }
+        }
+        sleep(60);
+    }
+    return NULL;
+}
+
 int proxy_serve(int port, char *err, size_t errlen) {
     // init account wrappers count
     if (g_pool) {
@@ -1341,6 +1374,8 @@ int proxy_serve(int port, char *err, size_t errlen) {
         g_naccts = accs->len;
         g_accts = calloc(g_naccts ? g_naccts : 1, sizeof *g_accts);
     }
+    pthread_t pt;
+    if (pthread_create(&pt, NULL, prewarm_thread, NULL) == 0) pthread_detach(pt);
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) { snprintf(err, errlen, "socket: %s", strerror(errno)); return -1; }
     int one = 1;
