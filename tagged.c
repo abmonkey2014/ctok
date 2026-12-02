@@ -693,6 +693,8 @@ int tp_feed(TaggedParser *p, const char *chunk, size_t n,
     return ab;
 }
 
+int tp_terminal_closed(const TaggedParser *p) { return p && p->terminalClosed; }
+
 int tp_finish(TaggedParser *p, int (*cb)(const TaggedEvent *, void *), void *ctx) {
     int ab = 0;
     if (!p->terminalClosed) {

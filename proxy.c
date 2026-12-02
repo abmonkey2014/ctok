@@ -112,6 +112,8 @@ typedef struct {
     long maxResetMs;        // cooldown hint from message_limit
     char upErr[512];        // upstream error event message
     int upErrFlag;
+    char upStop[64];        // upstream message_delta stop_reason (last attempt)
+    char upStopCat[64];     // upstream stop_details.category, for logs
     ClaudeAcct *acct;
     const char *model;      // client-facing model id
 } Req;
@@ -132,6 +134,14 @@ static char *ev_display_text(Req *r, JVal *ev) {
             r->upErrFlag = 1;
             return strdup("");
         }
+        return NULL;
+    }
+    if (!strcmp(type, "message_delta")) {
+        const JVal *d = jget(ev, "delta");
+        const char *sr = jstr(jget(d, "stop_reason"));
+        if (sr) snprintf(r->upStop, sizeof r->upStop, "%s", sr);
+        const char *cat = jstr(jget(jget(d, "stop_details"), "category"));
+        if (cat) snprintf(r->upStopCat, sizeof r->upStopCat, "%s", cat);
         return NULL;
     }
     // message_limit -> cooldown bookkeeping
@@ -871,6 +881,12 @@ static int try_complete(Req *r, ClaudeAcct *ca, const char *model, int think,
     // retries only happen when nothing was emitted; reset stop-seq state
     sb_free(&r->pend); sb_init(&r->pend);
     r->stopHit = 0; r->stopSeq[0] = 0;
+    // per-attempt upstream/tag state: a retry after upstream refusal must not
+    // inherit the previous attempt's parser position or event flags
+    r->upStop[0] = 0; r->upStopCat[0] = 0;
+    r->thinkingShown = 0; r->codeShown = 0;
+    r->useTool = 0; r->useToolEnd = 0; r->nextLanguage = 0;
+    if (r->tp) { tp_free(r->tp); r->tp = tp_new(); }
     int rc = acct_complete(ca, model, think, promptText, opts, &cb, err, errlen, &hs);
     if (rc == 0) {
         if (r->pend.n && !r->stopHit) {
@@ -978,7 +994,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     long deadline = now_ms() + 300000;   // 5 min max hold
     int last429 = 0;
     char lastErr[512] = "all accounts exhausted";
-    int done = 0, failedMidStream = 0;
+    int done = 0, failedMidStream = 0, lastTailed = 0;
 
     while (attempts < maxAttempts && !done && now_ms() < deadline) {
         ClaudeAcct *ca = NULL; char *upModel = NULL; int think = 0;
@@ -995,11 +1011,33 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
         char err[512] = {0};
         r.upErrFlag = 0; r.upErr[0] = 0;
         if (wantThink) think = 1;
+        size_t rawBefore = r.raw.n;
         int rc = try_complete(&r, ca, upModel, think, promptText, opts, err, sizeof err);
         free(upModel);
         if (rc == 0) {
             acct_set_status(ca, "active");
             acct_lock(ca); jobj_set(acct_json(ca), "cdSrc", jstr_new("")); acct_unlock(ca);
+            // upstream safeguard refusal (e.g. reasoning_extraction) ends the
+            // SSE mid-turn. If the attempt never reached a terminal block,
+            // rotate and try again — partial thinking stays visible as its
+            // own content block and the retry appends after it.
+            int tailed = r.stopTool || r.stopHit;
+            if (!tailed) {
+                if (r.stream) tailed = r.tp && tp_terminal_closed(r.tp);
+                else {
+                    const char *seg = r.raw.b ? r.raw.b + rawBefore : "";
+                    tailed = strstr(seg, "</final_answer>") || strstr(seg, "</tool_calls>") || strstr(seg, "</tool_call>");
+                }
+            }
+            lastTailed = tailed;
+            if (!strcmp(r.upStop, "refusal") && !tailed && attempts < maxAttempts && now_ms() < deadline) {
+                char em[256]; acct_lock(ca); snprintf(em, sizeof em, "%s", acct_email(ca)); acct_unlock(ca);
+                fprintf(stderr, "[ctok] %s upstream refusal (%s); retrying on next account\n",
+                        em, r.upStopCat[0] ? r.upStopCat : "safeguard");
+                snprintf(lastErr, sizeof lastErr, "upstream refusal (%s)",
+                         r.upStopCat[0] ? r.upStopCat : "safeguard");
+                continue;
+            }
             done = 1; break;
         }
         if (rc == -3) {
@@ -1040,6 +1078,17 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
 
     long outTok = est_tokens(r.raw.b ? r.raw.b : "");
     const char *stop = r.stopTool ? "tool_use" : (r.stopHit ? "stop_sequence" : "end_turn");
+    // propagate real upstream stop reasons (refusal, max_tokens, pause_turn, ...)
+    // when our own DSL parsing didn't already decide the outcome
+    if (!r.stopTool && !r.stopHit && r.upStop[0]) {
+        static const char *known[] = { "end_turn", "max_tokens", "stop_sequence",
+            "tool_use", "pause_turn", "refusal", "model_context_window_exceeded" };
+        for (size_t i = 0; i < sizeof known / sizeof *known; i++)
+            if (!strcmp(r.upStop, known[i])) { stop = r.upStop; break; }
+    }
+    // a completed answer shouldn't be reported as a refusal just because the
+    // upstream wrapper flagged the tail of the stream
+    if (!strcmp(stop, "refusal") && lastTailed) stop = "end_turn";
     char exhaustMsg[512] = {0};
     if (!done) cooldown_note(exhaustMsg, sizeof exhaustMsg);
 

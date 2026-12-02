@@ -186,6 +186,10 @@ static size_t resp_write(void *ptr, size_t size, size_t nmemb, void *ud) {
             while (dl && start[5 + dl] == '\r') dl--;
             char *js = strndup(start + 6, dl);
             if (js) {
+                if (getenv("CTOK_DEBUG")) {
+                    FILE *df = fopen("/tmp/ctok-sse.log", "a");
+                    if (df) { fprintf(df, "%s\n", js); fclose(df); }
+                }
                 JVal *ev = jparse(js, strlen(js));
                 free(js);
                 if (ev) {

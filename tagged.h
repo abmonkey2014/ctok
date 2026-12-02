@@ -39,6 +39,8 @@ void tp_free(TaggedParser *p);
 int tp_feed(TaggedParser *p, const char *chunk, size_t n,
             int (*cb)(const TaggedEvent *, void *), void *ctx);
 int tp_finish(TaggedParser *p, int (*cb)(const TaggedEvent *, void *), void *ctx);
+// 1 once a terminal block (</final_answer> or complete tool JSON) was seen
+int tp_terminal_closed(const TaggedParser *p);
 
 // Non-streaming tolerant parse of a complete model response.
 // Returns JVal object: {"thinking","tool_calls":[{name,arguments}...],"final_answer","has_final"}

@@ -165,17 +165,13 @@ static void rename_argv(int argc, char **argv) {
     const char *title = "ctok serve — breaking ToS by getting free claude code";
     if (strlen(title) + 1 > 400) return;
     char *start = argv[0];
-    // argv strings are contiguous on macOS; env strings follow them
+    // argv strings are contiguous; env strings follow them on macOS —
+    // stop at environ[0] so getenv() (e.g. CTOK_DEBUG) keeps working
     char *end = start;
     for (int i = 0; i < argc; i++) end = argv[i] + strlen(argv[i]) + 1;
-    if (environ && environ[0]) {
-        char *e0 = environ[0];
-        if (e0 >= end && e0 < end + 128) {
-            for (char **ep = environ; *ep; ep++) end = *ep + strlen(*ep) + 1;
-        }
-    }
-    // argv/env strings are contiguous on macOS, but verify before memset:
-    // reject insane spans (launchd can lay them out differently)
+    if (environ && environ[0] && environ[0] >= end && environ[0] < end + 128)
+        end = environ[0];
+    // verify before memset: reject insane spans (launchd can lay them out differently)
     size_t span = end > start ? (size_t)(end - start) : 0;
     if (span < strlen(title) + 1 || span > 8192) return;
     memset(start, 0, span);
