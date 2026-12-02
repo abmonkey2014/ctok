@@ -7,18 +7,21 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <termios.h>
+#include <pthread.h>
 
 static char g_home[1200];
-static int g_home_ok = 0;
 
-const char *pool_home(void) {
-    if (g_home_ok) return g_home;
+static void home_init(void) {
     const char *h = getenv("HOME");
     if (!h) h = "/tmp";
     snprintf(g_home, sizeof g_home, "%s/%s", h, POOL_DIR_NAME);
     ensure_dir(g_home);          // parents
     mkdir(g_home, 0755);         // the dir itself
-    g_home_ok = 1;
+}
+
+const char *pool_home(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, home_init);
     return g_home;
 }
 
@@ -53,6 +56,25 @@ static int b64dec(const char *in, unsigned char *out, size_t outcap) {
     return (int)n;
 }
 
+// atomic write (temp + rename) with mode bits; avoids torn files on crash
+static int write_atomic(const char *path, const void *data, size_t len, mode_t mode) {
+    size_t plen = strlen(path);
+    char *tmp = malloc(plen + 32);
+    if (!tmp) return -1;
+    sprintf(tmp, "%s.tmp.%ld", path, (long)getpid());
+    FILE *f = fopen(tmp, "wb");
+    int ok = 0;
+    if (f) {
+        ok = fwrite(data, 1, len, f) == len;
+        if (fclose(f) != 0) ok = 0;
+        if (ok) chmod(tmp, mode);
+        if (ok && rename(tmp, path) != 0) ok = 0;
+    }
+    if (!ok) unlink(tmp);
+    free(tmp);
+    return ok ? 0 : -1;
+}
+
 int pool_ensure_salt(unsigned char salt[16]) {
     char *sp = pool_file(POOL_SALT);
     size_t n = 0;
@@ -60,8 +82,7 @@ int pool_ensure_salt(unsigned char salt[16]) {
     if (b && n >= 16) { memcpy(salt, b, 16); free(b); free(sp); return 0; }
     free(b);
     arc4random_buf(salt, 16);
-    FILE *f = fopen(sp, "wb");
-    if (f) { fwrite(salt, 1, 16, f); fclose(f); chmod(sp, 0600); }
+    write_atomic(sp, salt, 16, 0600);
     free(sp);
     return 0;
 }
@@ -134,7 +155,33 @@ int pool_import(const char *tokpath, const char *pass, char *err, size_t errlen)
 
     char *pp = pool_file(POOL_TOK);
     JVal *pool = tok_read_dk(pp, dk, err, errlen);   // may not exist yet
-    if (!pool) pool = jobj_new();
+    if (!pool) {
+        struct stat st;
+        if (stat(pp, &st) == 0) {
+            // existing pool.tok exists but won't decrypt — back it up
+            // instead of silently discarding its accounts
+            char *bak = malloc(strlen(pp) + 64);
+            sprintf(bak, "%s.corrupt-%ld", pp, (long)time(NULL));
+            if (rename(pp, bak) == 0)
+                fprintf(stderr, "warning: existing pool.tok unreadable (%s); backed up to %s\n", err, bak);
+            else
+                fprintf(stderr, "warning: existing pool.tok unreadable (%s); backup failed\n", err);
+            free(bak);
+        }
+        pool = jobj_new();
+    }
+    if (pool->t != J_OBJ) {
+        // decrypts but isn't a pool object — back up and start fresh
+        char *bak = malloc(strlen(pp) + 64);
+        sprintf(bak, "%s.corrupt-%ld", pp, (long)time(NULL));
+        if (rename(pp, bak) == 0)
+            fprintf(stderr, "warning: existing pool.tok has unexpected payload; backed up to %s\n", bak);
+        else
+            fprintf(stderr, "warning: existing pool.tok has unexpected payload; backup failed\n");
+        free(bak);
+        jfree(pool);
+        pool = jobj_new();
+    }
     free(pp);
     pool_accounts(pool);   // ensure array
     JVal *dst = jget_mut(pool, "accounts");
@@ -160,7 +207,7 @@ int pool_import(const char *tokpath, const char *pass, char *err, size_t errlen)
         jobj_set(t, "cds", jnum_new(jnum(jget(a, "cds"), 0)));
         jobj_set(t, "cdSrc", jstr_new(jstr(jget(a, "cdSrc")) ? jstr(jget(a, "cdSrc")) : ""));
         const JVal *uv = jget(a, "usage");
-        if (uv) { char *us = jdump(uv); JVal *up = jparse(us, strlen(us)); free(us); jobj_set(t, "usage", up ? up : jnull_new()); }
+        if (uv) { char *us = jdump(uv); JVal *up = us ? jparse(us, strlen(us)) : NULL; free(us); jobj_set(t, "usage", up ? up : jnull_new()); }
         else jobj_set(t, "usage", jnull_new());
         jobj_set(t, "nc", jnum_new(jnum(jget(a, "nc"), 0)));
         jobj_set(t, "sessionKey", jstr_new(sk));
@@ -200,8 +247,7 @@ int pool_import(const char *tokpath, const char *pass, char *err, size_t errlen)
         char kb[128];
         b64enc(dk, 64, kb);
         char *kp = pool_file(POOL_KEY);
-        FILE *f = fopen(kp, "wb");
-        if (f) { fputs(kb, f); fclose(f); chmod(kp, 0600); }
+        write_atomic(kp, kb, strlen(kb), 0600);
         free(kp);
         memset(dk, 0, sizeof dk);
     }
@@ -234,6 +280,9 @@ JVal *pool_load_dk(const unsigned char dk[64], char *err, size_t errlen) {
     char *pp = pool_file(POOL_TOK);
     JVal *p = tok_read_dk(pp, dk, err, errlen);
     free(pp);
+    if (!p) return NULL;
+    if (p->t != J_OBJ) { snprintf(err, errlen, "pool payload is not an object"); jfree(p); return NULL; }
+    pool_accounts(p);   // normalize: ensure "accounts" array exists
     return p;
 }
 
@@ -277,8 +326,7 @@ int pool_unlock(const char *pass, char *err, size_t errlen) {
     // cache dk
     char kb[128]; b64enc(dk, 64, kb);
     char *kp = pool_file(POOL_KEY);
-    FILE *f = fopen(kp, "wb");
-    if (f) { fputs(kb, f); fclose(f); chmod(kp, 0600); }
+    write_atomic(kp, kb, strlen(kb), 0600);
     free(kp);
     memset(dk, 0, sizeof dk);
     return 0;

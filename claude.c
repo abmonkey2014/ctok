@@ -162,20 +162,35 @@ static size_t resp_write(void *ptr, size_t size, size_t nmemb, void *ud) {
     if (r->aborted) return 0;
     size_t n = size * nmemb;
     if (!r->is_sse) {
-        if (r->len + n + 1 > r->cap) { while (r->len + n + 1 > r->cap) r->cap = r->cap ? r->cap * 2 : 8192; r->buf = realloc(r->buf, r->cap); }
+        if (r->len + n + 1 > r->cap) {
+            while (r->len + n + 1 > r->cap) r->cap = r->cap ? r->cap * 2 : 8192;
+            char *nb = realloc(r->buf, r->cap);
+            if (!nb) return 0;
+            r->buf = nb;
+        }
         memcpy(r->buf + r->len, ptr, n); r->len += n; r->buf[r->len] = 0;
         return n;
     }
     // buffer first 16KB raw (for error-body diagnostics; HTTP/2 gives no
     // status line during write callback so we can't gate on status here)
     if (r->len < 16384) {
-        if (r->len + n + 1 > r->cap) { while (r->len + n + 1 > r->cap) r->cap = r->cap ? r->cap * 2 : 8192; r->buf = realloc(r->buf, r->cap); }
+        if (r->len + n + 1 > r->cap) {
+            while (r->len + n + 1 > r->cap) r->cap = r->cap ? r->cap * 2 : 8192;
+            char *nb = realloc(r->buf, r->cap);
+            if (!nb) return 0;
+            r->buf = nb;
+        }
         size_t take = n;
         if (r->len + take > 16384) take = 16384 - r->len;
         memcpy(r->buf + r->len, ptr, take); r->len += take; r->buf[r->len] = 0;
     }
     // SSE: append to pending, emit complete lines
-    if (r->plen + n + 1 > r->pcap) { while (r->plen + n + 1 > r->pcap) r->pcap = r->pcap ? r->pcap * 2 : 8192; r->pend = realloc(r->pend, r->pcap); }
+    if (r->plen + n + 1 > r->pcap) {
+        while (r->plen + n + 1 > r->pcap) r->pcap = r->pcap ? r->pcap * 2 : 8192;
+        char *np = realloc(r->pend, r->pcap);
+        if (!np) return 0;
+        r->pend = np;
+    }
     memcpy(r->pend + r->plen, ptr, n); r->plen += n; r->pend[r->plen] = 0;
     char *start = r->pend;
     char *nl;
@@ -282,8 +297,17 @@ static long claude_req(ClaudeAcct *a, const char *method, const char *url,
     return st;
 }
 
+// credential snapshot for requests that may outlive the account (e.g. the
+// detached conversation-DELETE thread): jar path + per-account ids only.
+// Borrowed pointers — caller guarantees they stay valid for the request.
+typedef struct { const char *jar; const char *anonId; const char *deviceId; } AcctNet;
+static AcctNet acct_net(ClaudeAcct *a) {
+    AcctNet n = { a->jar, a->anonId, a->deviceId };
+    return n;
+}
+
 // variant that also returns body (non-SSE)
-static long claude_req_body(ClaudeAcct *a, const char *method, const char *url,
+static long claude_req_body(AcctNet n, const char *method, const char *url,
                             const char *body, size_t bodylen,
                             const char *referer, char **out, size_t *outlen,
                             char *err, size_t errlen) {
@@ -294,8 +318,8 @@ static long claude_req_body(ClaudeAcct *a, const char *method, const char *url,
     curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, method);
     curl_easy_setopt(h, CURLOPT_TIMEOUT, 120L);
     curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 30L);
-    curl_easy_setopt(h, CURLOPT_COOKIEFILE, a->jar);
-    curl_easy_setopt(h, CURLOPT_COOKIEJAR, a->jar);
+    curl_easy_setopt(h, CURLOPT_COOKIEFILE, n.jar);
+    curl_easy_setopt(h, CURLOPT_COOKIEJAR, n.jar);
     curl_easy_setopt(h, CURLOPT_USERAGENT, UA);
     struct curl_slist *hdr = NULL;
     hdr = curl_slist_append(hdr, "accept: */*");
@@ -306,8 +330,8 @@ static long claude_req_body(ClaudeAcct *a, const char *method, const char *url,
     hdr = curl_slist_append(hdr, "anthropic-client-version: 1.0.0");
     hdr = curl_slist_append(hdr, "anthropic-client-sha: 882d9a7d43eced6a100e636e1dfdebc55764bd78");
     char anonbuf[80], devbuf[80];
-    snprintf(anonbuf, sizeof anonbuf, "anthropic-anonymous-id: %s", a->anonId);
-    snprintf(devbuf, sizeof devbuf, "anthropic-device-id: %s", a->deviceId);
+    snprintf(anonbuf, sizeof anonbuf, "anthropic-anonymous-id: %s", n.anonId);
+    snprintf(devbuf, sizeof devbuf, "anthropic-device-id: %s", n.deviceId);
     hdr = curl_slist_append(hdr, anonbuf);
     hdr = curl_slist_append(hdr, devbuf);
     char ref[300];
@@ -371,7 +395,7 @@ static int warmup(ClaudeAcct *a, char *err, size_t errlen) {
 
 static int get_user_info(ClaudeAcct *a, char *err, size_t errlen) {
     char *body = NULL; size_t blen = 0;
-    long st = claude_req_body(a, "GET", BASE "/api/account", NULL, 0, "/new", &body, &blen, err, errlen);
+    long st = claude_req_body(acct_net(a), "GET", BASE "/api/account", NULL, 0, "/new", &body, &blen, err, errlen);
     if (st != 200) {
         char snippet[200] = {0};
         if (body) { strncpy(snippet, body, sizeof snippet - 1); for (char *p = snippet; *p; p++) if (*p == '\n' || *p == '\r') *p = ' '; }
@@ -460,7 +484,7 @@ static int update_paprika(ClaudeAcct *a, int think, char *err, size_t errlen) {
     char *body = jdump(root);
     jfree(root);
     char *resp = NULL; size_t rl = 0;
-    long st = claude_req_body(a, "PUT", BASE "/api/account", body, strlen(body), "/new", &resp, &rl, err, errlen);
+    long st = claude_req_body(acct_net(a), "PUT", BASE "/api/account", body, strlen(body), "/new", &resp, &rl, err, errlen);
     free(body); free(resp);
     if (st != 200 && st != 202) { snprintf(err, errlen, "paprika HTTP %ld", st); return -1; }
     a->paprika_set = think ? 2 : 1;
@@ -481,7 +505,7 @@ static char *create_conversation(ClaudeAcct *a, const char *model, int think, ch
     char url[512];
     snprintf(url, sizeof url, BASE "/api/organizations/%s/chat_conversations", acct_org(a));
     char *resp = NULL; size_t rl = 0;
-    long st = claude_req_body(a, "POST", url, js, strlen(js), "/new", &resp, &rl, err, errlen);
+    long st = claude_req_body(acct_net(a), "POST", url, js, strlen(js), "/new", &resp, &rl, err, errlen);
     free(js);
     if (st != 200 && st != 201) { snprintf(err, errlen, "create conv HTTP %ld", st); free(resp); return NULL; }
     JVal *j = jparse(resp ? resp : "", rl);
@@ -533,7 +557,15 @@ static char *completion_body(const char *model, const char *promptText,
     return js;
 }
 
-typedef struct { ClaudeAcct *a; char org[80]; char *conv; } DelArg;
+// detached DELETE carries a credential snapshot, never the ClaudeAcct:
+// acct_free may run while the request is in flight
+typedef struct {
+    char *jar;
+    char anonId[40];
+    char deviceId[40];
+    char org[80];
+    char *conv;
+} DelArg;
 static void *del_thread(void *p) {
     DelArg *d = p;
     JVal *body = jobj_new();
@@ -543,19 +575,25 @@ static void *del_thread(void *p) {
     snprintf(ref, sizeof ref, "/chat/%s", d->conv);
     snprintf(url, sizeof url, BASE "/api/organizations/%s/chat_conversations/%s", d->org, d->conv);
     char err[128]; char *resp = NULL; size_t rl = 0;
-    claude_req_body(d->a, "DELETE", url, js, strlen(js), ref, &resp, &rl, err, sizeof err);
-    free(resp); free(js); free(d->conv); free(d);
+    AcctNet n = { d->jar, d->anonId, d->deviceId };
+    claude_req_body(n, "DELETE", url, js, strlen(js), ref, &resp, &rl, err, sizeof err);
+    free(resp); free(js); free(d->jar); free(d->conv); free(d);
     return NULL;
 }
 
 static void spawn_delete(ClaudeAcct *a, const char *convId) {
-    // caller must hold a->mu; org is copied so the thread never touches j
+    // caller must hold a->mu; everything the thread needs is copied out
     DelArg *d = malloc(sizeof *d);
-    d->a = a; d->conv = strdup(convId);
+    if (!d) return;
+    d->jar = strdup(a->jar);
+    d->conv = strdup(convId);
+    if (!d->jar || !d->conv) { free(d->jar); free(d->conv); free(d); return; }
+    memcpy(d->anonId, a->anonId, sizeof d->anonId);
+    memcpy(d->deviceId, a->deviceId, sizeof d->deviceId);
     snprintf(d->org, sizeof d->org, "%s", acct_org(a));
     pthread_t t;
     if (pthread_create(&t, NULL, del_thread, d) == 0) pthread_detach(t);
-    else { free(d->conv); free(d); }
+    else { free(d->jar); free(d->conv); free(d); }
 }
 
 void acct_delete_conv(ClaudeAcct *a, const char *convId) {

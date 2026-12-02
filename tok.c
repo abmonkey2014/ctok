@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <CommonCrypto/CommonCryptor.h>
 #include <CommonCrypto/CommonHMAC.h>
 
@@ -56,6 +57,7 @@ static int parse_header(const unsigned char *buf, size_t n,
                         const unsigned char **ct, uint32_t *ctlen,
                         const unsigned char **mac) {
     if (n < 8 + 4 + 4 + 4 + MAC_LEN || memcmp(buf, "CTK1", 4)) return -1;
+    if (buf[4] != 1 || buf[5] != 1) return -1;   // version / kdf id
     const unsigned char *p = buf + 8;
     *saltlen = rd32(p); p += 4;
     if (*saltlen > 4096 || p + *saltlen + 4 > buf + n) return -1;
@@ -154,17 +156,25 @@ int tok_write_dk(const char *path, const unsigned char salt[16], const unsigned 
 
     char *dir = strdup(path);
     char *slash = strrchr(dir, '/');
-    if (slash) { *slash = 0; ensure_dir(dir); }
+    if (slash) { *slash = 0; ensure_dir(dir); mkdir(dir, 0755); }  // ensure_dir skips last component
     free(dir);
 
-    FILE *f = fopen(path, "wb");
-    if (!f) { snprintf(err, errlen, "cannot open %s", path); free(json); free(ct); free(buf); return -1; }
+    // write temp + rename so a crash can't leave a torn file behind
+    size_t plen = strlen(path);
+    char *tmp = malloc(plen + 32);
+    if (!tmp) { snprintf(err, errlen, "out of memory"); free(json); free(ct); free(buf); return -1; }
+    sprintf(tmp, "%s.tmp.%ld", path, (long)getpid());
+    FILE *f = fopen(tmp, "wb");
+    if (!f) { snprintf(err, errlen, "cannot open %s", tmp); free(tmp); free(json); free(ct); free(buf); return -1; }
     size_t wr = fwrite(buf, 1, total, f);
-    int chmod_ok = chmod(path, 0600);
-    fclose(f);
-    (void)chmod_ok;
+    int ok = wr == total;
+    if (fclose(f) != 0) ok = 0;
+    if (ok) ok = chmod(tmp, 0600) == 0;
+    if (ok) ok = rename(tmp, path) == 0;
+    if (!ok) unlink(tmp);
+    free(tmp);
     free(json); free(ct); free(buf);
-    if (wr != total) { snprintf(err, errlen, "short write"); return -1; }
+    if (!ok) { snprintf(err, errlen, "write failed"); return -1; }
     return 0;
 }
 

@@ -4,6 +4,11 @@
 #include <stdio.h>
 #include <math.h>
 #include <ctype.h>
+#include <limits.h>
+#include <locale.h>
+#include <xlocale.h>
+
+#define MAX_DEPTH 200
 
 static const char *parse_err;
 const char *jerr(void) { return parse_err ? parse_err : "parse error"; }
@@ -27,8 +32,10 @@ void jfree(JVal *v) {
 
 static void *xrealloc(void *p, size_t n) { void *r = realloc(p, n); if (!r) { fprintf(stderr, "oom\n"); exit(1); } return r; }
 
+static size_t obj_find(const JVal *o, const char *key);
+
 // ---------- parser ----------
-typedef struct { const char *s, *p, *end; } P;
+typedef struct { const char *s, *p, *end; int depth; } P;
 
 static void ws(P *p) { while (p->p < p->end && (*p->p == ' ' || *p->p == '\t' || *p->p == '\n' || *p->p == '\r')) p->p++; }
 static int peek(P *p) { return p->p < p->end ? (unsigned char)*p->p : -1; }
@@ -48,6 +55,7 @@ static char *parse_string(P *p) {  // p->p at '"'; returns malloc'd unescaped
     while (p->p < p->end) {
         unsigned char c = (unsigned char)*p->p++;
         if (c == '"') { out[n] = 0; return out; }
+        if (c < 0x20) { parse_err = "control char in string"; free(out); return NULL; }
         if (c == '\\') {
             if (p->p >= p->end) break;
             char e = *p->p++;
@@ -62,15 +70,29 @@ static char *parse_string(P *p) {  // p->p at '"'; returns malloc'd unescaped
                 if (p->end - p->p < 4) { parse_err = "bad \\u"; free(out); return NULL; }
                 int cp = 0;
                 for (int i = 0; i < 4; i++) { int h = hexv((unsigned char)*p->p++); if (h < 0) { parse_err = "bad \\u"; free(out); return NULL; } cp = cp * 16 + h; }
-                // encode UTF-8 (no surrogate pairing; lone surrogates -> U+FFFD)
+                // pair high surrogate with a following \uDC00-\uDFFF
+                if (cp >= 0xD800 && cp <= 0xDBFF && p->end - p->p >= 6 &&
+                    p->p[0] == '\\' && p->p[1] == 'u') {
+                    int lo = 0, ok = 1;
+                    for (int i = 0; i < 4; i++) { int h = hexv((unsigned char)p->p[2 + i]); if (h < 0) { ok = 0; break; } lo = lo * 16 + h; }
+                    if (ok && lo >= 0xDC00 && lo <= 0xDFFF) {
+                        p->p += 6;
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                    }
+                }
+                // encode UTF-8 (unpaired surrogates -> U+FFFD)
                 if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
                 if (cp < 0x80) { if (n + 1 >= cap) { cap *= 2; out = xrealloc(out, cap); } out[n++] = (char)cp; }
                 else if (cp < 0x800) {
                     if (n + 2 >= cap) { cap *= 2; out = xrealloc(out, cap); }
                     out[n++] = (char)(0xC0 | (cp >> 6)); out[n++] = (char)(0x80 | (cp & 63));
-                } else {
+                } else if (cp < 0x10000) {
                     if (n + 3 >= cap) { cap *= 2; out = xrealloc(out, cap); }
                     out[n++] = (char)(0xE0 | (cp >> 12)); out[n++] = (char)(0x80 | ((cp >> 6) & 63)); out[n++] = (char)(0x80 | (cp & 63));
+                } else {
+                    if (n + 4 >= cap) { cap *= 2; out = xrealloc(out, cap); }
+                    out[n++] = (char)(0xF0 | (cp >> 18)); out[n++] = (char)(0x80 | ((cp >> 12) & 63));
+                    out[n++] = (char)(0x80 | ((cp >> 6) & 63)); out[n++] = (char)(0x80 | (cp & 63));
                 }
                 continue;
             }
@@ -111,12 +133,19 @@ static JVal *parse_obj(P *p) {
         if (!eat(p, ':')) { parse_err = "expected :"; free(k); jfree(o); return NULL; }
         JVal *v = parse_val(p);
         if (!v) { free(k); jfree(o); return NULL; }
-        if (o->klen == o->kcap) {
-            o->kcap = o->kcap ? o->kcap * 2 : 8;
-            o->keys = xrealloc(o->keys, o->kcap * sizeof(char*));
-            o->vals = xrealloc(o->vals, o->kcap * sizeof(JVal*));
+        // duplicate key: last wins, consistent with jobj_set
+        size_t di = obj_find(o, k);
+        if (di != (size_t)-1) {
+            free(o->keys[di]); jfree(o->vals[di]);
+            o->keys[di] = k; o->vals[di] = v;
+        } else {
+            if (o->klen == o->kcap) {
+                o->kcap = o->kcap ? o->kcap * 2 : 8;
+                o->keys = xrealloc(o->keys, o->kcap * sizeof(char*));
+                o->vals = xrealloc(o->vals, o->kcap * sizeof(JVal*));
+            }
+            o->keys[o->klen] = k; o->vals[o->klen] = v; o->klen++;
         }
-        o->keys[o->klen] = k; o->vals[o->klen] = v; o->klen++;
         if (eat(p, '}')) return o;
         if (!eat(p, ',')) { parse_err = "expected , or }"; jfree(o); return NULL; }
     }
@@ -126,9 +155,14 @@ static JVal *parse_val(P *p) {
     ws(p);
     int c = peek(p);
     if (c < 0) { parse_err = "eof"; return NULL; }
-    if (c == '"') { char *s = parse_string(p); if (!s) return NULL; JVal *v = jnew(J_STR); v->str = s; return v; }
-    if (c == '{') return parse_obj(p);
-    if (c == '[') return parse_arr(p);
+    if (c == '"') { char *s = parse_string(p); if (!s) return NULL; JVal *v = jnew(J_STR); if (!v) { free(s); return NULL; } v->str = s; return v; }
+    if (c == '{' || c == '[') {
+        if (p->depth >= MAX_DEPTH) { parse_err = "nesting too deep"; return NULL; }
+        p->depth++;
+        JVal *v = c == '{' ? parse_obj(p) : parse_arr(p);
+        p->depth--;
+        return v;
+    }
     if (c == 't' && p->end - p->p >= 4 && !memcmp(p->p, "true", 4)) { p->p += 4; JVal *v = jnew(J_BOOL); v->boolean = 1; return v; }
     if (c == 'f' && p->end - p->p >= 5 && !memcmp(p->p, "false", 5)) { p->p += 5; JVal *v = jnew(J_BOOL); return v; }
     if (c == 'n' && p->end - p->p >= 4 && !memcmp(p->p, "null", 4)) { p->p += 4; return jnew(J_NULL); }
@@ -145,14 +179,18 @@ static JVal *parse_val(P *p) {
         while (isdigit(peek(p))) p->p++;
     }
     JVal *v = jnew(J_NUM);
+    if (!v) return NULL;
     size_t n = (size_t)(p->p - start);
     v->str = malloc(n + 1); memcpy(v->str, start, n); v->str[n] = 0;
-    v->num = strtod(v->str, NULL);
+    // strtod_l with C locale so "1.5" parses correctly under any user locale
+    static locale_t c_loc;
+    if (!c_loc) c_loc = newlocale(LC_ALL_MASK, "C", (locale_t)0);
+    v->num = c_loc ? strtod_l(v->str, NULL, c_loc) : strtod(v->str, NULL);
     return v;
 }
 
 JVal *jparse(const char *s, size_t n) {
-    P p = { s, s, s + n };
+    P p = { s, s, s + n, 0 };
     parse_err = NULL;
     JVal *v = parse_val(&p);
     if (!v) return NULL;
@@ -176,7 +214,14 @@ const char *jstr(const JVal *v) {
     if (v->t == J_NUM) return v->str;
     return NULL;
 }
-long jnum(const JVal *v, long dflt) { return v && v->t == J_NUM ? (long)v->num : dflt; }
+long jnum(const JVal *v, long dflt) {
+    if (!v || v->t != J_NUM) return dflt;
+    double d = v->num;
+    if (!isfinite(d)) return dflt;
+    if (d >= (double)LONG_MAX) return LONG_MAX;
+    if (d <= (double)LONG_MIN) return LONG_MIN;
+    return (long)d;
+}
 double jdouble(const JVal *v, double dflt) { return v && v->t == J_NUM ? v->num : dflt; }
 int jbool(const JVal *v, int dflt) { return v ? (v->t == J_BOOL ? v->boolean : (v->t == J_NUM ? v->num != 0 : dflt)) : dflt; }
 const JVal *jarr_at(const JVal *arr, size_t i) { return (arr && arr->t == J_ARR && i < arr->len) ? arr->items[i] : NULL; }
@@ -184,8 +229,8 @@ size_t jarr_len(const JVal *arr) { return (arr && arr->t == J_ARR) ? arr->len : 
 
 // ---------- constructors ----------
 JVal *jstr_new(const char *s) { JVal *v = jnew(J_STR); v->str = strdup(s ? s : ""); return v; }
-JVal *jstrn_new(const char *s, size_t n) { JVal *v = jnew(J_STR); v->str = malloc(n + 1); memcpy(v->str, s, n); v->str[n] = 0; return v; }
-JVal *jnum_new(double d) { JVal *v = jnew(J_NUM); char b[64]; snprintf(b, sizeof b, "%.17g", d); v->str = strdup(b); v->num = d; return v; }
+JVal *jstrn_new(const char *s, size_t n) { if (!s) n = 0; JVal *v = jnew(J_STR); v->str = malloc(n + 1); if (n) memcpy(v->str, s, n); v->str[n] = 0; return v; }
+JVal *jnum_new(double d) { if (!isfinite(d)) d = 0; JVal *v = jnew(J_NUM); char b[64]; snprintf(b, sizeof b, "%.17g", d); v->str = strdup(b); v->num = d; return v; }
 JVal *jbool_new(int b) { JVal *v = jnew(J_BOOL); v->boolean = !!b; return v; }
 JVal *jnull_new(void) { return jnew(J_NULL); }
 JVal *jarr_new(void) { return jnew(J_ARR); }
@@ -236,7 +281,7 @@ char *jescape(const char *s, size_t n) {
     return out;
 }
 
-typedef struct { char *buf; size_t len, cap; int pretty, depth; } SB;
+typedef struct { char *buf; size_t len, cap; int pretty, depth, lvl; } SB;
 static void sb_put(SB *b, const char *s, size_t n) {
     if (b->len + n + 1 > b->cap) { while (b->len + n + 1 > b->cap) b->cap = b->cap ? b->cap * 2 : 256; b->buf = xrealloc(b->buf, b->cap); }
     memcpy(b->buf + b->len, s, n); b->len += n; b->buf[b->len] = 0;
@@ -246,6 +291,7 @@ static void sb_ch(SB *b, char c) { sb_put(b, &c, 1); }
 static void sb_indent(SB *b) { if (b->pretty) for (int i = 0; i < b->depth; i++) sb_str(b, "  "); }
 
 static void dump_val(SB *b, const JVal *v) {
+    if (++b->lvl > MAX_DEPTH) { b->lvl--; sb_str(b, "null"); return; }
     switch (v->t) {
     case J_NULL: sb_str(b, "null"); break;
     case J_BOOL: sb_str(b, v->boolean ? "true" : "false"); break;
@@ -284,9 +330,11 @@ static void dump_val(SB *b, const JVal *v) {
         }
         sb_ch(b, '}'); break;
     }
+    b->lvl--;
 }
 
 static char *dump_common(const JVal *v, int pretty) {
+    if (!v) return strdup("null");
     SB b = {0};
     b.pretty = pretty;
     dump_val(&b, v);

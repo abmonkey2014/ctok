@@ -8,7 +8,8 @@
 typedef struct { char *b; size_t n, cap; } SB;
 static void sb_init(SB *s) { s->b = NULL; s->n = 0; s->cap = 0; }
 static void sb_putn(SB *s, const char *p, size_t n) {
-    if (s->n + n + 1 > s->cap) { while (s->n + n + 1 > s->cap) s->cap = s->cap ? s->cap * 2 : 256; s->b = realloc(s->b, s->cap); }
+    if (n > (size_t)-1 - s->n - 1) return;
+    if (s->n + n + 1 > s->cap) { size_t need = s->n + n + 1; while (s->cap < need) { size_t nc = s->cap ? s->cap * 2 : 256; s->cap = nc > s->cap ? nc : need; } s->b = realloc(s->b, s->cap); }
     memcpy(s->b + s->n, p, n); s->n += n; s->b[s->n] = 0;
 }
 static void sb_puts(SB *s, const char *p) { sb_putn(s, p, strlen(p)); }
@@ -59,10 +60,10 @@ static const JVal *map_field(const JVal *m, const char *key) {
     return (v && v->t == J_OBJ) ? v : NULL;
 }
 
-static void format_tools(SB *out, JVal *tools) {
+static void format_tools(SB *out, const JVal *tools) {
     if (!tools || tools->t != J_ARR) return;
     for (size_t i = 0; i < tools->len; i++) {
-        JVal *tool = tools->items[i];
+        const JVal *tool = tools->items[i];
         const JVal *fn = tool;
         const char *tt = jstr(jget(tool, "type"));
         if (tt && !strcmp(tt, "function")) {
@@ -127,7 +128,7 @@ static void format_tools(SB *out, JVal *tools) {
     }
 }
 
-static char *tool_choice_instruction(JVal *tc) {
+static char *tool_choice_instruction(const JVal *tc) {
     if (!tc) return strdup("");
     // string form
     if (tc->t == J_STR) {
@@ -204,7 +205,7 @@ char *sanitize_system(const char *s) {
 }
 
 // ---------- prompt builders ----------
-static void append_assistant(SB *parts, JVal *m, int parallel) {
+static void append_assistant(SB *parts, const JVal *m, int parallel) {
     const char *content = jstr(jget(m, "content"));
     const JVal *calls = jget(m, "tool_calls");
     size_t ncalls = (calls && calls->t == J_ARR) ? calls->len : 0;
@@ -256,7 +257,7 @@ static void append_assistant(SB *parts, JVal *m, int parallel) {
     jfree(payloads);
 }
 
-char *tagged_build_prompt(JVal *normMsgs, JVal *tools, JVal *toolChoice, int allowThink) {
+char *tagged_build_prompt(const JVal *normMsgs, const JVal *tools, const JVal *toolChoice, int allowThink) {
     SB parts; sb_init(&parts);
     // FormatTaggedPrompt: base + optional tools section (only when tools text non-empty)
     SB toolsText; sb_init(&toolsText);
@@ -270,7 +271,7 @@ char *tagged_build_prompt(JVal *normMsgs, JVal *tools, JVal *toolChoice, int all
     sb_free(&toolsText);
     sb_puts(&parts, "\n\n");   // join separator before first message part
     for (size_t i = 0; i < normMsgs->len; i++) {
-        JVal *m = normMsgs->items[i];
+        const JVal *m = normMsgs->items[i];
         const char *role = jstr(jget(m, "role"));
         const char *content = jstr(jget(m, "content"));
         if (!role) continue;
@@ -296,10 +297,10 @@ char *tagged_build_prompt(JVal *normMsgs, JVal *tools, JVal *toolChoice, int all
     return sb_steal(&parts);
 }
 
-char *plain_build_prompt(JVal *normMsgs) {
+char *plain_build_prompt(const JVal *normMsgs) {
     SB b; sb_init(&b);
     for (size_t i = 0; i < normMsgs->len; i++) {
-        JVal *m = normMsgs->items[i];
+        const JVal *m = normMsgs->items[i];
         const char *role = jstr(jget(m, "role"));
         const char *content = jstr(jget(m, "content"));
         if (!content || !*content) continue;
@@ -333,8 +334,8 @@ static int read_block(const char *s, const char *end, size_t *pos, const char *t
     if ((size_t)(end - p) < opl || memcmp(p, open, opl)) return -1;
     const char *start = p + opl;
     const char *e = start;
-    while (e + cl <= end && memcmp(e, close, cl)) e++;
-    if (e + cl > end) return -1;
+    while ((size_t)(end - e) >= cl && memcmp(e, close, cl)) e++;
+    if ((size_t)(end - e) < cl) return -1;
     *out = strndup(start, (size_t)(e - start));
     *pos = (size_t)(e + cl - s);
     return 0;
@@ -347,11 +348,16 @@ static int parse_tool_call_item(JVal *item, char **name, char **argsJson, char *
     // TrimSpace(name)
     while (*nm == ' ' || *nm == '\t' || *nm == '\n' || *nm == '\r' || *nm == '\v' || *nm == '\f') nm++;
     const JVal *args = jget(item, "arguments");
-    if (!args || args->t != J_OBJ) { snprintf(err, errlen, "tool_call.arguments must be an object"); return -1; }
+    // tolerate arguments given as a JSON-encoded string
+    JVal *argsVal = NULL;
+    if (args && args->t == J_STR && args->str) argsVal = jparse(args->str, strlen(args->str));
+    const JVal *av = argsVal ? argsVal : args;
+    if (!av || av->t != J_OBJ) { snprintf(err, errlen, "tool_call.arguments must be an object"); jfree(argsVal); return -1; }
     size_t nl = strlen(nm);
     while (nl && (nm[nl-1] == ' ' || nm[nl-1] == '\t' || nm[nl-1] == '\n' || nm[nl-1] == '\r' || nm[nl-1] == '\v' || nm[nl-1] == '\f')) nl--;
     *name = strndup(nm, nl);
-    *argsJson = jdump(args);
+    *argsJson = jdump(av);
+    jfree(argsVal);
     return 0;
 }
 
@@ -592,8 +598,9 @@ static void finish_tool_json(TaggedParser *p, int single, int (*cb)(const Tagged
 }
 
 // parse already-parsed JSON payload (single object or array) into calls
-int parse_tool_block_raw(JVal *payload, int single, JVal *outCalls, char *err, size_t errlen) {
+static int parse_tool_block_raw(JVal *payload, int single, JVal *outCalls, char *err, size_t errlen) {
     if (single) {
+        if (payload->t == J_ARR && payload->len == 1) payload = payload->items[0];
         char *nm = NULL, *aj = NULL;
         if (parse_tool_call_item(payload, &nm, &aj, err, errlen)) return -1;
         JVal *o = jobj_new();
@@ -618,8 +625,15 @@ int parse_tool_block_raw(JVal *payload, int single, JVal *outCalls, char *err, s
     return 0;
 }
 
+#define TOOLJSON_CAP ((size_t)1 << 20)
+static void tool_buf_put(TaggedParser *p, const char *s, size_t n) {
+    if (p->toolBuf.n >= TOOLJSON_CAP) return;
+    size_t room = TOOLJSON_CAP - p->toolBuf.n;
+    sb_putn(&p->toolBuf, s, n < room ? n : room);
+}
+
 static void emit_raw(TaggedParser *p, const char *s, size_t n, int (*cb)(const TaggedEvent *, void *), void *ctx, int *ab) {
-    if (p->inToolJSON) { sb_putn(&p->toolBuf, s, n); return; }
+    if (p->inToolJSON) { tool_buf_put(p, s, n); return; }
     append_text(p, s, n, cb, ctx, ab);
 }
 
@@ -629,7 +643,7 @@ static void handle_tag(TaggedParser *p, const char *tag, int (*cb)(const TaggedE
     if (p->inToolJSON) {
         char expect[40];
         snprintf(expect, sizeof expect, "</%s>", p->toolTag);
-        if (strcmp(tag, expect)) { sb_puts(&p->toolBuf, tag); return; }
+        if (strcmp(tag, expect)) { tool_buf_put(p, tag, strlen(tag)); return; }
     }
     if (p->textMode == 1 && strcmp(tag, "</think>")) { append_text(p, tag, strlen(tag), cb, ctx, ab); return; }
     if (!strcmp(tag, "<think>")) {

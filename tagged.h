@@ -14,10 +14,10 @@
 // tools: raw Anthropic/OpenAI tools array (may be OpenAI {type:function,function:{...}} or direct)
 // toolChoice: raw JSON (string or object) or NULL
 // Returns malloc'd prompt text.
-char *tagged_build_prompt(JVal *normMsgs, JVal *tools, JVal *toolChoice, int allowThink);
+char *tagged_build_prompt(const JVal *normMsgs, const JVal *tools, const JVal *toolChoice, int allowThink);
 
 // Build the plain (no-tools) prompt: concatenated sanitized contents.
-char *plain_build_prompt(JVal *normMsgs);
+char *plain_build_prompt(const JVal *normMsgs);
 
 // Sanitize client boilerplate out of a system prompt (Claude Code / Codex preamble).
 char *sanitize_system(const char *s);

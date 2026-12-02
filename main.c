@@ -123,8 +123,9 @@ static int cmd_refresh(int argc, char **argv) {
         jobj_set(a, "modelsAt", jnum_new(0));
         n++;
     }
-    pool_save_current(p);
+    int rc = pool_save_current(p);
     jfree(p);
+    if (rc) { fprintf(stderr, "failed to save pool state\n"); return 1; }
     restart_proxy();
     printf("Refreshed %d account(s); proxy restarted.\n", n);
     return 0;
@@ -168,7 +169,10 @@ static void rename_argv(int argc, char **argv) {
     // argv strings are contiguous; env strings follow them on macOS —
     // stop at environ[0] so getenv() (e.g. CTOK_DEBUG) keeps working
     char *end = start;
-    for (int i = 0; i < argc; i++) end = argv[i] + strlen(argv[i]) + 1;
+    for (int i = 0; i < argc; i++) {
+        char *e = argv[i] + strlen(argv[i]) + 1;
+        if (e > end) end = e;   // argv strings aren't guaranteed address-ordered
+    }
     if (environ && environ[0] && environ[0] >= end && environ[0] < end + 128)
         end = environ[0];
     // verify before memset: reject insane spans (launchd can lay them out differently)
@@ -201,10 +205,16 @@ static int port_healthy(int port) {
 }
 
 static int cmd_serve(int argc, char **argv) {
+    // NOTE: called with the real argv (argv[1] == "serve") so rename_argv
+    // can use the full arg block — the shifted argv is too small for the title
     int port = POOL_PORT, daemon = 0;
-    for (int i = 0; i < argc; i++) {
-        if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--daemon")) daemon = 1;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--port")) {
+            if (++i >= argc) { fprintf(stderr, "--port needs a value\n"); return 2; }
+            port = atoi(argv[i]);
+            if (port < 1 || port > 65535) { fprintf(stderr, "bad port: %s\n", argv[i]); return 2; }
+        } else if (!strcmp(argv[i], "--daemon")) daemon = 1;
+        else { fprintf(stderr, "unknown option: %s\n", argv[i]); return 2; }
     }
     if (port_healthy(port)) {
         printf("ctok proxy already running on :%d\n", port);
@@ -235,6 +245,7 @@ static char *which(const char *name) {
     const char *path = getenv("PATH");
     if (!path) path = "/usr/bin:/bin";
     char *copy = strdup(path), *save = NULL;
+    if (!copy) return NULL;
     for (char *d = strtok_r(copy, ":", &save); d; d = strtok_r(NULL, ":", &save)) {
         char cand[1200];
         snprintf(cand, sizeof cand, "%s/%s", d, name);
@@ -244,12 +255,15 @@ static char *which(const char *name) {
     return NULL;
 }
 
-static void write_file(const char *path, const char *content, int mode) {
+static int write_file(const char *path, const char *content, int mode) {
     FILE *f = fopen(path, "w");
-    if (!f) return;
+    if (!f) return -1;
     fputs(content, f);
-    fclose(f);
+    int bad = ferror(f);
+    if (fclose(f)) bad = 1;   // catches flush-time errors ferror misses
+    if (bad) return -1;
     chmod(path, mode);
+    return 0;
 }
 
 static const char *WRAPPER_TMPL =
@@ -288,6 +302,7 @@ static int is_our_wrapper(const char *path) {
 static int cmd_setup(int argc, char **argv) {
     (void)argc; (void)argv;
     const char *home = getenv("HOME");
+    if (!home) home = "/tmp";   // same fallback as pool_home()
     char bindir[1200], ctdir[1200];
     snprintf(bindir, sizeof bindir, "%s/.claude-pool/bin", home);
     snprintf(ctdir, sizeof ctdir, "%s/.claude-pool/profile", home);
@@ -297,12 +312,36 @@ static int cmd_setup(int argc, char **argv) {
     // copy ourselves as ctok binary for the daemon path
     char self[1200], dst[1400];
     uint32_t sz = sizeof self;
-    _NSGetExecutablePath(self, &sz);
-    snprintf(dst, sizeof dst, "%s/ctok", bindir);
-    {
-        FILE *in = fopen(self, "rb"); FILE *out = fopen(dst, "wb");
-        if (in && out) { char b[65536]; size_t n; while ((n = fread(b, 1, sizeof b, in))) fwrite(b, 1, n, out); }
-        if (in) fclose(in); if (out) { fclose(out); chmod(dst, 0755); }
+    if (_NSGetExecutablePath(self, &sz) != 0) {
+        fprintf(stderr, "warning: cannot resolve own path; %s/ctok not installed\n", bindir);
+    } else {
+        snprintf(dst, sizeof dst, "%s/ctok", bindir);
+        // if we're already the deployed binary, fopen(dst,"wb") would
+        // truncate the running executable — skip the copy entirely
+        char rp1[1200], rp2[1400];
+        int same = realpath(self, rp1) && realpath(dst, rp2) && !strcmp(rp1, rp2);
+        if (same) {
+            chmod(dst, 0755);
+        } else {
+            // write to a temp then rename so a failed copy can't leave a torn binary
+            char tmp[1500];
+            snprintf(tmp, sizeof tmp, "%s.tmp", dst);
+            FILE *in = fopen(self, "rb"), *out = fopen(tmp, "wb");
+            int ok = in && out;
+            if (ok) {
+                char b[65536]; size_t n;
+                while ((n = fread(b, 1, sizeof b, in)))
+                    if (fwrite(b, 1, n, out) != n) { ok = 0; break; }
+            }
+            if (in) fclose(in);
+            if (out && fclose(out)) ok = 0;
+            if (ok && chmod(tmp, 0755) == 0 && rename(tmp, dst) == 0) {
+                // installed
+            } else {
+                unlink(tmp);
+                fprintf(stderr, "warning: could not install %s\n", dst);
+            }
+        }
     }
 
     char *real = which("claude");
@@ -356,7 +395,12 @@ static int cmd_setup(int argc, char **argv) {
 
     char w[4096];
     snprintf(w, sizeof w, WRAPPER_TMPL, POOL_PORT, POOL_PORT, realpath);
-    write_file(wrapperpath, w, 0755);
+    if (write_file(wrapperpath, w, 0755)) {
+        fprintf(stderr, "could not write wrapper to %s\n", wrapperpath);
+        if (yes) rename(realpath, real);   // put the real binary back
+        free(real);
+        return 1;
+    }
     printf("Wrapper installed: %s -> %s\n", wrapperpath, realpath);
     if (!yes) {
         printf("Add %s to your PATH, e.g.:\n  export PATH=\"$HOME/.claude-pool/bin:$PATH\"\n", bindir);
@@ -370,6 +414,7 @@ static int cmd_setup(int argc, char **argv) {
 static int cmd_uninstall(int argc, char **argv) {
     (void)argc; (void)argv;
     const char *home = getenv("HOME");
+    if (!home) home = "/tmp";
     int removed = 0;
     // scan PATH dirs + pool bin for our wrapper / .real pairs
     char dirs[64][1200]; int nd = 0;
@@ -382,17 +427,21 @@ static int cmd_uninstall(int argc, char **argv) {
     }
     snprintf(dirs[nd++], 1200, "%s/.claude-pool/bin", home);
     for (int i = 0; i < nd; i++) {
-        char wp[1400], rp[1400], op[1400];
+        char wp[1400], rp[1400];
         snprintf(wp, sizeof wp, "%s/claude", dirs[i]);
         snprintf(rp, sizeof rp, "%s/claude.real", dirs[i]);
-        snprintf(op, sizeof op, "%s/claude", dirs[i]);
         if (is_our_wrapper(wp) && access(rp, F_OK) == 0) {
             char tmp[1400];
             snprintf(tmp, sizeof tmp, "%s/ctok-removed-claude", dirs[i]);
-            rename(op, tmp);
-            rename(rp, op);
-            printf("Restored %s\n", op);
-            removed = 1;
+            int moved = rename(wp, tmp) == 0;
+            if (moved && rename(rp, wp) == 0) {
+                unlink(tmp);   // our wrapper copy — no longer needed
+                printf("Restored %s\n", wp);
+                removed = 1;
+            } else {
+                if (moved) rename(tmp, wp);   // roll back so claude isn't left missing
+                fprintf(stderr, "could not restore %s\n", wp);
+            }
         } else if (is_our_wrapper(wp)) {
             unlink(wp);
             printf("Removed wrapper %s\n", wp);
@@ -412,8 +461,22 @@ static int cmd_status(int argc, char **argv) {
     printf("pool dir: %s\n", pool_home());
     printf("unlocked: %s\n", pool_is_unlocked() ? "yes" : "no");
     // probe proxy
-    int up = system("curl -sf -m 2 -o /dev/null http://127.0.0.1:8317/health 2>/dev/null") == 0;
-    printf("proxy :8317 -> %s\n", up ? "running" : "not running");
+    char hc[200];
+    snprintf(hc, sizeof hc, "curl -sf -m 2 -o /dev/null http://127.0.0.1:%d/health 2>/dev/null", POOL_PORT);
+    int up = system(hc) == 0;
+    printf("proxy :%d -> %s\n", POOL_PORT, up ? "running" : "not running");
+    // cheap self-heal check: Claude Code updates can overwrite the wrapper —
+    // if claude exists, isn't our wrapper, but a .real sibling does, setup was undone
+    char *cl = which("claude");
+    if (cl) {
+        if (!is_our_wrapper(cl)) {
+            char rp[1500];
+            snprintf(rp, sizeof rp, "%s.real", cl);
+            if (access(rp, F_OK) == 0)
+                printf("note: %s is not the ctok wrapper but %s exists — run: ctok setup\n", cl, rp);
+        }
+        free(cl);
+    }
     JVal *pool = load_pool_or_err();
     if (pool) { print_accounts(pool, 0); jfree(pool); }
     return 0;
@@ -439,7 +502,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "list")) return cmd_list(argc - 1, argv + 1);
     if (!strcmp(cmd, "unlock")) return cmd_unlock(argc - 1, argv + 1);
     if (!strcmp(cmd, "lock")) return cmd_lock(argc - 1, argv + 1);
-    if (!strcmp(cmd, "serve")) return cmd_serve(argc - 1, argv + 1);
+    if (!strcmp(cmd, "serve")) return cmd_serve(argc, argv);
     if (!strcmp(cmd, "setup")) return cmd_setup(argc - 1, argv + 1);
     if (!strcmp(cmd, "uninstall")) return cmd_uninstall(argc - 1, argv + 1);
     if (!strcmp(cmd, "status")) return cmd_status(argc - 1, argv + 1);

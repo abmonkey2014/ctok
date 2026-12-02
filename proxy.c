@@ -574,12 +574,16 @@ static char *trunc_mid(const char *s, size_t maxlen) {
     size_t n = strlen(s);
     if (n <= maxlen) return strdup(s);
     size_t head = maxlen * 2 / 3, tail = maxlen - head;
+    // don't split multibyte chars at the cut points
+    while (head > 0 && ((unsigned char)s[head] & 0xC0) == 0x80) head--;
+    size_t tpos = n - tail;
+    while (tpos < n && ((unsigned char)s[tpos] & 0xC0) == 0x80) tpos++;
     SB b; sb_init(&b);
     sb_putn(&b, s, head);
     char m[96];
     snprintf(m, sizeof m, "\n\n…[%zu chars truncated]…\n\n", n - maxlen);
     sb_puts(&b, m);
-    sb_puts(&b, s + n - tail);
+    sb_puts(&b, s + tpos);
     return sb_steal(&b);
 }
 
@@ -742,7 +746,12 @@ static char *flatten_system(const JVal *sys) {
 // ---------- account selection ----------
 static ClaudeAcct *acct_for(size_t idx, JVal *acctJson) {
     pthread_mutex_lock(&g_mu);
-    if (!g_accts) {
+    if (idx >= g_naccts) {
+        size_t nn = idx + 1;
+        g_accts = realloc(g_accts, nn * sizeof *g_accts);
+        memset(g_accts + g_naccts, 0, (nn - g_naccts) * sizeof *g_accts);
+        g_naccts = nn;
+    } else if (!g_accts) {
         g_accts = calloc(g_naccts ? g_naccts : 1, sizeof *g_accts);
     }
     if (!g_accts[idx]) g_accts[idx] = acct_new(acctJson);
@@ -1001,7 +1010,10 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
         }
     }
     snprintf(r.msgId, sizeof r.msgId, "msg_%08lx%08lx", (unsigned long)arc4random(), (unsigned long)now_ms());
-    if (hasTools) r.tp = tp_new();
+    // tp only feeds the SSE writer; non-stream parses r.raw via tp_parse_tolerant.
+    // Creating it anyway makes tp_finish emit content_block SSE frames ahead of
+    // the JSON response body.
+    if (hasTools && stream) r.tp = tp_new();
 
     if (stream) { sse_headers(c); stream_message_start(&r); }
 
@@ -1013,6 +1025,10 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     int last429 = 0;
     char lastErr[512] = "all accounts exhausted";
     int done = 0, failedMidStream = 0, lastTailed = 0;
+
+    // retries only happen when nothing reached the client; drop the failed
+    // attempt's buffered output so it can't leak into the retried answer
+#define ROLLBACK_RAW() do { if (!r.emitted) { r.raw.n = rawBefore; if (r.raw.b) r.raw.b[r.raw.n] = 0; } } while (0)
 
     while (attempts < maxAttempts && !done && now_ms() < deadline) {
         ClaudeAcct *ca = NULL; char *upModel = NULL; int think = 0;
@@ -1079,6 +1095,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                         em, r.upStopCat[0] ? r.upStopCat : "safeguard");
                 snprintf(lastErr, sizeof lastErr, "upstream refusal (%s)",
                          r.upStopCat[0] ? r.upStopCat : "safeguard");
+                ROLLBACK_RAW();
                 continue;
             }
             done = 1; break;
@@ -1088,6 +1105,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                 // upstream sent an error event mid-stream: retryable if nothing emitted
                 snprintf(lastErr, sizeof lastErr, "%s", r.upErr[0] ? r.upErr : "upstream error");
                 if (r.emitted) { failedMidStream = 1; break; }
+                ROLLBACK_RAW();
                 continue;
             }
             failedMidStream = 1; snprintf(lastErr, sizeof lastErr, "client disconnected"); break;
@@ -1103,6 +1121,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             fprintf(stderr, "[ctok] %s rate limited (429), cd until %ld\n", em, cd);
             snprintf(lastErr, sizeof lastErr, "rate limited (429)");
             if (r.emitted) { failedMidStream = 1; break; }
+            ROLLBACK_RAW();
             continue;
         }
         // other failure
@@ -1116,8 +1135,10 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
         proxy_save_pool();
         snprintf(lastErr, sizeof lastErr, "%s", err[0] ? err : "upstream error");
         if (r.emitted) { failedMidStream = 1; break; }
+        ROLLBACK_RAW();
         // transient: also rotate
     }
+#undef ROLLBACK_RAW
 
     long outTok = est_tokens(r.raw.b ? r.raw.b : "");
     const char *stop = r.stopTool ? "tool_use" : (r.stopHit ? "stop_sequence" : "end_turn");
@@ -1224,6 +1245,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     sb_free(&r.raw); sb_free(&r.utf); sb_free(&r.pend);
     for (int i = 0; i < r.nstops; i++) free(r.stops[i]);
     free(r.stops);
+    free(promptText);
     jfree(opts); jfree(norm); jfree(req);
 }
 
@@ -1370,6 +1392,7 @@ static void *conn_thread(void *arg) {
                 sb_putn(&raw, tmp, (size_t)n);
             }
             sb_putn(&out, cdata, (size_t)sz);
+            if (out.n > 64 * 1024 * 1024) goto chunk_done;   // same cap as content-length
             size_t consumed = szline + (size_t)sz + 2;  // + trailing CRLF
             memmove(raw.b, raw.b + consumed, raw.n - consumed + 1);
             raw.n -= consumed;
