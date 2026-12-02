@@ -27,6 +27,24 @@ static const char *PROMPT_PARALLEL =
 "Rules:\n"
 "- Start your response immediately with <think> or <final_answer>; no commentary before the first tag.\n"
 "- Output <think> blocks as needed, then exactly one terminal block: <tool_calls> or <final_answer>.\n"
+"- Keep each <think> block under 2 sentences: state only the intent or decision. Never put code, file contents, algorithms, or step-by-step plans inside <think>.\n"
+"- No text outside tags; stop immediately after the closing tag.\n"
+"- <tool_calls> content must be a valid JSON array of {\"name\",\"arguments\"} objects (array of length 1 for a single call).\n"
+"- Escape quotes, backslashes and newlines inside JSON strings as JSON requires.\n"
+"- Never emit tool results, observations, or a second terminal block.\n"
+"- Never call Task or Agent tools; subagents are unavailable — do the work yourself.\n";
+
+// variant for requests without thinking: no <think> blocks at all, so the
+// model emits no reasoning text for upstream safeguards to flag
+static const char *PROMPT_NOTHINK =
+"Respond using only these XML-like tags:\n"
+"\n"
+"<tool_calls>[{\"name\":\"ToolName\",\"arguments\":{...}}]</tool_calls>\n"
+"<final_answer>...</final_answer>\n"
+"\n"
+"Rules:\n"
+"- Start your response immediately with <tool_calls> or <final_answer>; no commentary before the first tag.\n"
+"- Output exactly one terminal block: <tool_calls> or <final_answer>.\n"
 "- No text outside tags; stop immediately after the closing tag.\n"
 "- <tool_calls> content must be a valid JSON array of {\"name\",\"arguments\"} objects (array of length 1 for a single call).\n"
 "- Escape quotes, backslashes and newlines inside JSON strings as JSON requires.\n"
@@ -238,12 +256,12 @@ static void append_assistant(SB *parts, JVal *m, int parallel) {
     jfree(payloads);
 }
 
-char *tagged_build_prompt(JVal *normMsgs, JVal *tools, JVal *toolChoice) {
+char *tagged_build_prompt(JVal *normMsgs, JVal *tools, JVal *toolChoice, int allowThink) {
     SB parts; sb_init(&parts);
     // FormatTaggedPrompt: base + optional tools section (only when tools text non-empty)
     SB toolsText; sb_init(&toolsText);
     format_tools(&toolsText, tools);
-    sb_puts(&parts, PROMPT_PARALLEL);
+    sb_puts(&parts, allowThink ? PROMPT_PARALLEL : PROMPT_NOTHINK);
     if (toolsText.n) {
         sb_puts(&parts, "\n\n---\n\n## Available tools\n\n");
         sb_puts(&parts, toolsText.b);

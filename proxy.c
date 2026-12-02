@@ -963,7 +963,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
 
     char *prompt;
     if (hasTools) {
-        prompt = tagged_build_prompt(norm, tools, toolChoice);
+        prompt = tagged_build_prompt(norm, tools, toolChoice, wantThink);
     } else {
         prompt = plain_build_prompt(norm);
     }
