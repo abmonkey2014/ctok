@@ -18,6 +18,9 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <mach-o/dyld.h>
 #include <time.h>
 
@@ -80,6 +83,11 @@ static void restart_proxy(void) {
     system("pkill -f 'ctok serve' 2>/dev/null");
     char self[1200]; uint32_t sz = sizeof self;
     if (_NSGetExecutablePath(self, &sz) == 0) {
+        // prefer the deployed binary so refresh/import restart the canonical build
+        const char *home = getenv("HOME");
+        char dep[1400];
+        snprintf(dep, sizeof dep, "%s/.claude-pool/bin/ctok", home ? home : "");
+        if (access(dep, X_OK) == 0) snprintf(self, sizeof self, "%s", dep);
         char cmd[1700];
         snprintf(cmd, sizeof cmd, "'%s' serve --daemon >/dev/null 2>&1 &", self);
         system(cmd);
@@ -175,11 +183,36 @@ static void rename_argv(int argc, char **argv) {
     for (int i = 1; i < argc; i++) argv[i] = NULL;
 }
 
+// probe 127.0.0.1:port/health — 1 if a proxy is already serving
+static int port_healthy(int port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return 0;
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)port);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    struct timeval tv = { 1, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    int ok = connect(fd, (struct sockaddr *)&sa, sizeof sa) == 0;
+    if (ok) {
+        static const char req[] = "GET /health HTTP/1.0\r\n\r\n";
+        ok = send(fd, req, sizeof req - 1, 0) > 0 && recv(fd, (char[64]){0}, 64, 0) > 0;
+    }
+    close(fd);
+    return ok;
+}
+
 static int cmd_serve(int argc, char **argv) {
     int port = POOL_PORT, daemon = 0;
     for (int i = 0; i < argc; i++) {
         if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--daemon")) daemon = 1;
+    }
+    if (port_healthy(port)) {
+        printf("ctok proxy already running on :%d\n", port);
+        return 0;
     }
     JVal *p = load_pool_or_err();
     if (!p) return 1;
