@@ -114,6 +114,7 @@ typedef struct {
     int upErrFlag;
     char upStop[64];        // upstream message_delta stop_reason (last attempt)
     char upStopCat[64];     // upstream stop_details.category, for logs
+    char upStopExp[384];    // upstream stop_details.explanation, for logs
     ClaudeAcct *acct;
     const char *model;      // client-facing model id
 } Req;
@@ -142,6 +143,8 @@ static char *ev_display_text(Req *r, JVal *ev) {
         if (sr) snprintf(r->upStop, sizeof r->upStop, "%s", sr);
         const char *cat = jstr(jget(jget(d, "stop_details"), "category"));
         if (cat) snprintf(r->upStopCat, sizeof r->upStopCat, "%s", cat);
+        const char *ex = jstr(jget(jget(d, "stop_details"), "explanation"));
+        if (ex) snprintf(r->upStopExp, sizeof r->upStopExp, "%s", ex);
         return NULL;
     }
     // message_limit -> cooldown bookkeeping
@@ -897,7 +900,7 @@ static int try_complete(Req *r, ClaudeAcct *ca, const char *model, int think,
     r->stopHit = 0; r->stopSeq[0] = 0;
     // per-attempt upstream/tag state: a retry after upstream refusal must not
     // inherit the previous attempt's parser position or event flags
-    r->upStop[0] = 0; r->upStopCat[0] = 0;
+    r->upStop[0] = 0; r->upStopCat[0] = 0; r->upStopExp[0] = 0;
     r->thinkingShown = 0; r->codeShown = 0;
     r->useTool = 0; r->useToolEnd = 0; r->nextLanguage = 0;
     if (r->tp) { tp_free(r->tp); r->tp = tp_new(); }
@@ -1032,6 +1035,31 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
         if (rc == 0) {
             acct_set_status(ca, "active");
             acct_lock(ca); jobj_set(acct_json(ca), "cdSrc", jstr_new("")); acct_unlock(ca);
+            if (!strcmp(r.upStop, "refusal")) {
+                // daemon stderr is /dev/null — persist safeguard details
+                const char *home = getenv("HOME");
+                if (home) {
+                    char lp[1200];
+                    snprintf(lp, sizeof lp, "%s/.claude-pool/refusals.log", home);
+                    FILE *lf = fopen(lp, "a");
+                    if (lf) {
+                        time_t t = time(NULL); struct tm tmv; localtime_r(&t, &tmv);
+                        char ts[32]; strftime(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", &tmv);
+                        char em[256]; acct_lock(ca); snprintf(em, sizeof em, "%s", acct_email(ca)); acct_unlock(ca);
+                        fprintf(lf, "%s [%s] model=%s cat=%s\n  %s\n", ts, em, model,
+                                r.upStopCat[0] ? r.upStopCat : "-",
+                                r.upStopExp[0] ? r.upStopExp : "(no explanation)");
+                        // tail of what the model emitted before the flag
+                        if (r.raw.b && r.raw.n > rawBefore) {
+                            const char *seg = r.raw.b + rawBefore;
+                            size_t sl = r.raw.n - rawBefore;
+                            if (sl > 600) { seg += sl - 600; sl = 600; }
+                            fprintf(lf, "  output-tail: %.*s\n", (int)sl, seg);
+                        }
+                        fclose(lf);
+                    }
+                }
+            }
             // upstream safeguard refusal (e.g. reasoning_extraction) ends the
             // SSE mid-turn. If the attempt never reached a terminal block,
             // rotate and try again — partial thinking stays visible as its
