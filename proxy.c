@@ -383,6 +383,20 @@ static char *utf8_clean_str(const char *s, size_t n) {
     return sb_steal(&out);
 }
 
+// terminal SSE error event — real API ends the stream with this on failure;
+// invalid stop_reason values like "rate_limit"/"error" confuse clients
+static void stream_error(Req *r, const char *etype, const char *msg) {
+    stream_close_block(r);
+    JVal *o = jobj_new();
+    jobj_set(o, "type", jstr_new("error"));
+    JVal *e = jobj_new();
+    jobj_set(e, "type", jstr_new(etype));
+    jobj_set(e, "message", jstr_new(msg));
+    jobj_set(o, "error", e);
+    anth_ev(r->c, "error", o);
+    jfree(o);
+}
+
 static void stream_message_stop(Req *r, const char *stop, const char *stopSeq, long outTok) {
     stream_close_block(r);
     JVal *o = jobj_new();
@@ -989,9 +1003,10 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     if (stream) { sse_headers(c); stream_message_start(&r); }
 
     // rotation loop: hold the request across cooldowns instead of erroring;
-    // only fail if nothing recovers within the deadline
+    // only fail if nothing recovers within the deadline. Keep this short —
+    // Claude Code times out and retries on its own long before 5 min.
     int attempts = 0, maxAttempts = 16;
-    long deadline = now_ms() + 300000;   // 5 min max hold
+    long deadline = now_ms() + 10000;    // 10 s max hold
     int last429 = 0;
     char lastErr[512] = "all accounts exhausted";
     int done = 0, failedMidStream = 0, lastTailed = 0;
@@ -1094,27 +1109,12 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
 
     if (stream) {
         if (failedMidStream || (!done && r.emitted)) {
-            // emit error as text
-            if (!r.blockOpen) stream_open_block(&r, "{\"type\":\"text\",\"text\":\"\"}");
-            JVal *d = jobj_new();
-            jobj_set(d, "type", jstr_new("text_delta"));
-            char em[600]; snprintf(em, sizeof em, "\n[ctok] %s", lastErr);
-            jobj_set(d, "text", jstr_new(em));
-            char *js = jdump(d); jfree(d);
-            stream_delta(&r, js); free(js);
-            stream_message_stop(&r, "error", NULL, outTok);
+            stream_error(&r, "overloaded_error", lastErr[0] ? lastErr : "upstream error");
         } else if (done) {
             stream_message_stop(&r, stop, r.stopHit ? r.stopSeq : NULL, outTok);
         } else {
-            // never emitted anything: close gracefully with error text
-            stream_open_block(&r, "{\"type\":\"text\",\"text\":\"\"}");
-            JVal *d = jobj_new();
-            jobj_set(d, "type", jstr_new("text_delta"));
-            char em[600]; snprintf(em, sizeof em, "[ctok] %s", exhaustMsg[0] ? exhaustMsg : lastErr);
-            jobj_set(d, "text", jstr_new(em));
-            char *js = jdump(d); jfree(d);
-            stream_delta(&r, js); free(js);
-            stream_message_stop(&r, last429 ? "rate_limit" : "error", NULL, outTok);
+            stream_error(&r, last429 ? "rate_limit_error" : "overloaded_error",
+                         exhaustMsg[0] ? exhaustMsg : lastErr);
         }
     } else {
         if (done) {
