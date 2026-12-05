@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>ctok pool</title>
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+<h1>ctok pool</h1>
+<div id="site"></div>
+
+<div class="row"><label>Label <input id="label" placeholder="optional"></label></div>
+<div class="row"><label>Email <input id="email" placeholder="optional"></label></div>
+<div class="row"><label>Gemini API key <input id="gemkey" placeholder="AIza… (or auto-detected on AI Studio)"></label></div>
+<div class="row"><label>Claude OAuth token <input id="oauthtok" placeholder="sk-ant-oat01-…"></label></div>
+
+<div class="btns">
+  <button id="b-claude">Add Claude</button>
+  <button id="b-chatgpt">Add ChatGPT</button>
+  <button id="b-gemini">Add Gemini</button>
+  <button id="b-oauth">Add OAuth</button>
+</div>
+
+<h2>Accounts <span id="count"></span></h2>
+<ul id="list"></ul>
+
+<div class="row"><label>Export passphrase <input id="pass" type="password"></label></div>
+<button id="b-export">Export .tok</button>
+<div id="msg"></div>
+<script src="ctk1.js"></script>
+<script src="popup.js"></script>
+</body>
+</html>

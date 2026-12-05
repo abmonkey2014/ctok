@@ -22,11 +22,11 @@ char *plain_build_prompt(const JVal *normMsgs);
 // Sanitize client boilerplate out of a system prompt (Claude Code / Codex preamble).
 char *sanitize_system(const char *s);
 
-typedef enum { TE_MSG_START, TE_BLOCK_START, TE_BLOCK_DELTA, TE_BLOCK_END, TE_TOOL_CALL } TEType;
+typedef enum { TE_MSG_START, TE_BLOCK_START, TE_BLOCK_DELTA, TE_BLOCK_END, TE_TOOL_CALL, TE_TOOL_FAIL } TEType;
 typedef struct {
     TEType type;
     int block;          // TE_BLOCK_*: 0=text 1=thinking
-    char *text;         // delta text (owned by event; freed after callback)
+    char *text;         // delta text / TE_TOOL_FAIL reason (owned by event; freed after callback)
     char *name;         // TE_TOOL_CALL
     char *argsJson;     // TE_TOOL_CALL: compact JSON arguments object
 } TaggedEvent;
@@ -44,6 +44,8 @@ int tp_terminal_closed(const TaggedParser *p);
 
 // Non-streaming tolerant parse of a complete model response.
 // Returns JVal object: {"thinking","tool_calls":[{name,arguments}...],"final_answer","has_final"}
+// "tool_fail" (string) is set when the text contained a <tool_call(s)> block
+// that could not be parsed into valid calls.
 JVal *tp_parse_tolerant(const char *text);
 
 #endif

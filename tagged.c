@@ -31,6 +31,8 @@ static const char *PROMPT_PARALLEL =
 "- Keep each <think> block under 2 sentences: state only the intent or decision. Never put code, file contents, algorithms, or step-by-step plans inside <think>.\n"
 "- No text outside tags; stop immediately after the closing tag.\n"
 "- <tool_calls> content must be a valid JSON array of {\"name\",\"arguments\"} objects (array of length 1 for a single call).\n"
+"- <tool_calls> must contain ONLY the JSON array — no markdown fences, comments, or trailing commas. Strings must use valid JSON escapes only (\\n \\t \\\" \\\\); never write \\: or raw newlines inside strings.\n"
+"- Tool names must exactly match the Available tools list, and arguments must include every required parameter shown in each tool's schema.\n"
 "- Escape quotes, backslashes and newlines inside JSON strings as JSON requires.\n"
 "- Never emit tool results, observations, or a second terminal block.\n"
 "- Never call Task or Agent tools; subagents are unavailable — do the work yourself.\n";
@@ -48,12 +50,36 @@ static const char *PROMPT_NOTHINK =
 "- Output exactly one terminal block: <tool_calls> or <final_answer>.\n"
 "- No text outside tags; stop immediately after the closing tag.\n"
 "- <tool_calls> content must be a valid JSON array of {\"name\",\"arguments\"} objects (array of length 1 for a single call).\n"
+"- <tool_calls> must contain ONLY the JSON array — no markdown fences, comments, or trailing commas. Strings must use valid JSON escapes only (\\n \\t \\\" \\\\); never write \\: or raw newlines inside strings.\n"
+"- Tool names must exactly match the Available tools list, and arguments must include every required parameter shown in each tool's schema.\n"
 "- Escape quotes, backslashes and newlines inside JSON strings as JSON requires.\n"
 "- Never emit tool results, observations, or a second terminal block.\n"
 "- Never call Task or Agent tools; subagents are unavailable — do the work yourself.\n";
 
 // ---------- helpers ----------
 static int parse_tool_block_raw(JVal *payload, int single, JVal *outCalls, char *err, size_t errlen);
+static char *json_repair_toolargs(const char *s, size_t n);
+
+// Last-resort salvage: models sometimes emit a lone '"' where ',' or '}'
+// belongs ("limit":100"}} → "expected , or }"). Try deleting each quote
+// and re-parse; return the first payload that parses, else NULL.
+static JVal *json_salvage_stray_quote(const char *s, size_t n) {
+    if (n > 65536) return NULL;
+    int tries = 0;
+    for (size_t i = 0; i < n && tries < 64; i++) {
+        if (s[i] != '"') continue;
+        tries++;
+        char *cand = malloc(n);
+        if (!cand) return NULL;
+        memcpy(cand, s, i);
+        memcpy(cand + i, s + i + 1, n - i - 1);
+        cand[n - 1] = 0;
+        JVal *v = jparse(cand, n - 1);
+        free(cand);
+        if (v) return v;
+    }
+    return NULL;
+}
 
 static const JVal *map_field(const JVal *m, const char *key) {
     const JVal *v = jget(m, key);
@@ -371,6 +397,13 @@ static int parse_tool_block(const char *raw, size_t n, int single, JVal *outCall
     size_t tl = strlen(trim);
     while (tl && isspace((unsigned char)trim[tl-1])) trim[--tl] = 0;
     JVal *payload = jparse(trim, tl);
+    if (!payload) {
+        char *fixed = json_repair_toolargs(trim, tl);
+        if (fixed && *fixed && strcmp(fixed, trim))
+            payload = jparse(fixed, strlen(fixed));
+        free(fixed);
+    }
+    if (!payload) payload = json_salvage_stray_quote(trim, tl);
     free(trim);
     if (!payload) { snprintf(err, errlen, "invalid tool json"); return -1; }
     int rc = parse_tool_block_raw(payload, single, outCalls, err, errlen);
@@ -451,7 +484,7 @@ JVal *tp_parse_tolerant(const char *text) {
     while (n && isspace((unsigned char)*s)) { s++; n--; }
     while (n && isspace((unsigned char)s[n-1])) n--;
     char *trimmed = strndup(s, n);
-    char err[256];
+    char err[256] = "";
     JVal *r = parse_tagged_strict(trimmed, n, err, sizeof err);
     if (!r) {
         // retry from the first protocol tag, skipping leading noise
@@ -470,6 +503,10 @@ JVal *tp_parse_tolerant(const char *text) {
     jobj_set(o, "tool_calls", jarr_new());
     jobj_set(o, "final_answer", jstr_new(trimmed));
     jobj_set(o, "has_final", jbool_new(1));
+    // strict parse failed — if the text looks like it attempted a tool call,
+    // flag it so the proxy can reject+retry instead of leaking markup
+    if (strstr(trimmed, "<tool_call"))
+        jobj_set(o, "tool_fail", jstr_new(err[0] ? err : "tool call block could not be parsed"));
     free(trimmed);
     return o;
 }
@@ -497,6 +534,14 @@ static int is_known_tag(const char *s) {
 static int is_tag_prefix(const char *s) {
     for (size_t i = 0; i < NTAGS; i++) if (!strncmp(KNOWN_TAGS[i], s, strlen(s))) return 1;
     return 0;
+}
+// models sometimes break tags across tokens ("<tool\n_calls>") — strip
+// whitespace inside the candidate before matching
+static void tag_norm(const char *v, char *out, size_t cap) {
+    size_t k = 0;
+    for (const char *p = v; *p && k + 1 < cap; p++)
+        if (!isspace((unsigned char)*p)) out[k++] = *p;
+    out[k] = 0;
 }
 
 TaggedParser *tp_new(void) {
@@ -567,21 +612,53 @@ static void finish_tool_json(TaggedParser *p, int single, int (*cb)(const Tagged
     // parse
     char *trim = strndup(t, tl);
     JVal *payload = jparse(trim, tl);
-    free(trim);
+    char jerr1[128] = "";
+    if (!payload) {
+        snprintf(jerr1, sizeof jerr1, "%s", jerr());
+        // strict parse failed — try repairing common model malformations
+        // (raw newlines in strings, trailing commas, ```json fences) before
+        // giving up and leaking raw markup to the client
+        char *fixed = json_repair_toolargs(trim, tl);
+        if (fixed && *fixed && strcmp(fixed, trim))
+            payload = jparse(fixed, strlen(fixed));
+        free(fixed);
+        if (!payload) payload = json_salvage_stray_quote(trim, tl);
+    }
     JVal *calls = jarr_new();
-    char err[256];
+    char err[256] = "";
     int ok = payload && parse_tool_block_raw(payload, single, calls, err, sizeof err) == 0;
     if (payload) jfree(payload);
     if (!ok) {
-        // emit the raw block as text
-        SB tmp; sb_init(&tmp);
-        sb_puts(&tmp, open); sb_puts(&tmp, raw); sb_puts(&tmp, close);
-        append_text(p, tmp.b, tmp.n, cb, ctx, ab);
-        sb_free(&tmp);
+        char jerr2[128] = "";
+        snprintf(jerr2, sizeof jerr2, "%s", jerr());
+        if (getenv("CTOK_DEBUG")) {
+            FILE *df = fopen("/tmp/ctok-toolraw.log", "a");
+            if (df) {
+                fprintf(df, "=== single=%d err=%s jerr1=%s jerr2=%s tl=%zu strlen=%zu\nRAW:[%s]\nTRIM:[%s]\n",
+                        single, err, jerr1, jerr2, tl, strlen(raw), raw, trim);
+                fclose(df);
+            }
+        }
+        // never leak raw markup to the client — report the failure so the
+        // proxy can reject the attempt and send it back to the model
+        ensure_started(p, cb, ctx, ab);
+        p->terminalClosed = 1;
+        TaggedEvent ev = { .type = TE_TOOL_FAIL };
+        SB w; sb_init(&w);
+        sb_puts(&w, "invalid tool call: ");
+        sb_puts(&w, err[0] ? err : (jerr1[0] ? jerr1 : (jerr2[0] ? jerr2 : "unparseable JSON")));
+        sb_puts(&w, " | payload: ");
+        size_t sn = strlen(raw); if (sn > 200) sn = 200;
+        sb_putn(&w, raw, sn);
+        ev.text = sb_steal(&w);
+        emit(&ev, cb, ctx, ab);
+        ev_free_fields(&ev);
         jfree(calls);
-        free(raw);
+        free(raw); free(trim);
+        (void)open; (void)close;
         return;
     }
+    free(trim);
     ensure_started(p, cb, ctx, ab);
     p->terminalClosed = 1;
     for (size_t i = 0; i < calls->len; i++) {
@@ -595,6 +672,74 @@ static void finish_tool_json(TaggedParser *p, int single, int (*cb)(const Tagged
     }
     jfree(calls);
     free(raw);
+}
+
+// Best-effort JSON repair for model-emitted tool args. Handles the common
+// malformations that make strict jparse fail:
+//   - literal control chars (newline/tab/CR) inside string literals -> escaped
+//   - trailing commas before } or ] -> dropped
+//   - ```json fences around the payload -> stripped
+// Returns malloc'd string (caller frees); may return NULL on alloc failure.
+static char *json_repair_toolargs(const char *s, size_t n) {
+    // strip markdown fences
+    while (n && (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r')) { s++; n--; }
+    if (n >= 3 && !memcmp(s, "```", 3)) {
+        const char *e = s + n;
+        const char *nl = memchr(s, '\n', n);
+        if (nl) { s = nl + 1; n = (size_t)(e - s); }
+        // drop trailing fence
+        while (n && (s[n-1] == ' ' || s[n-1] == '\t' || s[n-1] == '\n' || s[n-1] == '\r' || s[n-1] == '`')) n--;
+    }
+    SB b; sb_init(&b);
+    int instr = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (instr) {
+            if (c == '\\' && i + 1 < n) {
+                unsigned char nx = (unsigned char)s[i + 1];
+                if (nx == '"' || nx == '\\' || nx == '/' || nx == 'b' ||
+                    nx == 'f' || nx == 'n' || nx == 'r' || nx == 't' || nx == 'u') {
+                    sb_ch(&b, '\\'); sb_ch(&b, (char)nx); i++; continue;
+                }
+                // stray backslash before an ordinary char (models write
+                // "https\://...") — drop it and process nx normally
+                i++; c = nx;
+            }
+            if (c == '"') { sb_ch(&b, (char)c); instr = 0; continue; }
+            if (c == '\n') { sb_puts(&b, "\\n"); continue; }
+            if (c == '\r') { sb_puts(&b, "\\r"); continue; }
+            if (c == '\t') { sb_puts(&b, "\\t"); continue; }
+            if (c < 0x20) { char t[8]; snprintf(t, sizeof t, "\\u%04x", c); sb_puts(&b, t); continue; }
+            sb_ch(&b, (char)c);
+            continue;
+        }
+        if (c == '"') instr = 1;
+        sb_ch(&b, (char)c);
+    }
+    // second pass: drop commas directly before } or ] (outside strings)
+    SB o; sb_init(&o);
+    instr = 0; int esc = 0;
+    char *buf = b.b ? b.b : "";
+    size_t bn = b.n;
+    for (size_t i = 0; i < bn; i++) {
+        char c = buf[i];
+        if (instr) {
+            sb_ch(&o, c);
+            if (esc) esc = 0;
+            else if (c == '\\') esc = 1;
+            else if (c == '"') instr = 0;
+            continue;
+        }
+        if (c == '"') { instr = 1; sb_ch(&o, c); continue; }
+        if (c == ',') {
+            size_t j = i + 1;
+            while (j < bn && (buf[j] == ' ' || buf[j] == '\t' || buf[j] == '\n' || buf[j] == '\r')) j++;
+            if (j < bn && (buf[j] == '}' || buf[j] == ']')) continue;  // drop comma
+        }
+        sb_ch(&o, c);
+    }
+    sb_free(&b);
+    return sb_steal(&o);
 }
 
 // parse already-parsed JSON payload (single object or array) into calls
@@ -639,7 +784,14 @@ static void emit_raw(TaggedParser *p, const char *s, size_t n, int (*cb)(const T
 
 static void handle_tag(TaggedParser *p, const char *tag, int (*cb)(const TaggedEvent *, void *), void *ctx, int *ab) {
     if (!p->tagSeen) { p->tagSeen = 1; sb_free(&p->pre); p->pre.b = NULL; p->pre.n = p->pre.cap = 0; }
-    if (p->inFinal && strcmp(tag, "</final_answer>")) { append_text(p, tag, strlen(tag), cb, ctx, ab); return; }
+    // a tool-call open tag inside an unclosed <final_answer> is a real call,
+    // not literal text — break out instead of leaking raw markup to the client
+    if (p->inFinal && (!strcmp(tag, "<tool_call>") || !strcmp(tag, "<tool_calls>"))) {
+        close_block(p, cb, ctx, ab);
+        p->inFinal = 0;
+    } else if (p->inFinal && strcmp(tag, "</final_answer>")) {
+        append_text(p, tag, strlen(tag), cb, ctx, ab); return;
+    }
     if (p->inToolJSON) {
         char expect[40];
         snprintf(expect, sizeof expect, "</%s>", p->toolTag);
@@ -685,15 +837,17 @@ static void on_char(TaggedParser *p, char c, int (*cb)(const TaggedEvent *, void
     if (p->pendingTag) {
         sb_ch(&p->tagBuf, c);
         char *v = p->tagBuf.b ? p->tagBuf.b : "";
-        if (is_known_tag(v)) {
-            char tagcopy[40];
-            snprintf(tagcopy, sizeof tagcopy, "%s", v);
+        char nv[48];
+        tag_norm(v, nv, sizeof nv);
+        if (is_known_tag(nv)) {
+            char tagcopy[48];
+            snprintf(tagcopy, sizeof tagcopy, "%s", nv);
             p->pendingTag = 0;
             sb_free(&p->tagBuf); p->tagBuf.b = NULL; p->tagBuf.n = p->tagBuf.cap = 0;
             handle_tag(p, tagcopy, cb, ctx, ab);
             return;
         }
-        if (is_tag_prefix(v)) return;
+        if (is_tag_prefix(nv)) return;
         if (c == '<') {
             // emit all but last char ('<'), keep '<' as new pending start
             size_t vl = strlen(v);

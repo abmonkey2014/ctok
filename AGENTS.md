@@ -1,9 +1,9 @@
-# ctok — Claude account pool proxy for Claude Code
+# ctok — multi-provider account pool proxy for Claude Code
 
-A C CLI + local proxy that lets Claude Code run on claude.ai **free-tier web
-sessions** instead of the paid API. It pools multiple claude.ai accounts
-(exported from the companion Firefox addon "Claude Account Switcher"), stores
-them encrypted, and rotates across them when one hits its message limit.
+A C CLI + local proxy that lets Claude Code run on pooled accounts across
+several providers: claude.ai free-tier web sessions, consumer Claude OAuth
+tokens, Gemini API keys, agy/devin CLI backends, and ChatGPT web sessions.
+Accounts are stored encrypted and rotated when one hits its limit.
 
 > ToS warning: this proxies claude.ai web sessions as an unofficial API. It
 > violates Anthropic's terms of service. Accounts can be banned. Use at your
@@ -43,6 +43,13 @@ Requires curl-impersonate: `brew install curl-impersonate` (headers in
 |---|---|
 | `ctok import <file.tok>` | Import addon `.tok` export (CTK1 encrypted). Merges accounts, refreshes cookies, restarts proxy. |
 | `ctok list` | Accounts, status, cooldowns, plan, model count |
+| `ctok models <idx\|id>` | Force model refresh for one account, print model ids (debug) |
+| `ctok routes [model...]` | Show provider order resolved from order.json (debug) |
+| `ctok add-gemini <key>...` | Add Gemini API key(s) |
+| `ctok add-agy` / `add-devin` | Add agy/devin CLI backend |
+| `ctok add-oauth <token>...` | Add Claude consumer OAuth tokens (`sk-ant-oat01-…`) — last-resort fallback |
+| `ctok add-chatgpt <cred>` | Add ChatGPT web session: `a=b; c=d` cookie header or bare accessToken |
+| `ctok remove <idx\|id>` | Remove an account |
 | `ctok refresh` | Reset status/cooldowns/model cache on non-expired accounts, restart proxy |
 | `ctok unlock` / `lock` | Manage cached pool key (`.key`) |
 | `ctok serve [--port N] [--daemon]` | Run proxy (LaunchAgent runs this at login) |
@@ -76,11 +83,73 @@ Claude Code ──ANTHROPIC_BASE_URL=127.0.0.1:8317──> ctok proxy
   completion SSE, free-plan model gating (`claude-sonnet-*`/`haiku-*` only),
   paprika extended-mode toggle for thinking
 - **`tagged.c/h`** — tagged tool-call DSL (`<think>`/`<tool_calls>`/`<final_answer>`)
-  since claude.ai has no tool API; stream parser + tolerant non-stream parser
+  since claude.ai/chatgpt.com have no tool API; stream parser + tolerant
+  non-stream parser. Tool-call JSON salvage ladder (models emit malformed
+  JSON constantly): strict `jparse` → `json_repair_toolargs` (literal
+  control chars in strings, ``` fences, trailing commas, stray `\` before
+  invalid escapes like `\:`) → `json_salvage_stray_quote` (delete-one-`")
+  → `TE_TOOL_FAIL`. `CTOK_DEBUG=1` dumps failures to
+  `/tmp/ctok-toolraw.log`. Tag matching strips whitespace inside tag
+  candidates (`<tool\n_calls>` seen in the wild); `<tool_call(s)>` also
+  breaks out of an unclosed `<final_answer>`/`<think>` block.
+  Unparseable blocks emit `TE_TOOL_FAIL` (never raw markup); proxy.c
+  validates each call against the request's `tools` (name + required
+  params, case-insensitive canonicalization) and on rejection retries
+  upstream with the assistant attempt + reason appended to the prompt
+  (max 2, even mid-stream — the retry's thinking blocks are suppressed
+  so already-sent content isn't duplicated); exhausted retries surface
+  `[tool call rejected: <why>]` as text.
+- **`gemini.c/h`** — Gemini Developer API (`generativelanguage.googleapis.com`)
+  provider, native SSE translation via `GeminiCB`. Dispatches to geminiweb.c
+  when the account has cookies instead of an `apiKey`. `gemini_best_model`
+  trial-and-error picker: ranks catalog ids (pro>flash>lite>auto, skips
+  preview/exp), probes top 8 with 1-token `generateContent` requests, caches
+  winner in account `bestModel`; used for auto/pool picks.
+- **`geminiweb.c/h`** — gemini.google.com **web session** provider (batchexecute
+  `BardChatUi` protocol, curl-impersonate chrome146). Bootstrap `GET /app`
+  extracts at-token (`SNlM0e`→renamed `thykhd`, fallback `AF…` value scan),
+  `cfb2h`→`gwBl` (fallback `boq_…` scan), `FdrFJe`→`gwSid`, `TuX5cc`→`gwHl`
+  (cached 30min; obfuscated keys rotate — prefer value-pattern fallbacks). `otAQ7b` batchexecute → model catalog (`payload[15]` rows:
+  0=hash,17=mode,19/11/12=name; `payload[24]`=thinking levels; `payload[14]`=
+  account status codes like 1016 appear on WORKING sessions — catalog rows
+  are authoritative). `jSf9Qc` → tier→`gwTier`.
+  `StreamGenerate` posts the 99-slot inner payload with
+  `x-goog-ext-525001261/525005358/73010989/73010990-jspb` headers; wrb.fr frames
+  are length-prefixed lines parsed incrementally — text `candidate[1][0]`,
+  thinking `candidate[37][0][0]` (both cumulative snapshots → emit diffs),
+  phase `candidate[8][0]` (2=done), quota notice `payload[52]`→429/-2.
+  Accounts: `type:"gemini"` + `cookies` (no `apiKey`) ⇒ web; cookie jar
+  `jars/<id>-gem.jar` seeded like chatgpt.c. Models get ids
+  `gemini-<normalized-display>` + `hash`/`mode` fields; unknown model →
+  `gwDefId` fallback.
+- **`acp.c/h`** — agy/devin CLI ACP backends; emits Anthropic events into
+  `ClaudeCB` so proxy.c translation is unchanged
+- **`oauth.c/h`** — consumer OAuth tokens → `api.anthropic.com/v1/messages`
+  with `anthropic-beta: oauth-2025-04-20`; native Anthropic SSE passes straight
+  through `ClaudeCB`. Used as the last-resort provider when every other pool
+  is exhausted.
+- **`chatgpt.c/h`** — chatgpt.com web session: per-account cookie jar →
+  `GET /api/auth/session` → `accessToken` (cached 12h, manual `accessToken`
+  field supported for cookie-less accounts) → `POST /backend-api/conversation`
+  SSE → translated to synthetic Anthropic events. One 401 retry with a fresh
+  token; conversations deleted async (PATCH `is_visible:false`).
+- **`order.c/h` + `order.json`** — data-driven model→provider routing.
+  `order.json` is embedded into the binary at build time (Makefile generates
+  `order_json.c`); edit it + `make` to change routing, no C changes needed.
+  First-match-wins routes (`prefix:`/`exact:`/`default`); each route lists
+  ordered provider ids (`claude`, `gemini_api`, `gemini_web`, `agy`, `devin`,
+  `chatgpt`, `oauth`) with an optional upstream `model` override used only for
+  `auto`/`pool` requests. Default chain: claude(sonnet-4-5) → gemini_api
+  (2.5-flash) → agy → devin → chatgpt → oauth → gemini_web. Debug with
+  `ctok routes [model ...]`. `CTOK_POOL_ALL` env override was removed.
 - **`proxy.c/h`** — HTTP server + `/v1/messages` translation, rotation
   (round-robin, skips cooldowns/expired), 429 → cooldown from
   `message_limit.resets_at` else 1h, error → 2min backoff (`cdSrc` field:
-  `"429"` vs `"error"`), exhaustion message with first-cooldown ETA
+  `"429"` vs `"error"`), exhaustion message with first-cooldown ETA.
+  Consumes `order_resolve()` for provider order; `servedModel` reports the
+  real upstream model in `message_start`/response `"model"` and logs
+  `[ctok] served <req> -> <real> (<acct>)`. Gemini auto/pool picks call
+  `gemini_best_model` first.
 - **`main.c`** — CLI; daemon argv renamed to
   `ctok serve — breaking ToS by getting free claude code`
 
@@ -111,9 +180,22 @@ Claude Code ──ANTHROPIC_BASE_URL=127.0.0.1:8317──> ctok proxy
 
 ## Companion addon
 
-Firefox extension "Claude Account Switcher" v2.8.0 (packed at
-`~/Downloads/claude-switcher-2.8.0.xpi`, source `~/Downloads/addon-src/`)
-exports the encrypted `.tok` pool bundle that `ctok import` consumes.
+Firefox extension "ctok Account Pool Exporter" v3.2.0 — source
+`~/.ctok/addon/` (load unpacked via `about:debugging` → This Firefox → Load
+Temporary Add-on → `manifest.json`).
+
+- Popup captures credentials from the current site: claude.ai session cookies
+  (needs `sessionKey`), chatgpt.com cookies + `/api/auth/session` accessToken,
+  gemini.google.com Google cookies → web-session account, aistudio.google.com
+  API keys, plus manual Claude OAuth token entry. v3.2.0.
+- Export writes a CTK1 `.tok` via `ctk1.js` — a WebCrypto port of `tok.c`
+  (PBKDF2-SHA256 250k iters → AES-256-CBC + HMAC-SHA256 encrypt-then-MAC).
+  Verified roundtrip against the C decryptor.
+- `.tok` payload: `{v:1, accounts:[{id,type,...}], sessions:{id:{cookies:[…]}}}`.
+  `type` absent ⇒ claude; `gemini` needs `apiKey` (Developer API) or `cookies`
+  (gemini.google.com web session), `oauth` needs `token`,
+  `chatgpt` needs `cookies` and/or `accessToken`. `pool_import` preserves all
+  of these (claude's `sessionKey` is derived from the cookies array).
 
 ## Repo
 

@@ -86,6 +86,10 @@ ClaudeAcct *acct_new(JVal *acctJson) {
     a->j = acctJson;
     const char *id = jstr(jget(acctJson, "id"));
     const char *em = jstr(jget(acctJson, "email"));
+    const char *type = jstr(jget(acctJson, "type"));
+    if (type && *type && strcmp(type, "claude") != 0) {
+        return a;
+    }
     char seed[600];
     snprintf(seed, sizeof seed, "%s|%s", em && *em ? em : "", id ? id : "");
     seed_uuid(seed, a->anonId);

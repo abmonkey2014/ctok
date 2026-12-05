@@ -1,5 +1,9 @@
 #include "pool.h"
 #include "tok.h"
+#include "gemini.h"
+#include "acp.h"
+#include "oauth.h"
+#include "chatgpt.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -122,6 +126,10 @@ JVal *acct_by_id(JVal *pool, const char *id) {
     }
     return NULL;
 }
+const char *acctj_type(const JVal *acct) {
+    const char *t = jstr(jget(acct, "type"));
+    return (t && *t) ? t : "claude";
+}
 const char *acctj_session_key(JVal *acct) { return jstr(jget(acct, "sessionKey")); }
 long acctj_cd(JVal *acct) { return jnum(jget(acct, "cd"), 0); }
 int acctj_ready(JVal *acct) { return acctj_cd(acct) <= now_ms(); }
@@ -191,15 +199,30 @@ int pool_import(const char *tokpath, const char *pass, char *err, size_t errlen)
         JVal *a = accounts->items[i];
         const char *id = jstr(jget(a, "id"));
         if (!id) continue;
+        // provider type: absent => claude (legacy exports)
+        const char *tp = jstr(jget(a, "type"));
+        int isClaude = !tp || !*tp || !strcmp(tp, "claude");
         const JVal *sess = sessions ? jget(sessions, id) : NULL;
         const JVal *cookies = sess ? jget(sess, "cookies") : NULL;
         const char *sk = find_session_key(cookies);
-        if (!sk) continue;
+        // credential check per provider
+        int hasCred;
+        if (isClaude) hasCred = sk != NULL;
+        else if (!strcmp(tp, "gemini")) {
+            const char *ak = jstr(jget(a, "apiKey"));
+            const JVal *gck = jget(sessions ? jget(sessions, id) : NULL, "cookies");
+            hasCred = (ak && *ak) || (gck && gck->t == J_ARR && gck->len > 0);
+        }
+        else if (!strcmp(tp, "oauth")) hasCred = jstr(jget(a, "token")) != NULL;
+        else hasCred = (cookies && cookies->t == J_ARR && cookies->len > 0) ||
+                       jstr(jget(a, "accessToken")) != NULL;
+        if (!hasCred) continue;
         JVal *ex = acct_by_id(pool, id);
         JVal *t = ex ? ex : jnew(J_OBJ);
         if (!ex) jarr_push(dst, t);
         else updated++;
         jobj_set(t, "id", jstr_new(id));
+        jobj_set(t, "type", jstr_new(isClaude ? "claude" : tp));
         jobj_set(t, "uuid", jstr_new(jstr(jget(a, "uuid")) ? jstr(jget(a, "uuid")) : ""));
         jobj_set(t, "email", jstr_new(jstr(jget(a, "email")) ? jstr(jget(a, "email")) : ""));
         jobj_set(t, "name", jstr_new(jstr(jget(a, "name")) ? jstr(jget(a, "name")) : "account"));
@@ -210,7 +233,14 @@ int pool_import(const char *tokpath, const char *pass, char *err, size_t errlen)
         if (uv) { char *us = jdump(uv); JVal *up = us ? jparse(us, strlen(us)) : NULL; free(us); jobj_set(t, "usage", up ? up : jnull_new()); }
         else jobj_set(t, "usage", jnull_new());
         jobj_set(t, "nc", jnum_new(jnum(jget(a, "nc"), 0)));
-        jobj_set(t, "sessionKey", jstr_new(sk));
+        jobj_set(t, "sessionKey", jstr_new(sk ? sk : ""));
+        // provider credential fields pass through when present
+        const char *apiKey = jstr(jget(a, "apiKey"));
+        if (apiKey) jobj_set(t, "apiKey", jstr_new(apiKey));
+        const char *otok = jstr(jget(a, "token"));
+        if (otok) jobj_set(t, "token", jstr_new(otok));
+        const char *cat = jstr(jget(a, "accessToken"));
+        if (cat) jobj_set(t, "accessToken", jstr_new(cat));
         // keep the full cookie set for the upstream jar
         if (cookies && cookies->t == J_ARR) {
             JVal *cp = jarr_new();
@@ -341,4 +371,145 @@ void pool_lock(void) {
 int pool_is_unlocked(void) {
     unsigned char dk[64];
     return read_cached_dk(dk) == 0;
+}
+
+int pool_upsert_gemini(JVal *pool, const char *apiKey, const char *name, char *err, size_t errlen) {
+    if (!apiKey || !*apiKey) { snprintf(err, errlen, "empty API key"); return -1; }
+    char id[48], label[64];
+    gemini_key_meta(apiKey, id, sizeof id, label, sizeof label);
+    JVal *accs = pool_accounts(pool);
+    JVal *ex = acct_by_id(pool, id);
+    JVal *t = ex ? ex : jobj_new();
+    jobj_set(t, "type", jstr_new("gemini"));
+    jobj_set(t, "id", jstr_new(id));
+    jobj_set(t, "apiKey", jstr_new(apiKey));
+    jobj_set(t, "email", jstr_new(label));
+    if (name && *name) jobj_set(t, "name", jstr_new(name));
+    else if (!ex || !jstr(jget(t, "name"))) jobj_set(t, "name", jstr_new("gemini"));
+    jobj_set(t, "plan", jstr_new("gemini-api"));
+    jobj_set(t, "cd", jnum_new(0));
+    jobj_set(t, "cdSrc", jstr_new(""));
+    jobj_set(t, "status", jstr_new("active"));
+    int inv = 0;
+    if (gemini_refresh_models(t, &inv, err, errlen)) {
+        if (!ex) jfree(t);
+        return -1;
+    }
+    if (!ex) jarr_push(accs, t);
+    return 0;
+}
+
+int pool_upsert_acp(JVal *pool, const char *type, const char *name, char *err, size_t errlen) {
+    if (!type || (strcmp(type, "agy") && strcmp(type, "devin"))) {
+        snprintf(err, errlen, "unknown ACP provider: %s", type ? type : "");
+        return -1;
+    }
+    char id[32], email[32];
+    snprintf(id, sizeof id, "%s-cli", type);
+    snprintf(email, sizeof email, "%s-cli", type);
+    JVal *accs = pool_accounts(pool);
+    JVal *ex = acct_by_id(pool, id);
+    JVal *t = ex ? ex : jobj_new();
+    jobj_set(t, "type", jstr_new(type));
+    jobj_set(t, "id", jstr_new(id));
+    jobj_set(t, "email", jstr_new(email));
+    jobj_set(t, "name", jstr_new((name && *name) ? name : type));
+    jobj_set(t, "plan", jstr_new("cli-acp"));
+    jobj_set(t, "cd", jnum_new(0));
+    jobj_set(t, "cdSrc", jstr_new(""));
+    jobj_set(t, "status", jstr_new("active"));
+    if (acp_refresh_models(t, err, errlen)) {
+        if (!ex) jfree(t);
+        return -1;
+    }
+    if (!ex) jarr_push(accs, t);
+    return 0;
+}
+
+static void hash_id(const char *seed, char *out, size_t cap, const char *prefix) {
+    uint64_t h = 1469598103934665603ULL;
+    for (const unsigned char *p = (const unsigned char *)(seed ? seed : ""); *p; p++) {
+        h ^= *p; h *= 1099511628211ULL;
+    }
+    snprintf(out, cap, "%s-%012llx", prefix, (unsigned long long)(h & 0xffffffffffffULL));
+}
+
+int pool_upsert_oauth(JVal *pool, const char *token, const char *name, char *err, size_t errlen) {
+    if (!token || !*token) { snprintf(err, errlen, "empty OAuth token"); return -1; }
+    char id[48], label[96];
+    hash_id(token, id, sizeof id, "oauth");
+    size_t tl = strlen(token);
+    if (tl > 14) snprintf(label, sizeof label, "oauth:%.*s...%s", 10, token, token + tl - 4);
+    else snprintf(label, sizeof label, "oauth:%s", token);
+    JVal *accs = pool_accounts(pool);
+    JVal *ex = acct_by_id(pool, id);
+    JVal *t = ex ? ex : jobj_new();
+    jobj_set(t, "type", jstr_new("oauth"));
+    jobj_set(t, "id", jstr_new(id));
+    jobj_set(t, "token", jstr_new(token));
+    jobj_set(t, "email", jstr_new(label));
+    jobj_set(t, "name", jstr_new((name && *name) ? name : "claude-oauth"));
+    jobj_set(t, "plan", jstr_new("consumer-oauth"));
+    jobj_set(t, "cd", jnum_new(0));
+    jobj_set(t, "cdSrc", jstr_new(""));
+    jobj_set(t, "status", jstr_new("active"));
+    char merr[256] = {0};
+    if (oauth_refresh_models(t, merr, sizeof merr)) {
+        // token may still work for completions even if /v1/models is unhappy;
+        // keep the account but leave models empty (refreshed lazily)
+        fprintf(stderr, "warning: oauth model refresh failed: %s\n", merr);
+    }
+    if (!ex) jarr_push(accs, t);
+    return 0;
+}
+
+int pool_upsert_chatgpt(JVal *pool, const char *cred, const char *email, const char *name,
+                        char *err, size_t errlen) {
+    if (!cred || !*cred) { snprintf(err, errlen, "empty credential"); return -1; }
+    char id[48];
+    hash_id(cred, id, sizeof id, "chatgpt");
+    JVal *accs = pool_accounts(pool);
+    JVal *ex = acct_by_id(pool, id);
+    JVal *t = ex ? ex : jobj_new();
+    jobj_set(t, "type", jstr_new("chatgpt"));
+    jobj_set(t, "id", jstr_new(id));
+    jobj_set(t, "email", jstr_new((email && *email) ? email : "chatgpt"));
+    jobj_set(t, "name", jstr_new((name && *name) ? name : "chatgpt"));
+    jobj_set(t, "plan", jstr_new("chatgpt-web"));
+    jobj_set(t, "cd", jnum_new(0));
+    jobj_set(t, "cdSrc", jstr_new(""));
+    jobj_set(t, "status", jstr_new("active"));
+    // cookie header ("a=b; c=d") -> cookies array; bare token -> accessToken
+    if (strchr(cred, '=') && strchr(cred, ';')) {
+        JVal *ck = jarr_new();
+        char *copy = strdup(cred), *save = NULL;
+        for (char *part = strtok_r(copy, ";", &save); part; part = strtok_r(NULL, ";", &save)) {
+            while (*part == ' ') part++;
+            char *eq = strchr(part, '=');
+            if (!eq) continue;
+            *eq = 0;
+            char *val = eq + 1;
+            while (*val == ' ') val++;
+            char *end = val + strlen(val);
+            while (end > val && (end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
+            if (!*part || !*val) continue;
+            JVal *c = jobj_new();
+            jobj_set(c, "name", jstr_new(part));
+            jobj_set(c, "value", jstr_new(val));
+            jobj_set(c, "domain", jstr_new(".chatgpt.com"));
+            jobj_set(c, "path", jstr_new("/"));
+            jobj_set(c, "secure", jbool_new(1));
+            jarr_push(ck, c);
+        }
+        free(copy);
+        if (ck->len) jobj_set(t, "cookies", ck);
+        else { jfree(ck); jobj_set(t, "accessToken", jstr_new(cred)); }
+    } else {
+        jobj_set(t, "accessToken", jstr_new(cred));
+    }
+    // best-effort model refresh; lazy refresh happens at pick time anyway
+    char merr[256] = {0};
+    chatgpt_refresh_models(t, merr, sizeof merr);   // failure tolerated
+    if (!ex) jarr_push(accs, t);
+    return 0;
 }

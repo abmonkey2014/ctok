@@ -38,12 +38,21 @@ int pool_is_unlocked(void);
 // helpers over pool JSON
 JVal *pool_accounts(JVal *pool);
 JVal *acct_by_id(JVal *pool, const char *id);
+const char *acctj_type(const JVal *acct);     // "claude" (default), "gemini", "agy", "devin", "chatgpt", "oauth"
 const char *acctj_session_key(JVal *acct);   // "sessionKey" field
 long acctj_cd(JVal *acct);                   // cooldown-until ms, 0 = ready
 int acctj_ready(JVal *acct);
 void acctj_set_cd(JVal *acct, long ms);
 void pool_touch(JVal *pool);
 int pool_save_current(JVal *pool);          // save using cached dk; -1 if locked
+
+// Upsert non-claude provider accounts into an already-loaded pool object.
+int pool_upsert_gemini(JVal *pool, const char *apiKey, const char *name, char *err, size_t errlen);
+int pool_upsert_acp(JVal *pool, const char *type, const char *name, char *err, size_t errlen);
+int pool_upsert_oauth(JVal *pool, const char *token, const char *name, char *err, size_t errlen);
+// cred is either a bare accessToken or a "name=value; name=value" cookie header.
+int pool_upsert_chatgpt(JVal *pool, const char *cred, const char *email, const char *name,
+                        char *err, size_t errlen);
 
 // sessionKey extraction from addon sessions object is done in pool_import.
 

@@ -11,7 +11,11 @@
 #include "tok.h"
 #include "pool.h"
 #include "claude.h"
+#include "gemini.h"
+#include "chatgpt.h"
+#include "acp.h"
 #include "proxy.h"
+#include "order.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -57,11 +61,13 @@ static void print_accounts(JVal *pool, int verbose) {
     long now = ts.tv_sec * 1000L + ts.tv_nsec / 1000000;
     for (size_t i = 0; i < accs->len; i++) {
         JVal *a = accs->items[i];
+        const char *tp = acctj_type(a);
         const char *email = jstr(jget(a, "email"));
         const char *name = jstr(jget(a, "name"));
         const char *status = jstr(jget(a, "status"));
         long cd = acctj_cd(a);
-        printf("%2zu. %-28s %-10s %s", i + 1, email && *email ? email : "(unknown)",
+        printf("%2zu. [%-6s] %-28s %-10s %s", i + 1, tp,
+               email && *email ? email : "(unknown)",
                status ? status : "?", name && *name ? name : "");
         if (cd > now) {
             long mins = (cd - now) / 60000;
@@ -137,6 +143,210 @@ static int cmd_list(int argc, char **argv) {
     if (!p) return 1;
     print_accounts(p, 1);
     jfree(p);
+    return 0;
+}
+
+// ctok models <idx|id> — force a model refresh for one account and print ids
+static int cmd_models(int argc, char **argv) {
+    if (argc < 2) { fprintf(stderr, "usage: ctok models <idx|id>\n"); return 2; }
+    JVal *p = load_pool_or_err();
+    if (!p) return 1;
+    JVal *accs = pool_accounts(p);
+    JVal *a = NULL;
+    if (argv[1][0] >= '0' && argv[1][0] <= '9') {
+        long idx = atol(argv[1]) - 1;
+        if (idx >= 0 && (size_t)idx < accs->len) a = accs->items[idx];
+    } else {
+        a = acct_by_id(p, argv[1]);
+    }
+    if (!a) { fprintf(stderr, "account not found\n"); jfree(p); return 1; }
+    const char *id = jstr(jget(a, "id"));
+    const char *tp = acctj_type(a);
+    char err[512] = {0};
+    int inv = 0, rc = -1;
+    if (!strcmp(tp, "gemini")) rc = gemini_refresh_models(a, &inv, err, sizeof err);
+    else if (!strcmp(tp, "chatgpt")) rc = chatgpt_refresh_models(a, err, sizeof err);
+    else if (!strcmp(tp, "agy") || !strcmp(tp, "devin")) rc = acp_refresh_models(a, err, sizeof err);
+    else { fprintf(stderr, "no model refresh for type %s\n", tp); jfree(p); return 1; }
+    if (rc) { fprintf(stderr, "%s refresh failed: %s\n", id ? id : "?", err); jfree(p); return 1; }
+    const JVal *ms = jget(a, "models");
+    printf("%s (%s): %zu models\n", id ? id : "?", tp, ms && ms->t == J_ARR ? ms->len : 0);
+    size_t show = ms && ms->t == J_ARR && ms->len < 30 ? ms->len : 30;
+    for (size_t i = 0; i < show; i++) {
+        const char *mid = jstr(jget(ms->items[i], "id"));
+        const char *mn = jstr(jget(ms->items[i], "name"));
+        printf("  %s  %s\n", mid ? mid : "?", mn ? mn : "");
+    }
+    pool_save_current(p);
+    jfree(p);
+    return 0;
+}
+
+// ctok routes [model ...] — show provider order resolved from order.json
+static int cmd_routes(int argc, char **argv) {
+    if (argc < 2) {
+        const char *models[] = { "auto", "claude-sonnet-4-5", "claude-opus-4-1",
+            "gemini:gemini-2.5-pro", "gemini-web:x", "gpt-5", "swe-2-high",
+            "agy:x", "chatgpt:x", "oauth:x", "devin:x", "opus", "unknown-thing" };
+        for (size_t i = 0; i < sizeof models / sizeof *models; i++) {
+            OrderEntry ents[16];
+            int n = order_resolve(models[i], ents, 16);
+            printf("%-24s -> ", models[i]);
+            if (!n) { printf("(no route)\n"); continue; }
+            for (int j = 0; j < n; j++) {
+                if (j) printf(" > ");
+                printf("%s", ents[j].provider);
+                if (ents[j].model[0]) printf("(%s)", ents[j].model);
+            }
+            printf("\n");
+        }
+        return 0;
+    }
+    for (int i = 1; i < argc; i++) {
+        OrderEntry ents[16];
+        int n = order_resolve(argv[i], ents, 16);
+        printf("%s -> ", argv[i]);
+        if (!n) { printf("(no route)\n"); continue; }
+        for (int j = 0; j < n; j++) {
+            if (j) printf(" > ");
+            printf("%s", ents[j].provider);
+            if (ents[j].model[0]) printf("(%s)", ents[j].model);
+        }
+        printf("\n");
+    }
+    return 0;
+}
+
+static int cmd_add_gemini(int argc, char **argv) {
+    if (argc < 2) { fprintf(stderr, "usage: ctok add-gemini <api-key> [<api-key> ...] [--name <label>]\n"); return 2; }
+    const char *name = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--name") && i + 1 < argc) { name = argv[++i]; }
+    }
+    JVal *p = load_pool_or_err();
+    if (!p) return 1;
+    int added = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--name")) { i++; continue; }
+        char err[256] = {0};
+        if (pool_upsert_gemini(p, argv[i], name, err, sizeof err)) {
+            fprintf(stderr, "add-gemini failed: %s\n", err);
+            continue;
+        }
+        added++;
+    }
+    if (!added) { jfree(p); return 1; }
+    int rc = pool_save_current(p);
+    jfree(p);
+    if (rc) { fprintf(stderr, "failed to save pool\n"); return 1; }
+    restart_proxy();
+    printf("Added/updated %d Gemini key(s); proxy restarted.\n", added);
+    return 0;
+}
+
+static int cmd_add_acp(const char *type, int argc, char **argv) {
+    const char *name = (argc >= 2 && strcmp(argv[1], "--name") == 0 && argc >= 3) ? argv[2] : type;
+    JVal *p = load_pool_or_err();
+    if (!p) return 1;
+    char err[256] = {0};
+    if (pool_upsert_acp(p, type, name, err, sizeof err)) {
+        fprintf(stderr, "add-%s failed: %s\n", type, err);
+        jfree(p);
+        return 1;
+    }
+    int rc = pool_save_current(p);
+    jfree(p);
+    if (rc) { fprintf(stderr, "failed to save pool\n"); return 1; }
+    restart_proxy();
+    printf("Added/updated %s CLI backend; proxy restarted.\n", type);
+    return 0;
+}
+
+static int cmd_add_oauth(int argc, char **argv) {
+    if (argc < 2) { fprintf(stderr, "usage: ctok add-oauth <token> [<token> ...] [--name <label>]\n"); return 2; }
+    const char *name = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--name") && i + 1 < argc) { name = argv[++i]; }
+    }
+    JVal *p = load_pool_or_err();
+    if (!p) return 1;
+    int added = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--name")) { i++; continue; }
+        char err[256] = {0};
+        if (pool_upsert_oauth(p, argv[i], name, err, sizeof err)) {
+            fprintf(stderr, "add-oauth warning: %s\n", err);
+        }
+        added++;
+    }
+    int rc = pool_save_current(p);
+    jfree(p);
+    if (rc) { fprintf(stderr, "failed to save pool\n"); return 1; }
+    restart_proxy();
+    printf("Added/updated %d OAuth token(s); proxy restarted.\n", added);
+    return 0;
+}
+
+static int cmd_add_chatgpt(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr,
+            "usage: ctok add-chatgpt <cookie-header|accessToken> [--name <label>] [--email <addr>]\n"
+            "  cookie-header: 'a=b; c=d' from chatgpt.com (document.cookie or addon export)\n"
+            "  accessToken:   bare JWT from /api/auth/session\n");
+        return 2;
+    }
+    const char *name = NULL, *email = NULL;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--name") && i + 1 < argc) name = argv[++i];
+        else if (!strcmp(argv[i], "--email") && i + 1 < argc) email = argv[++i];
+    }
+    JVal *p = load_pool_or_err();
+    if (!p) return 1;
+    char err[256] = {0};
+    if (pool_upsert_chatgpt(p, argv[1], email, name, err, sizeof err)) {
+        fprintf(stderr, "add-chatgpt failed: %s\n", err);
+        jfree(p);
+        return 1;
+    }
+    int rc = pool_save_current(p);
+    jfree(p);
+    if (rc) { fprintf(stderr, "failed to save pool\n"); return 1; }
+    restart_proxy();
+    printf("Added/updated ChatGPT account; proxy restarted.\n");
+    return 0;
+}
+
+static int cmd_remove(int argc, char **argv) {
+    if (argc < 2) { fprintf(stderr, "usage: ctok remove <index|id|email>\n"); return 2; }
+    JVal *p = load_pool_or_err();
+    if (!p) return 1;
+    JVal *accs = pool_accounts(p);
+    const char *target = argv[1];
+    char *endp = NULL;
+    long idx1 = strtol(target, &endp, 10);
+    size_t rmIdx = (size_t)-1;
+    if (endp && *endp == 0 && idx1 >= 1 && (size_t)idx1 <= accs->len) {
+        rmIdx = (size_t)(idx1 - 1);
+    } else {
+        for (size_t i = 0; i < accs->len; i++) {
+            const char *id = jstr(jget(accs->items[i], "id"));
+            const char *em = jstr(jget(accs->items[i], "email"));
+            if ((id && !strcmp(id, target)) || (em && !strcmp(em, target))) { rmIdx = i; break; }
+        }
+    }
+    if (rmIdx == (size_t)-1) {
+        fprintf(stderr, "account not found: %s\n", target);
+        jfree(p);
+        return 1;
+    }
+    jfree(accs->items[rmIdx]);
+    memmove(accs->items + rmIdx, accs->items + rmIdx + 1, (accs->len - rmIdx - 1) * sizeof(JVal *));
+    accs->len--;
+    int rc = pool_save_current(p);
+    jfree(p);
+    if (rc) { fprintf(stderr, "failed to save pool\n"); return 1; }
+    restart_proxy();
+    printf("Removed account; proxy restarted.\n");
     return 0;
 }
 
@@ -485,10 +695,18 @@ static int cmd_status(int argc, char **argv) {
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
-            "ctok — Claude account pool\n"
+            "ctok — multi-provider account pool\n"
             "  ctok import <file.tok>   import addon .tok export\n"
+            "  ctok add-gemini <key>... add Gemini API key(s) to pool\n"
+            "  ctok add-agy             add agy CLI backend to pool\n"
+            "  ctok add-devin           add devin CLI backend to pool\n"
+            "  ctok add-oauth <token>... add Claude consumer OAuth token(s) (last-resort fallback)\n"
+            "  ctok add-chatgpt <cred>  add ChatGPT web session (cookie header or accessToken)\n"
+            "  ctok remove <idx|id>     remove an account from pool\n"
             "  ctok refresh             reset account state + restart proxy\n"
             "  ctok list                list accounts\n"
+            "  ctok models <idx|id>    refresh + list models for one account\n"
+            "  ctok routes [model...]  show provider order from order.json\n"
             "  ctok unlock|lock         key cache\n"
             "  ctok serve [--port N] [--daemon]\n"
             "  ctok setup               install claude wrapper + profile\n"
@@ -498,8 +716,16 @@ int main(int argc, char **argv) {
     }
     const char *cmd = argv[1];
     if (!strcmp(cmd, "import")) return cmd_import(argc - 1, argv + 1);
+    if (!strcmp(cmd, "add-gemini")) return cmd_add_gemini(argc - 1, argv + 1);
+    if (!strcmp(cmd, "add-agy")) return cmd_add_acp("agy", argc - 1, argv + 1);
+    if (!strcmp(cmd, "add-devin")) return cmd_add_acp("devin", argc - 1, argv + 1);
+    if (!strcmp(cmd, "add-oauth")) return cmd_add_oauth(argc - 1, argv + 1);
+    if (!strcmp(cmd, "add-chatgpt")) return cmd_add_chatgpt(argc - 1, argv + 1);
+    if (!strcmp(cmd, "remove") || !strcmp(cmd, "rm")) return cmd_remove(argc - 1, argv + 1);
     if (!strcmp(cmd, "refresh")) return cmd_refresh(argc - 1, argv + 1);
     if (!strcmp(cmd, "list")) return cmd_list(argc - 1, argv + 1);
+    if (!strcmp(cmd, "models")) return cmd_models(argc - 1, argv + 1);
+    if (!strcmp(cmd, "routes")) return cmd_routes(argc - 1, argv + 1);
     if (!strcmp(cmd, "unlock")) return cmd_unlock(argc - 1, argv + 1);
     if (!strcmp(cmd, "lock")) return cmd_lock(argc - 1, argv + 1);
     if (!strcmp(cmd, "serve")) return cmd_serve(argc, argv);

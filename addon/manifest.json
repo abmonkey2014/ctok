@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "ctok Account Pool Exporter",
+  "version": "3.2.0",
+  "description": "Export claude.ai, chatgpt.com and Gemini credentials as an encrypted ctok .tok pool bundle.",
+  "permissions": ["cookies", "storage", "tabs"],
+  "host_permissions": [
+    "https://claude.ai/*",
+    "https://chatgpt.com/*",
+    "https://*.chatgpt.com/*",
+    "https://aistudio.google.com/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": ["*://aistudio.google.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "ctok pool"
+  },
+  "browser_specific_settings": {
+    "gecko": { "id": "ctok-exporter@local", "strict_min_version": "109.0" }
+  }
+}

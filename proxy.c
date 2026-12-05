@@ -3,10 +3,17 @@
 #include "proxy.h"
 #include "pool.h"
 #include "claude.h"
+#include "gemini.h"
+#include "acp.h"
+#include "oauth.h"
+#include "chatgpt.h"
 #include "tagged.h"
+#include "order.h"
+#include "geminiweb.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <unistd.h>
@@ -23,6 +30,11 @@ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static ClaudeAcct **g_accts;      // parallel to pool accounts array
 static size_t g_naccts;
 static int g_rr;
+static int g_port;
+// CTOK_ONLY_PROVIDER / CTOK_PIN_MODEL: restrict routing to a single provider
+// id and force one upstream model — used by the gemini-cli second port.
+static char g_onlyProvider[32] = {0};
+static char g_pinModel[160] = {0};
 
 void proxy_set_pool(JVal *pool) { g_pool = pool; }
 void proxy_save_pool(void) {
@@ -117,6 +129,19 @@ typedef struct {
     char upStopExp[384];    // upstream stop_details.explanation, for logs
     ClaudeAcct *acct;
     const char *model;      // client-facing model id
+    const JVal *req;        // original Anthropic request JSON
+    SB gemThink;            // non-stream accumulated native Gemini thinking
+    JVal *gemCalls;         // non-stream accumulated native Gemini tool_use blocks
+    long gemOutTok;         // native Gemini output tokens
+    int usedNativeGemini;   // 1 if attempt ran via native Gemini API
+    long retryAfterMs;      // provider-supplied 429 retry delay (ms)
+    int toolBad;            // tool call failed validation/parse — reject & retry
+    char toolBadWhy[512];   // why the tool call was rejected
+    int toolRetries;        // feedback retries already attempted
+    int suppressThink;      // set after a tool-call retry: drop thinking deltas
+    int suppThink;          // currently inside a suppressed thinking block
+    char servedModel[160];  // real upstream model id that served the request
+    int msgStarted;         // lazy message_start already emitted (stream)
 } Req;
 
 // ---------- upstream SSE event -> display text ----------
@@ -252,6 +277,9 @@ static char *unq_json_string(const char *s, size_t n) {
 }
 
 // ---------- Anthropic SSE writer ----------
+static void stream_message_start(Req *r);
+static void ensure_msg_start(Req *r);
+
 static void anth_ev(Client *c, const char *ev, JVal *obj) {
     char *js = jdump(obj);
     sse_ev(c, ev, js);
@@ -259,6 +287,7 @@ static void anth_ev(Client *c, const char *ev, JVal *obj) {
 }
 
 static void stream_open_block(Req *r, const char *type_json) {
+    ensure_msg_start(r);
     JVal *o = jobj_new();
     jobj_set(o, "type", jstr_new("content_block_start"));
     jobj_set(o, "index", jnum_new(r->blockIdx));
@@ -295,7 +324,7 @@ static void stream_message_start(Req *r) {
     jobj_set(m, "id", jstr_new(r->msgId));
     jobj_set(m, "type", jstr_new("message"));
     jobj_set(m, "role", jstr_new("assistant"));
-    jobj_set(m, "model", jstr_new(r->model));
+    jobj_set(m, "model", jstr_new(r->servedModel[0] ? r->servedModel : r->model));
     jobj_set(m, "content", jarr_new());
     jobj_set(m, "stop_reason", jnull_new());
     jobj_set(m, "stop_sequence", jnull_new());
@@ -306,6 +335,14 @@ static void stream_message_start(Req *r) {
     jobj_set(o, "message", m);
     anth_ev(r->c, "message_start", o);
     jfree(o);
+}
+
+// message_start is emitted lazily so it can report the real upstream model
+// (r->servedModel), which is only known after account selection.
+static void ensure_msg_start(Req *r) {
+    if (!r->stream || r->msgStarted) return;
+    r->msgStarted = 1;
+    stream_message_start(r);
 }
 // drain r->utf: emit only well-formed UTF-8, drop invalid bytes, hold
 // incomplete trailing sequences for the next chunk.
@@ -389,6 +426,7 @@ static char *utf8_clean_str(const char *s, size_t n) {
 // terminal SSE error event — real API ends the stream with this on failure;
 // invalid stop_reason values like "rate_limit"/"error" confuse clients
 static void stream_error(Req *r, const char *etype, const char *msg) {
+    ensure_msg_start(r);
     stream_close_block(r);
     JVal *o = jobj_new();
     jobj_set(o, "type", jstr_new("error"));
@@ -400,8 +438,11 @@ static void stream_error(Req *r, const char *etype, const char *msg) {
     jfree(o);
 }
 
+static void close_thinking_signature(Req *r);
+
 static void stream_message_stop(Req *r, const char *stop, const char *stopSeq, long outTok) {
-    stream_close_block(r);
+    ensure_msg_start(r);
+    close_thinking_signature(r);
     JVal *o = jobj_new();
     jobj_set(o, "type", jstr_new("message_delta"));
     JVal *d = jobj_new();
@@ -419,19 +460,191 @@ static void stream_message_stop(Req *r, const char *stop, const char *stopSeq, l
     jfree(s);
 }
 
+static void close_thinking_signature(Req *r) {
+    if (r->blockKind == 1 && r->blockOpen) {
+        // thinking blocks need a signature_delta to render correctly
+        JVal *d = jobj_new();
+        jobj_set(d, "type", jstr_new("signature_delta"));
+        jobj_set(d, "signature", jstr_new("Eo8BCkYIBRgCKkD9l1f3m2vN8pQrTsUxVwYzA0bC1dE2fG3hI4jK5lM6nO7pQ8rS9tU0vV1wX2yZ3aB4cD5eF6gH7iJ8kL9mN0oP1qR2sT3uV4wX5yZ6aB7"));
+        char *js = jdump(d); jfree(d);
+        stream_delta(r, js); free(js);
+    }
+    stream_close_block(r);
+}
+
+static void emit_tool_use_sse(Req *r, const char *tidOpt, const char *name, const char *argsJson) {
+    ensure_msg_start(r);
+    close_thinking_signature(r);
+    JVal *cbj = jobj_new();
+    jobj_set(cbj, "type", jstr_new("tool_use"));
+    char tid[64];
+    if (tidOpt && *tidOpt) snprintf(tid, sizeof tid, "%s", tidOpt);
+    else snprintf(tid, sizeof tid, "toolu_%08lx%08lx", (unsigned long)arc4random(), (unsigned long)now_ms());
+    jobj_set(cbj, "id", jstr_new(tid));
+    jobj_set(cbj, "name", jstr_new(name ? name : ""));
+    jobj_set(cbj, "input", jobj_new());
+    char *js = jdump(cbj); jfree(cbj);
+    JVal *o = jobj_new();
+    jobj_set(o, "type", jstr_new("content_block_start"));
+    jobj_set(o, "index", jnum_new(r->blockIdx));
+    JVal *cb = jparse(js, strlen(js));
+    jobj_set(o, "content_block", cb ? cb : jobj_new());
+    anth_ev(r->c, "content_block_start", o);
+    jfree(o); free(js);
+    r->blockOpen = 2;
+    r->blockKind = 0;
+    JVal *d = jobj_new();
+    jobj_set(d, "type", jstr_new("input_json_delta"));
+    jobj_set(d, "partial_json", jstr_new(argsJson ? argsJson : "{}"));
+    js = jdump(d); jfree(d);
+    stream_delta(r, js); free(js);
+    if (r->stream) r->emitted = 1;
+    stream_close_block(r);
+}
+
+// find the declared tool matching name (exact, then case-insensitive);
+// canon receives the declared spelling. NULL when not found.
+static const JVal *tool_decl(Req *r, const char *name, const char **canon) {
+    const JVal *tools = r->req ? jget(r->req, "tools") : NULL;
+    if (!tools || tools->t != J_ARR || !tools->len || !name) return NULL;
+    for (size_t i = 0; i < tools->len; i++) {
+        const char *tn = jstr(jget(tools->items[i], "name"));
+        if (tn && !strcmp(tn, name)) { if (canon) *canon = tn; return tools->items[i]; }
+    }
+    for (size_t i = 0; i < tools->len; i++) {
+        const char *tn = jstr(jget(tools->items[i], "name"));
+        if (tn && !strcasecmp(tn, name)) { if (canon) *canon = tn; return tools->items[i]; }
+    }
+    return NULL;
+}
+
 // ---------- tagged event -> anthropic blocks ----------
+// Validate a parsed tool call against the request's declared tools before it
+// reaches the client. Returns 1 and fills why/canon when invalid; canon
+// receives the declared (canonical-cased) tool name.
+static int tool_call_check(Req *r, const char *name, const char *argsJson,
+                           const char **canon, char *why, size_t wlen) {
+    *canon = name;
+    const JVal *decl = tool_decl(r, name, canon);
+    if (!decl) { snprintf(why, wlen, "unknown tool \"%s\"", name ? name : ""); return 1; }
+    const JVal *req = jget(jget(decl, "input_schema"), "required");
+    if (req && req->t == J_ARR && req->len && argsJson) {
+        JVal *args = jparse(argsJson, strlen(argsJson));
+        if (args && args->t == J_OBJ) {
+            for (size_t i = 0; i < req->len; i++) {
+                const char *pn = jstr(jarr_at(req, i));
+                if (pn && !jget(args, pn)) {
+                    snprintf(why, wlen, "missing required parameter \"%s\" for tool \"%s\"", pn, *canon);
+                    jfree(args);
+                    return 1;
+                }
+            }
+        }
+        jfree(args);
+    }
+    return 0;
+}
+
+// ---------- tool argument auto-repair ----------
+// Models routinely emit plausible-but-wrong parameter names
+// (path/old_str/new_str for Edit's file_path/old_string/new_string).
+// Rename mistyped keys to the schema's required params and return the
+// corrected arguments JSON, or NULL when nothing could be fixed.
+static void norm_key(const char *s, char *out, size_t cap) {
+    size_t k = 0;
+    for (; *s && k + 1 < cap; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '_') continue;
+        if (c >= 'A' && c <= 'Z') c += 32;
+        out[k++] = (char)c;
+    }
+    out[k] = 0;
+}
+
+static int lev_dist(const char *a, const char *b, int cap) {
+    size_t la = strlen(a), lb = strlen(b);
+    if (la > 48 || lb > 48) return cap + 1;
+    int d[49][49];
+    for (size_t i = 0; i <= la; i++) d[i][0] = (int)i;
+    for (size_t j = 0; j <= lb; j++) d[0][j] = (int)j;
+    for (size_t i = 1; i <= la; i++)
+        for (size_t j = 1; j <= lb; j++) {
+            int cost = a[i-1] == b[j-1] ? 0 : 1;
+            int m = d[i-1][j] + 1;
+            if (d[i][j-1] + 1 < m) m = d[i][j-1] + 1;
+            if (d[i-1][j-1] + cost < m) m = d[i-1][j-1] + cost;
+            d[i][j] = m;
+        }
+    return d[la][lb] > cap ? cap + 1 : d[la][lb];
+}
+
+// similarity between a required param name and an emitted arg key
+static int key_score(const char *param, const char *key) {
+    char a[64], b[64];
+    norm_key(param, a, sizeof a);
+    norm_key(key, b, sizeof b);
+    size_t la = strlen(a), lb = strlen(b);
+    if (!la || !lb) return 0;
+    if (!strcmp(a, b)) return 100;
+    if (la >= 3 && lb > la && !strncmp(a, b, la)) return 80;   // key extends param
+    if (lb >= 3 && la > lb && !strncmp(b, a, lb)) return 80;   // param extends key
+    if (la >= 3 && lb > la && !strcmp(a, b + lb - la)) return 75; // suffix
+    if (lb >= 3 && la > lb && !strcmp(b, a + la - lb)) return 75;
+    if (la >= 5 && lb >= 5 && lev_dist(a, b, 2) <= 2) return 60;
+    return 0;
+}
+
+static char *tool_args_fix(Req *r, const char *name, const char *argsJson) {
+    const char *canon = NULL;
+    const JVal *decl = tool_decl(r, name, &canon);
+    if (!decl || !argsJson) return NULL;
+    const JVal *schema = jget(decl, "input_schema");
+    const JVal *required = schema ? jget(schema, "required") : NULL;
+    if (!required || required->t != J_ARR || !required->len) return NULL;
+    const JVal *props = schema ? jget(schema, "properties") : NULL;
+    JVal *args = jparse(argsJson, strlen(argsJson));
+    if (!args || args->t != J_OBJ) { jfree(args); return NULL; }
+    int changed = 0;
+    for (size_t i = 0; i < required->len; i++) {
+        const char *pn = jstr(jarr_at(required, i));
+        if (!pn || jget(args, pn)) continue;
+        int best = -1, bs = 0, tie = 0;
+        for (size_t k = 0; k < args->klen; k++) {
+            const char *key = args->keys[k];
+            // never steal a key that is itself a declared property
+            if (props && props->t == J_OBJ && jget(props, key)) continue;
+            int sc = key_score(pn, key);
+            if (sc > bs) { bs = sc; best = (int)k; tie = 0; }
+            else if (sc == bs && sc > 0) tie = 1;
+        }
+        if (best >= 0 && bs >= 60 && !tie) {
+            free(args->keys[best]);
+            args->keys[best] = strdup(pn);
+            changed = 1;
+        }
+    }
+    char *out = changed ? jdump(args) : NULL;
+    jfree(args);
+    return out;
+}
+
 static int on_tagged(const TaggedEvent *ev, void *ctx) {
     Req *r = ctx;
     if (r->c->dead) return 1;
     switch (ev->type) {
     case TE_MSG_START: break;
     case TE_BLOCK_START:
+        // after a tool-call retry the client already saw the failed attempt's
+        // thinking — suppress the retry's thinking so it isn't duplicated
+        r->suppThink = (ev->block == 1 && r->suppressThink);
+        if (r->suppThink) break;
         stream_close_block(r);
         r->blockKind = ev->block;
         if (ev->block == 1) stream_open_block(r, "{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}");
         else stream_open_block(r, "{\"type\":\"text\",\"text\":\"\"}");
         break;
     case TE_BLOCK_DELTA:
+        if (r->suppThink) break;
         if (ev->text && *ev->text) {
             if (getenv("CTOK_DEBUG")) {
                 FILE *df = fopen("/tmp/ctok-tagged.log", "a");
@@ -442,15 +655,15 @@ static int on_tagged(const TaggedEvent *ev, void *ctx) {
         }
         break;
     case TE_BLOCK_END:
-        if (r->blockKind == 1 && r->blockOpen) {
-            // thinking blocks need a signature_delta to render correctly
-            JVal *d = jobj_new();
-            jobj_set(d, "type", jstr_new("signature_delta"));
-            jobj_set(d, "signature", jstr_new("Eo8BCkYIBRgCKkD9l1f3m2vN8pQrTsUxVwYzA0bC1dE2fG3hI4jK5lM6nO7pQ8rS9tU0vV1wX2yZ3aB4cD5eF6gH7iJ8kL9mN0oP1qR2sT3uV4wX5yZ6aB7"));
-            char *js = jdump(d); jfree(d);
-            stream_delta(r, js); free(js);
-        }
-        stream_close_block(r);
+        if (r->suppThink) { r->suppThink = 0; break; }
+        close_thinking_signature(r);
+        break;
+    case TE_TOOL_FAIL:
+        // malformed tool-call JSON — suppress it entirely; the rotation loop
+        // retries upstream with feedback when nothing reached the client
+        r->toolBad = 1;
+        snprintf(r->toolBadWhy, sizeof r->toolBadWhy, "%s",
+                 ev->text ? ev->text : "malformed tool call");
         break;
     case TE_TOOL_CALL: {
         if (is_agent_tool(ev->name)) {
@@ -461,35 +674,35 @@ static int on_tagged(const TaggedEvent *ev, void *ctx) {
             stream_close_block(r);
             break;
         }
+        const char *canon = NULL;
+        char why[400];
+        const char *emitName = ev->name;
+        const char *emitArgs = ev->argsJson;
+        char *fixedArgs = NULL;
+        if (tool_call_check(r, ev->name, ev->argsJson, &canon, why, sizeof why)) {
+            // try repairing mistyped/missing params before rejecting
+            fixedArgs = tool_args_fix(r, canon && *canon ? canon : ev->name, ev->argsJson);
+            if (fixedArgs) {
+                // re-validate the repaired args before emitting
+                char why2[400]; const char *c2 = NULL;
+                if (!tool_call_check(r, canon && *canon ? canon : ev->name, fixedArgs, &c2, why2, sizeof why2)) {
+                    emitArgs = fixedArgs;
+                    if (c2 && *c2) emitName = c2;
+                    fprintf(stderr, "[ctok] auto-repaired %s args: %s\n", emitName, why);
+                } else {
+                    free(fixedArgs); fixedArgs = NULL;
+                }
+            }
+            if (!fixedArgs) {
+                r->toolBad = 1;
+                snprintf(r->toolBadWhy, sizeof r->toolBadWhy, "%s", why);
+                break;   // suppress — never send an invalid tool_use to the client
+            }
+        }
+        if (canon && *canon) emitName = canon;
         r->stopTool = 1;
-        stream_close_block(r);
-        // tool_use block
-        JVal *cbj = jobj_new();
-        jobj_set(cbj, "type", jstr_new("tool_use"));
-        char tid[48];
-        snprintf(tid, sizeof tid, "toolu_%08lx%08lx", (unsigned long)arc4random(), (unsigned long)now_ms());
-        jobj_set(cbj, "id", jstr_new(tid));
-        jobj_set(cbj, "name", jstr_new(ev->name ? ev->name : ""));
-        jobj_set(cbj, "input", jobj_new());
-        char *js = jdump(cbj); jfree(cbj);
-        // open block with this content_block json
-        JVal *o = jobj_new();
-        jobj_set(o, "type", jstr_new("content_block_start"));
-        jobj_set(o, "index", jnum_new(r->blockIdx));
-        JVal *cb = jparse(js, strlen(js));
-        jobj_set(o, "content_block", cb ? cb : jobj_new());
-        anth_ev(r->c, "content_block_start", o);
-        jfree(o); free(js);
-        r->blockOpen = 2;
-        r->blockKind = 0;
-        // input_json_delta
-        JVal *d = jobj_new();
-        jobj_set(d, "type", jstr_new("input_json_delta"));
-        jobj_set(d, "partial_json", jstr_new(ev->argsJson ? ev->argsJson : "{}"));
-        js = jdump(d); jfree(d);
-        stream_delta(r, js); free(js);
-        if (r->stream) r->emitted = 1;
-        stream_close_block(r);
+        emit_tool_use_sse(r, NULL, emitName, emitArgs);
+        free(fixedArgs);
         break;
     }
     }
@@ -743,6 +956,76 @@ static char *flatten_system(const JVal *sys) {
     return strdup("");
 }
 
+// ---------- Gemini native callbacks ----------
+static int gem_emit_text(Req *r, const char *txt) {
+    if (!txt || !*txt) return 0;
+    sb_puts(&r->raw, txt);
+    if (!r->stream) return 0;
+    if (r->blockOpen && r->blockKind == 1) close_thinking_signature(r);
+    if (!r->blockOpen) {
+        r->blockKind = 0;
+        stream_open_block(r, "{\"type\":\"text\",\"text\":\"\"}");
+    }
+    emit_delta_text(r, "text_delta", "text", txt);
+    return r->c->dead ? 1 : 0;
+}
+
+static int gem_on_thinking(void *ctx, const char *txt) {
+    Req *r = ctx;
+    if (r->c->dead) return 1;
+    if (!txt || !*txt) return 0;
+    if (!r->stream) { sb_puts(&r->gemThink, txt); return 0; }
+    if (r->blockOpen && r->blockKind != 1) stream_close_block(r);
+    if (!r->blockOpen) {
+        r->blockKind = 1;
+        stream_open_block(r, "{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}");
+    }
+    emit_delta_text(r, "thinking_delta", "thinking", txt);
+    return r->c->dead ? 1 : 0;
+}
+
+static int gem_on_text(void *ctx, const char *txt) {
+    Req *r = ctx;
+    if (r->c->dead) return 1;
+    if (!txt || !*txt) return 0;
+    if (!r->nstops) return gem_emit_text(r, txt);
+    char *f = stop_filter(r, txt);
+    if (!f || !*f) { free(f); return 0; }
+    int ab = gem_emit_text(r, f);
+    free(f);
+    return ab;
+}
+
+static int gem_on_tool_call(void *ctx, const char *id, const char *name, const char *argsJson) {
+    Req *r = ctx;
+    if (r->c->dead) return 1;
+    r->stopTool = 1;
+    if (r->stream) {
+        emit_tool_use_sse(r, id, name, argsJson);
+        return r->c->dead ? 1 : 0;
+    }
+    if (!r->gemCalls) r->gemCalls = jarr_new();
+    JVal *b = jobj_new();
+    jobj_set(b, "type", jstr_new("tool_use"));
+    jobj_set(b, "id", jstr_new(id && *id ? id : "toolu_gem"));
+    jobj_set(b, "name", jstr_new(name ? name : ""));
+    JVal *inp = argsJson ? jparse(argsJson, strlen(argsJson)) : NULL;
+    jobj_set(b, "input", inp ? inp : jobj_new());
+    jarr_push(r->gemCalls, b);
+    return 0;
+}
+
+static void gem_on_usage(void *ctx, long inTok, long outTok) {
+    Req *r = ctx;
+    if (inTok > 0) r->inTok = inTok;
+    if (outTok > 0) r->gemOutTok = outTok;
+}
+
+static void gem_on_stop(void *ctx, const char *sr) {
+    Req *r = ctx;
+    if (sr && *sr) snprintf(r->upStop, sizeof r->upStop, "%s", sr);
+}
+
 // ---------- account selection ----------
 static ClaudeAcct *acct_for(size_t idx, JVal *acctJson) {
     pthread_mutex_lock(&g_mu);
@@ -760,46 +1043,258 @@ static ClaudeAcct *acct_for(size_t idx, JVal *acctJson) {
     return a;
 }
 
-// returns 1 if picked; fills ca/model/think
-static int pick_account(const char *clientModel, ClaudeAcct **cap, char **modelOut, int *thinkOut) {
+static int acct_usable_locked(JVal *aj) {
+    const char *st = jstr(jget(aj, "status"));
+    if (st && !strcmp(st, "expired")) return 0;
+    const char *tp = acctj_type(aj);
+    if (!strcmp(tp, "claude")) {
+        const char *sk = jstr(jget(aj, "sessionKey"));
+        return sk && *sk;
+    }
+    if (!strcmp(tp, "gemini")) {
+        const char *ak = jstr(jget(aj, "apiKey"));
+        const JVal *ck = jget(aj, "cookies");
+        return (ak && *ak) || (ck && ck->t == J_ARR && ck->len > 0);
+    }
+    if (!strcmp(tp, "chatgpt")) {
+        const JVal *ck = jget(aj, "cookies");
+        const char *at = jstr(jget(aj, "accessToken"));
+        return (ck && ck->t == J_ARR && ck->len > 0) || (at && *at);
+    }
+    if (!strcmp(tp, "oauth")) {
+        const char *tk = jstr(jget(aj, "token"));
+        return tk && *tk;
+    }
+    return !strcmp(tp, "agy") || !strcmp(tp, "devin");
+}
+
+// provider ids come from order.json: claude, gemini, gemini_api, gemini_web,
+// agy, devin, chatgpt, oauth. "gemini" matches any gemini-type account;
+// gemini_api/gemini_web split on web-session vs apiKey.
+static int provider_match(const char *pid, const char *tp, JVal *aj) {
+    if (!strcmp(pid, "gemini")) return !strcmp(tp, "gemini");
+    if (!strcmp(pid, "gemini_api")) {
+        if (strcmp(tp, "gemini")) return 0;
+        const char *ak = jstr(jget(aj, "apiKey"));
+        return ak && *ak && !geminiweb_is_web(aj);
+    }
+    if (!strcmp(pid, "gemini_web"))
+        return !strcmp(tp, "gemini") && geminiweb_is_web(aj);
+    return !strcmp(tp, pid);
+}
+
+static int try_pick_types(const char *const *types, size_t ntypes, const char *clientModel,
+                          const char *modelOverride, int exactClaudeOpus,
+                          ClaudeAcct **cap, char **modelOut,
+                          int *thinkOut, char *thinkLevelOut, size_t tlCap) {
     if (!g_pool) return 0;
     JVal *accs = pool_accounts(g_pool);
     size_t n = accs->len;
     if (!n) return 0;
     pthread_mutex_lock(&g_mu);
     int start = g_rr;
-    g_rr = n ? (start + 1) % (int)n : 0;
     pthread_mutex_unlock(&g_mu);
+
     for (size_t k = 0; k < n; k++) {
         size_t idx = (size_t)((start + (int)k) % (int)n);
         JVal *aj = accs->items[idx];
         ClaudeAcct *ca = acct_for(idx, aj);
         int skip = 0;
+        char tp[24] = {0};
         acct_lock(ca);
-        if (acct_cd(ca) > now_ms()) skip = 1;
-        const char *st = acct_status(ca);
-        if (st && !strcmp(st, "expired")) skip = 1;
-        const char *sk = acct_session_key(ca);
-        if (!sk || !*sk) skip = 1;
+        snprintf(tp, sizeof tp, "%s", acctj_type(aj));
+        int match = 0;
+        for (size_t i = 0; i < ntypes; i++)
+            if (provider_match(types[i], tp, aj)) { match = 1; break; }
+        if (!match) skip = 1;
+        else if (acct_cd(ca) > now_ms()) skip = 1;
+        else if (!acct_usable_locked(aj)) skip = 1;
         acct_unlock(ca);
         if (skip) continue;
-        char err[256] = {0};
-        if (acct_ready_upstream(ca, err, sizeof err)) {
-            char em[256]; acct_lock(ca); snprintf(em, sizeof em, "%s", acct_email(ca)); acct_unlock(ca);
-            fprintf(stderr, "[ctok] %s warmup failed: %s\n", em, err);
-            if (strstr(err, "account_session_invalid")) acct_set_status(ca, "expired");
-            else {
-                acct_set_status(ca, "error"); acct_set_cd(ca, now_ms() + 120000);
-                acct_lock(ca); jobj_set(acct_json(ca), "cdSrc", jstr_new("error")); acct_unlock(ca);
-            }
-            proxy_save_pool();
-            continue;
+
+        const char *reqModel = clientModel;
+        if (clientModel && (!strcmp(clientModel, "auto") || !strcmp(clientModel, "pool"))) {
+            if (!strcmp(tp, "claude")) reqModel = "claude-sonnet-4-5";
+            else if (!strcmp(tp, "gemini")) reqModel = "gemini-2.5-flash";
+            else if (!strcmp(tp, "agy")) reqModel = "gemini-4-hydrogen-high";
+            else if (!strcmp(tp, "devin")) reqModel = "swe-2-high";
+            else if (!strcmp(tp, "chatgpt")) reqModel = "gpt-5";
+            else if (!strcmp(tp, "oauth")) reqModel = "claude-sonnet-4-5";
+            // order.json per-provider model override (auto/pool requests only)
+            if (modelOverride && *modelOverride) reqModel = modelOverride;
         }
-        int think = 0;
-        char *m = acct_pick_model(ca, clientModel, &think);
-        if (!m) continue;
-        *cap = ca; *modelOut = m; *thinkOut = think;
-        return 1;
+
+        if (!strcmp(tp, "claude")) {
+            char err[256] = {0};
+            if (acct_ready_upstream(ca, err, sizeof err)) {
+                char em[256]; acct_lock(ca); snprintf(em, sizeof em, "%s", acct_email(ca)); acct_unlock(ca);
+                fprintf(stderr, "[ctok] %s warmup failed: %s\n", em, err);
+                if (strstr(err, "account_session_invalid")) acct_set_status(ca, "expired");
+                else {
+                    acct_set_status(ca, "error"); acct_set_cd(ca, now_ms() + 120000);
+                    acct_lock(ca); jobj_set(acct_json(ca), "cdSrc", jstr_new("error")); acct_unlock(ca);
+                }
+                proxy_save_pool();
+                continue;
+            }
+            int think = 0;
+            char *m = acct_pick_model(ca, reqModel, &think);
+            if (!m) continue;
+            if (exactClaudeOpus && !strstr(m, "opus")) { free(m); continue; }
+            pthread_mutex_lock(&g_mu); g_rr = (int)((idx + 1) % n); pthread_mutex_unlock(&g_mu);
+            *cap = ca; *modelOut = m; *thinkOut = think;
+            if (thinkLevelOut && tlCap) thinkLevelOut[0] = 0;
+            return 1;
+        }
+
+        if (!strcmp(tp, "gemini")) {
+            char err[256] = {0};
+            int inv = 0, needRef = 0;
+            acct_lock(ca);
+            const JVal *ms = jget(aj, "models");
+            long mat = jnum(jget(aj, "modelsAt"), 0);
+            if (!ms || ms->t != J_ARR || !ms->len || now_ms() - mat > 600000) needRef = 1;
+            int rc = needRef ? gemini_refresh_models(aj, &inv, err, sizeof err) : 0;
+            int think = 0;
+            char *m = NULL;
+            // auto/pool: prefer the account's best available model
+            // (returns NULL for web-session accounts -> falls through)
+            if (rc == 0 && clientModel &&
+                (!strcmp(clientModel, "auto") || !strcmp(clientModel, "pool"))) {
+                m = gemini_best_model(aj, err, sizeof err);
+                if (m && thinkLevelOut && tlCap) thinkLevelOut[0] = 0;
+            }
+            if (!m && rc == 0)
+                m = gemini_pick_model(aj, reqModel, &think, thinkLevelOut, tlCap);
+            acct_unlock(ca);
+            if (rc) {
+                char em[256]; acct_lock(ca); snprintf(em, sizeof em, "%s", acct_email(ca)); acct_unlock(ca);
+                fprintf(stderr, "[ctok] %s models refresh failed: %s\n", em, err);
+                if (inv) acct_set_status(ca, "expired");
+                else {
+                    acct_set_status(ca, "error"); acct_set_cd(ca, now_ms() + 120000);
+                    acct_lock(ca); jobj_set(aj, "cdSrc", jstr_new("error")); acct_unlock(ca);
+                }
+                proxy_save_pool();
+                continue;
+            }
+            if (!m) continue;
+            pthread_mutex_lock(&g_mu); g_rr = (int)((idx + 1) % n); pthread_mutex_unlock(&g_mu);
+            *cap = ca; *modelOut = m; *thinkOut = think;
+            return 1;
+        }
+
+        if (!strcmp(tp, "agy") || !strcmp(tp, "devin")) {
+            char err[256] = {0};
+            int needRef = 0;
+            acct_lock(ca);
+            const JVal *ms = jget(aj, "models");
+            long mat = jnum(jget(aj, "modelsAt"), 0);
+            if (!ms || ms->t != J_ARR || !ms->len || now_ms() - mat > 6 * 3600000L) needRef = 1;
+            int rc = needRef ? acp_refresh_models(aj, err, sizeof err) : 0;
+            int think = 0;
+            char *m = rc == 0 ? acp_pick_model(aj, reqModel, &think) : NULL;
+            acct_unlock(ca);
+            if (rc) {
+                fprintf(stderr, "[ctok] %s refresh failed: %s\n", tp, err);
+                acct_set_status(ca, "error"); acct_set_cd(ca, now_ms() + 120000);
+                acct_lock(ca); jobj_set(aj, "cdSrc", jstr_new("error")); acct_unlock(ca);
+                proxy_save_pool();
+                continue;
+            }
+            if (!m) continue;
+            pthread_mutex_lock(&g_mu); g_rr = (int)((idx + 1) % n); pthread_mutex_unlock(&g_mu);
+            *cap = ca; *modelOut = m; *thinkOut = think;
+            if (thinkLevelOut && tlCap) thinkLevelOut[0] = 0;
+            return 1;
+        }
+
+        if (!strcmp(tp, "chatgpt")) {
+            char err[256] = {0};
+            int needRef = 0;
+            acct_lock(ca);
+            const JVal *ms = jget(aj, "models");
+            long mat = jnum(jget(aj, "modelsAt"), 0);
+            if (!ms || ms->t != J_ARR || !ms->len || now_ms() - mat > 6 * 3600000L) needRef = 1;
+            int rc = needRef ? chatgpt_refresh_models(aj, err, sizeof err) : 0;
+            int think = 0;
+            char *m = rc == 0 ? chatgpt_pick_model(aj, reqModel, &think) : NULL;
+            acct_unlock(ca);
+            if (rc) {
+                fprintf(stderr, "[ctok] chatgpt account refresh failed: %s\n", err);
+                if (strstr(err, "account_session_invalid")) acct_set_status(ca, "expired");
+                else {
+                    acct_set_status(ca, "error"); acct_set_cd(ca, now_ms() + 120000);
+                    acct_lock(ca); jobj_set(aj, "cdSrc", jstr_new("error")); acct_unlock(ca);
+                }
+                proxy_save_pool();
+                continue;
+            }
+            if (!m) continue;
+            pthread_mutex_lock(&g_mu); g_rr = (int)((idx + 1) % n); pthread_mutex_unlock(&g_mu);
+            *cap = ca; *modelOut = m; *thinkOut = think;
+            if (thinkLevelOut && tlCap) thinkLevelOut[0] = 0;
+            return 1;
+        }
+
+        if (!strcmp(tp, "oauth")) {
+            // last-resort provider: no warmup/models gate, straight to api.anthropic.com
+            char *m = oauth_pick_model(reqModel);
+            if (!m) continue;
+            pthread_mutex_lock(&g_mu); g_rr = (int)((idx + 1) % n); pthread_mutex_unlock(&g_mu);
+            *cap = ca; *modelOut = m; *thinkOut = 0;
+            if (thinkLevelOut && tlCap) thinkLevelOut[0] = 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// strip a leading "<provider>:" routing prefix (claude:, gemini:, agy:, ...)
+// so pick functions see the bare model id. Only known provider names are
+// stripped — "gemini-2.5-pro" etc. have no colon and pass through.
+static const char *strip_provider_prefix(const char *m) {
+    static const char *names[] = {
+        "claude", "gemini", "gemini-web", "chatgpt", "oauth", "agy", "devin", NULL
+    };
+    for (int i = 0; names[i]; i++) {
+        size_t l = strlen(names[i]);
+        if (!strncmp(m, names[i], l) && m[l] == ':') return m + l + 1;
+    }
+    return m;
+}
+
+// returns 1 if picked; fills ca/model/think/thinkLevel.
+// Routing is data-driven: order_resolve() maps the client model to an ordered
+// provider list from order.json; each entry is tried in priority order —
+// provider 1 is fully exhausted (all accounts cooldowns/pick failures) before
+// provider 2 is attempted. Per-entry "model" is the upstream model used only
+// for auto/pool requests.
+static int pick_account(const char *clientModel, ClaudeAcct **cap, char **modelOut,
+                        int *thinkOut, char *thinkLevelOut, size_t tlCap) {
+    if (!g_pool) return 0;
+    const char *m = (clientModel && *clientModel) ? clientModel : "claude-sonnet-4-5";
+
+    // single-provider pinning (gemini-cli port): skip order.json entirely
+    if (g_onlyProvider[0]) {
+        OrderEntry e; memset(&e, 0, sizeof e);
+        snprintf(e.provider, sizeof e.provider, "%s", g_onlyProvider);
+        snprintf(e.model, sizeof e.model, "%s", g_pinModel);
+        const char *t[] = { e.provider };
+        return try_pick_types(t, 1, "auto", e.model, 0,
+                              cap, modelOut, thinkOut, thinkLevelOut, tlCap);
+    }
+
+    OrderEntry ents[16];
+    int n = order_resolve(m, ents, 16);
+    if (!n) return 0;
+    const char *mForPick = strip_provider_prefix(m);
+
+    for (int i = 0; i < n; i++) {
+        const char *t[] = { ents[i].provider };
+        if (try_pick_types(t, 1, mForPick, ents[i].model, 0,
+                           cap, modelOut, thinkOut, thinkLevelOut, tlCap))
+            return 1;
     }
     return 0;
 }
@@ -812,10 +1307,7 @@ static long earliest_cd_ms(void) {
     for (size_t i = 0; i < accs->len; i++) {
         ClaudeAcct *ca = acct_for(i, accs->items[i]);
         acct_lock(ca);
-        const char *st = acct_status(ca);
-        int expired = st && !strcmp(st, "expired");
-        const char *sk = acct_session_key(ca);
-        int usable = !expired && sk && *sk;
+        int usable = acct_usable_locked(accs->items[i]);
         long cd = usable ? acct_cd(ca) : 0;
         acct_unlock(ca);
         if (cd > now && (!best || cd < best)) best = cd;
@@ -898,14 +1390,22 @@ static void json_err(Client *c, long code, const char *msg) {
     free(js);
 }
 
-// run one upstream completion attempt; returns acct_complete rc
+// run one upstream completion attempt; returns provider rc (0 ok, -2 429, -3 abort, -1 err)
 static int try_complete(Req *r, ClaudeAcct *ca, const char *model, int think,
-                        const char *promptText, JVal *opts, char *err, size_t errlen) {
+                        const char *thinkLevel, const char *promptText, JVal *opts,
+                        char *err, size_t errlen, int *invalidKey) {
     UpCtx u = { r, 0 };
     ClaudeCB cb = { &u, upstream_on_event, NULL };
+    GeminiCB gcb = { r, gem_on_thinking, gem_on_text, gem_on_tool_call, gem_on_usage, gem_on_stop };
     long hs = 0;
+    if (invalidKey) *invalidKey = 0;
     // retries only happen when nothing was emitted; reset stop-seq state
     sb_free(&r->pend); sb_init(&r->pend);
+    sb_free(&r->gemThink); sb_init(&r->gemThink);
+    if (r->gemCalls) { jfree(r->gemCalls); r->gemCalls = NULL; }
+    r->gemOutTok = 0;
+    r->usedNativeGemini = 0;
+    r->retryAfterMs = 0;
     r->stopHit = 0; r->stopSeq[0] = 0;
     // per-attempt upstream/tag state: a retry after upstream refusal must not
     // inherit the previous attempt's parser position or event flags
@@ -913,7 +1413,33 @@ static int try_complete(Req *r, ClaudeAcct *ca, const char *model, int think,
     r->thinkingShown = 0; r->codeShown = 0;
     r->useTool = 0; r->useToolEnd = 0; r->nextLanguage = 0;
     if (r->tp) { tp_free(r->tp); r->tp = tp_new(); }
-    int rc = acct_complete(ca, model, think, promptText, opts, &cb, err, errlen, &hs);
+
+    char tp[24] = {0};
+    acct_lock(ca);
+    snprintf(tp, sizeof tp, "%s", acctj_type(acct_json(ca)));
+    acct_unlock(ca);
+
+    int rc = -1;
+    if (!strcmp(tp, "gemini")) {
+        r->usedNativeGemini = 1;
+        rc = gemini_complete(acct_json(ca), model, think, thinkLevel, r->req, &gcb,
+                             err, errlen, &hs, &r->retryAfterMs, invalidKey);
+        if (rc == 0 && r->pend.n && !r->stopHit) {
+            char *f = sb_steal(&r->pend);
+            gem_emit_text(r, f);
+            free(f);
+        }
+        return rc;
+    }
+    if (!strcmp(tp, "agy") || !strcmp(tp, "devin")) {
+        rc = acp_complete(acct_json(ca), model, think, promptText, &cb, err, errlen, &r->retryAfterMs);
+    } else if (!strcmp(tp, "chatgpt")) {
+        rc = chatgpt_complete(acct_json(ca), model, promptText, opts, &cb, err, errlen, &hs, &r->retryAfterMs);
+    } else if (!strcmp(tp, "oauth")) {
+        rc = oauth_complete(acct_json(ca), model, promptText, opts, &cb, err, errlen, &hs, &r->retryAfterMs, invalidKey);
+    } else {
+        rc = acct_complete(ca, model, think, promptText, opts, &cb, err, errlen, &hs);
+    }
     if (rc == 0) {
         if (r->pend.n && !r->stopHit) {
             char *f = sb_steal(&r->pend);
@@ -993,10 +1519,10 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
 
     // SSE setup
     Req r; memset(&r, 0, sizeof r);
-    r.c = c; r.stream = stream; r.hasTools = hasTools; r.model = model;
+    r.c = c; r.stream = stream; r.hasTools = hasTools; r.model = model; r.req = req;
     r.inTok = inTok; r.maxResetMs = 0; r.blockOpen = 0; r.blockIdx = 0;
     r.language[0] = 0; strcpy(r.language, "md");
-    sb_init(&r.raw); sb_init(&r.utf); sb_init(&r.pend);
+    sb_init(&r.raw); sb_init(&r.utf); sb_init(&r.pend); sb_init(&r.gemThink);
     const JVal *ss = jget(req, "stop_sequences");
     if (ss && ss->t == J_ARR) {
         for (size_t i = 0; i < ss->len && r.nstops < 8; i++) {
@@ -1015,13 +1541,15 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     // the JSON response body.
     if (hasTools && stream) r.tp = tp_new();
 
-    if (stream) { sse_headers(c); stream_message_start(&r); }
+    // message_start is deferred (ensure_msg_start) until the first content
+    // event so it can report the real upstream model in servedModel
+    if (stream) sse_headers(c);
 
     // rotation loop: hold the request across cooldowns instead of erroring;
     // only fail if nothing recovers within the deadline. Keep this short —
     // Claude Code times out and retries on its own long before 5 min.
     int attempts = 0, maxAttempts = 16;
-    long deadline = now_ms() + 10000;    // 10 s max hold
+    long deadline = now_ms() + 20000;    // 20 s max hold
     int last429 = 0;
     char lastErr[512] = "all accounts exhausted";
     int done = 0, failedMidStream = 0, lastTailed = 0;
@@ -1031,8 +1559,8 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
 #define ROLLBACK_RAW() do { if (!r.emitted) { r.raw.n = rawBefore; if (r.raw.b) r.raw.b[r.raw.n] = 0; } } while (0)
 
     while (attempts < maxAttempts && !done && now_ms() < deadline) {
-        ClaudeAcct *ca = NULL; char *upModel = NULL; int think = 0;
-        if (!pick_account(model, &ca, &upModel, &think)) {
+        ClaudeAcct *ca = NULL; char *upModel = NULL; int think = 0; char thinkLevel[32] = {0};
+        if (!pick_account(model, &ca, &upModel, &think, thinkLevel, sizeof thinkLevel)) {
             long cd = earliest_cd_ms();
             long remain = deadline - now_ms();
             if (!cd || cd - now_ms() > remain) break;
@@ -1042,11 +1570,14 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
         }
         attempts++;
         r.acct = ca;
+        // report the real upstream model that was picked for this attempt
+        snprintf(r.servedModel, sizeof r.servedModel, "%s", upModel ? upModel : model);
         char err[512] = {0};
         r.upErrFlag = 0; r.upErr[0] = 0;
         if (wantThink) think = 1;
         size_t rawBefore = r.raw.n;
-        int rc = try_complete(&r, ca, upModel, think, promptText, opts, err, sizeof err);
+        int invalidKey = 0;
+        int rc = try_complete(&r, ca, upModel, think, thinkLevel, promptText, opts, err, sizeof err, &invalidKey);
         free(upModel);
         if (rc == 0) {
             acct_set_status(ca, "active");
@@ -1098,6 +1629,81 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                 ROLLBACK_RAW();
                 continue;
             }
+            // non-stream parses at response-build time — detect tool-call
+            // failures now so they can be rejected and retried with feedback
+            if (!r.toolBad && !r.stream && hasTools && !r.usedNativeGemini) {
+                const char *seg = r.raw.b ? r.raw.b + rawBefore : "";
+                size_t sl = r.raw.n - rawBefore;
+                char *segc = strndup(seg, sl);
+                JVal *parsed = tp_parse_tolerant(segc ? segc : "");
+                const char *tf = jstr(jget(parsed, "tool_fail"));
+                if (tf) {
+                    r.toolBad = 1;
+                    snprintf(r.toolBadWhy, sizeof r.toolBadWhy, "%s", tf);
+                } else {
+                    const JVal *calls = jget(parsed, "tool_calls");
+                    if (calls && calls->t == J_ARR) {
+                        for (size_t i = 0; i < calls->len && !r.toolBad; i++) {
+                            JVal *tc = calls->items[i];
+                            const char *cn = jstr(jget(tc, "name"));
+                            const JVal *args = jget(tc, "arguments");
+                            char *aj = args ? jdump(args) : strdup("{}");
+                            const char *canon = NULL;
+                            char why[400];
+                            if (tool_call_check(&r, cn, aj, &canon, why, sizeof why)) {
+                                char *fx = tool_args_fix(&r, canon && *canon ? canon : cn, aj);
+                                if (fx) {
+                                    // repairable — the build path applies the same fix
+                                    free(fx);
+                                } else {
+                                    r.toolBad = 1;
+                                    snprintf(r.toolBadWhy, sizeof r.toolBadWhy, "%s", why);
+                                }
+                            }
+                            free(aj);
+                        }
+                    }
+                }
+                jfree(parsed);
+                free(segc);
+            }
+            // tool call rejected (bad JSON or schema violation): echo the
+            // attempt and send the reason back to the model, then retry
+            // upstream with the feedback appended. Safe mid-stream too —
+            // the retry's thinking is suppressed so nothing duplicates.
+            if (r.toolBad && r.toolRetries < 2 && now_ms() < deadline) {
+                r.toolRetries++;
+                if (r.stream) stream_close_block(&r);   // close any dangling block
+                char *seg = strndup(r.raw.b ? r.raw.b + rawBefore : "", r.raw.n - rawBefore);
+                JVal *am = jobj_new();
+                jobj_set(am, "role", jstr_new("assistant"));
+                jobj_set(am, "content", jstr_new(seg && *seg ? seg : "(no output)"));
+                jarr_push(norm, am);
+                SB fb; sb_init(&fb);
+                sb_puts(&fb, "Your previous response was rejected before reaching the user: ");
+                sb_puts(&fb, r.toolBadWhy[0] ? r.toolBadWhy : "malformed tool call");
+                sb_puts(&fb, ". Re-emit the response now using the tagged protocol — <tool_calls> must contain a strict JSON array with the exact tool names and all required arguments.");
+                JVal *um = jobj_new();
+                jobj_set(um, "role", jstr_new("user"));
+                jobj_set(um, "content", jstr_new(fb.b ? fb.b : ""));
+                jarr_push(norm, um);
+                sb_free(&fb);
+                free(seg);
+                char *np = tagged_build_prompt(norm, tools, toolChoice, wantThink);
+                SB nb; sb_init(&nb); sb_puts(&nb, np);
+                sb_puts(&nb, "\n\nContinue the conversation above with only the assistant's next response.");
+                free(np);
+                free(promptText);
+                promptText = sb_steal(&nb);
+                fprintf(stderr, "[ctok] tool call rejected (%s); retrying with feedback (%d/2)\n",
+                        r.toolBadWhy[0] ? r.toolBadWhy : "?", r.toolRetries);
+                // drop the failed attempt's buffered output
+                r.raw.n = rawBefore;
+                if (r.raw.b) r.raw.b[r.raw.n] = 0;
+                r.toolBad = 0; r.toolBadWhy[0] = 0;
+                r.suppressThink = 1;   // client already saw attempt-1 thinking
+                continue;
+            }
             done = 1; break;
         }
         if (rc == -3) {
@@ -1112,8 +1718,8 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
         }
         if (rc == -2) {
             last429 = 1;
-            // cooldown: use resets_at if seen, else 1h
-            long cd = r.maxResetMs > now_ms() ? r.maxResetMs : now_ms() + 3600L * 1000;
+            long cd = r.retryAfterMs > 0 ? now_ms() + r.retryAfterMs
+                    : (r.maxResetMs > now_ms() ? r.maxResetMs : now_ms() + 3600L * 1000);
             acct_set_cd(ca, cd);
             acct_lock(ca); jobj_set(acct_json(ca), "cdSrc", jstr_new("429")); acct_unlock(ca);
             proxy_save_pool();
@@ -1127,7 +1733,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
         // other failure
         char em[256]; acct_lock(ca); snprintf(em, sizeof em, "%s", acct_email(ca)); acct_unlock(ca);
         fprintf(stderr, "[ctok] %s attempt failed rc=%d: %s\n", em, rc, err[0] ? err : "(no detail)");
-        if (strstr(err, "account_session_invalid")) acct_set_status(ca, "expired");
+        if (invalidKey || strstr(err, "account_session_invalid")) acct_set_status(ca, "expired");
         else if (rc == -1 && !r.emitted) {
             acct_set_status(ca, "error"); acct_set_cd(ca, now_ms() + 120000);
             acct_lock(ca); jobj_set(acct_json(ca), "cdSrc", jstr_new("error")); acct_unlock(ca);
@@ -1140,7 +1746,18 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     }
 #undef ROLLBACK_RAW
 
-    long outTok = est_tokens(r.raw.b ? r.raw.b : "");
+    if (done) {
+        char em[256] = "?";
+        if (r.acct) {
+            acct_lock(r.acct);
+            snprintf(em, sizeof em, "%s", acct_email(r.acct));
+            acct_unlock(r.acct);
+        }
+        fprintf(stderr, "[ctok] served %s -> %s (%s)\n", model,
+                r.servedModel[0] ? r.servedModel : "?", em);
+    }
+
+    long outTok = r.gemOutTok > 0 ? r.gemOutTok : est_tokens(r.raw.b ? r.raw.b : "");
     const char *stop = r.stopTool ? "tool_use" : (r.stopHit ? "stop_sequence" : "end_turn");
     // propagate real upstream stop reasons (refusal, max_tokens, pause_turn, ...)
     // when our own DSL parsing didn't already decide the outcome
@@ -1160,6 +1777,17 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
         if (failedMidStream || (!done && r.emitted)) {
             stream_error(&r, "overloaded_error", lastErr[0] ? lastErr : "upstream error");
         } else if (done) {
+            if (r.toolBad) {
+                // retries exhausted or content already sent — tell the client
+                // why the tool call was dropped instead of leaking markup
+                if (!r.blockOpen) { r.blockKind = 0; stream_open_block(&r, "{\"type\":\"text\",\"text\":\"\"}"); }
+                char note[640];
+                snprintf(note, sizeof note, "\n\n[tool call rejected: %s]",
+                         r.toolBadWhy[0] ? r.toolBadWhy : "malformed tool call");
+                emit_delta_text(&r, "text_delta", "text", note);
+                stream_close_block(&r);
+                stop = "end_turn";
+            }
             stream_message_stop(&r, stop, r.stopHit ? r.stopSeq : NULL, outTok);
         } else {
             stream_error(&r, last429 ? "rate_limit_error" : "overloaded_error",
@@ -1171,8 +1799,37 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             JVal *content = jarr_new();
             char *rawClean = utf8_clean_str(r.raw.b ? r.raw.b : "", r.raw.n);
             const char *rawText = rawClean;
-            if (hasTools) {
+            if (r.usedNativeGemini) {
+                if (r.gemThink.b && r.gemThink.n) {
+                    char *thClean = utf8_clean_str(r.gemThink.b, r.gemThink.n);
+                    if (thClean && *thClean) {
+                        JVal *b = jobj_new();
+                        jobj_set(b, "type", jstr_new("thinking"));
+                        jobj_set(b, "thinking", jstr_new(thClean));
+                        jobj_set(b, "signature", jstr_new(""));
+                        jarr_push(content, b);
+                    }
+                    free(thClean);
+                }
+                if (*rawText) {
+                    JVal *b = jobj_new();
+                    jobj_set(b, "type", jstr_new("text"));
+                    jobj_set(b, "text", jstr_new(rawText));
+                    jarr_push(content, b);
+                }
+                if (r.gemCalls && r.gemCalls->t == J_ARR && r.gemCalls->len) {
+                    for (size_t i = 0; i < r.gemCalls->len; i++) {
+                        jarr_push(content, r.gemCalls->items[i]);
+                        r.gemCalls->items[i] = NULL;
+                    }
+                    r.gemCalls->len = 0;
+                    stop = "tool_use";
+                }
+            } else if (hasTools) {
                 JVal *parsed = tp_parse_tolerant(rawText);
+                const char *tf = jstr(jget(parsed, "tool_fail"));
+                if (tf && !r.toolBadWhy[0])
+                    snprintf(r.toolBadWhy, sizeof r.toolBadWhy, "%s", tf);
                 const char *th = jstr(jget(parsed, "thinking"));
                 if (th && *th) {
                     JVal *b = jobj_new();
@@ -1188,16 +1845,37 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                         JVal *tc = calls->items[i];
                         const char *cn0 = jstr(jget(tc, "name"));
                         if (is_agent_tool(cn0)) { refusedAgent = 1; continue; }
-                        keptCalls++;
                         const JVal *args = jget(tc, "arguments");
                         char *aj = args ? jdump(args) : strdup("{}");
+                        const char *canon = NULL;
+                        char why[400];
+                        if (tool_call_check(&r, cn0, aj, &canon, why, sizeof why)) {
+                            // try repairing mistyped/missing params first
+                            char *fx = tool_args_fix(&r, canon && *canon ? canon : cn0, aj);
+                            if (fx) {
+                                char why2[400]; const char *c2 = NULL;
+                                if (!tool_call_check(&r, canon && *canon ? canon : cn0, fx, &c2, why2, sizeof why2)) {
+                                    free(aj); aj = fx; canon = c2;
+                                    fprintf(stderr, "[ctok] auto-repaired %s args: %s\n",
+                                            canon && *canon ? canon : cn0, why);
+                                } else free(fx);
+                            }
+                            if (tool_call_check(&r, cn0, aj, &canon, why, sizeof why)) {
+                                if (!r.toolBadWhy[0])
+                                    snprintf(r.toolBadWhy, sizeof r.toolBadWhy, "%s", why);
+                                r.toolBad = 1;
+                                free(aj);
+                                continue;   // suppress invalid call — never leak it
+                            }
+                        }
+                        keptCalls++;
                         JVal *cp = jparse(aj, strlen(aj)); free(aj);
                         JVal *b = jobj_new();
                         jobj_set(b, "type", jstr_new("tool_use"));
                         char tid[48];
                         snprintf(tid, sizeof tid, "toolu_%08lx%08lx", (unsigned long)arc4random(), (unsigned long)now_ms() + i);
                         jobj_set(b, "id", jstr_new(tid));
-                        jobj_set(b, "name", jstr_new(cn0 ? cn0 : ""));
+                        jobj_set(b, "name", jstr_new(canon && *canon ? canon : (cn0 ? cn0 : "")));
                         jobj_set(b, "input", cp ? cp : jobj_new());
                         jarr_push(content, b);
                     }
@@ -1208,7 +1886,12 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                     JVal *b = jobj_new();
                     jobj_set(b, "type", jstr_new("text"));
                     if (refusedAgent) jobj_set(b, "text", jstr_new(AGENT_REFUSAL));
-                    else {
+                    else if (r.toolBad || tf) {
+                        char note[640];
+                        snprintf(note, sizeof note, "[tool call rejected: %s]",
+                                 r.toolBadWhy[0] ? r.toolBadWhy : "malformed tool call");
+                        jobj_set(b, "text", jstr_new(note));
+                    } else {
                         const char *fa = jstr(jget(parsed, "final_answer"));
                         jobj_set(b, "text", jstr_new(fa && *fa ? fa : rawText));
                     }
@@ -1225,7 +1908,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             jobj_set(o, "id", jstr_new(r.msgId));
             jobj_set(o, "type", jstr_new("message"));
             jobj_set(o, "role", jstr_new("assistant"));
-            jobj_set(o, "model", jstr_new(model));
+            jobj_set(o, "model", jstr_new(r.servedModel[0] ? r.servedModel : model));
             jobj_set(o, "content", content);
             jobj_set(o, "stop_reason", jstr_new(stop));
             jobj_set(o, "stop_sequence", r.stopHit ? jstr_new(r.stopSeq) : jnull_new());
@@ -1242,7 +1925,8 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     }
 
     if (r.tp) tp_free(r.tp);
-    sb_free(&r.raw); sb_free(&r.utf); sb_free(&r.pend);
+    sb_free(&r.raw); sb_free(&r.utf); sb_free(&r.pend); sb_free(&r.gemThink);
+    if (r.gemCalls) jfree(r.gemCalls);
     for (int i = 0; i < r.nstops; i++) free(r.stops[i]);
     free(r.stops);
     free(promptText);
@@ -1324,6 +2008,642 @@ static void handle_models(Client *c) {
     jobj_set(o, "object", jstr_new("list"));
     jobj_set(o, "has_more", jbool_new(0));
     char *js = jdump(o); jfree(o); jfree(seen);
+    http_json(c, 200, js);
+    free(js);
+}
+
+// ---------- Gemini API shim (/v1beta/models/...) ----------
+// Translates Gemini generateContent/streamGenerateContent requests into
+// Anthropic /v1/messages requests sent over loopback to this same proxy,
+// then translates the Anthropic SSE/JSON response back to Gemini format.
+// Lets Google's gemini-cli talk to ctok via GOOGLE_GEMINI_BASE_URL.
+
+typedef struct {
+    int fd;
+    char *buf; size_t n, cap;
+    long code;
+    int hdrDone;
+} LB;
+
+static void lb_put(LB *l, const char *p, size_t n) {
+    if (l->n + n + 1 > l->cap) {
+        l->cap = (l->n + n + 1) * 2;
+        l->buf = realloc(l->buf, l->cap);
+    }
+    memcpy(l->buf + l->n, p, n);
+    l->n += n; l->buf[l->n] = 0;
+}
+
+static const char *lb_find(const char *h, const char *ndl) {
+    size_t nl = strlen(ndl);
+    if (!h) return NULL;
+    for (; *h; h++) if (!strncmp(h, ndl, nl)) return h;
+    return NULL;
+}
+
+static void lb_close(LB *l) {
+    if (l->fd >= 0) close(l->fd);
+    l->fd = -1; free(l->buf); l->buf = NULL; l->n = l->cap = 0;
+}
+
+// open connection, send request, consume response headers. returns 0 ok.
+static int lb_open(LB *l, const char *method, const char *path,
+                   const char *reqbody, size_t rblen) {
+    memset(l, 0, sizeof *l); l->fd = -1;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in sa = {0};
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = htons((uint16_t)g_port);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof sa)) { close(fd); return -1; }
+    l->fd = fd;
+    char hdr[1024];
+    int hl = snprintf(hdr, sizeof hdr,
+        "%s %s HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\n"
+        "content-length: %zu\r\nconnection: close\r\n\r\n", method, path, rblen);
+    if (send(fd, hdr, (size_t)hl, MSG_NOSIGNAL) != hl ||
+        (rblen && send(fd, reqbody, rblen, MSG_NOSIGNAL) != (ssize_t)rblen)) {
+        lb_close(l); return -1;
+    }
+    for (;;) {
+        if (lb_find(l->buf, "\r\n\r\n")) break;
+        char tmp[8192];
+        ssize_t r = recv(fd, tmp, sizeof tmp, 0);
+        if (r <= 0) { lb_close(l); return -1; }
+        lb_put(l, tmp, (size_t)r);
+        if (l->n > 1 << 20) { lb_close(l); return -1; }
+    }
+    // parse status code, drop header bytes
+    l->code = strtol(l->buf + 9, NULL, 10);
+    const char *hend = lb_find(l->buf, "\r\n\r\n");
+    size_t hln = (size_t)(hend - l->buf) + 4;
+    memmove(l->buf, hend + 4, l->n - hln + 1);
+    l->n -= hln;
+    l->hdrDone = 1;
+    return 0;
+}
+
+// recv more body bytes; 1 = data appended, 0 = EOF, -1 = error
+static int lb_fill(LB *l) {
+    if (l->fd < 0) return 0;
+    char tmp[16384];
+    ssize_t r = recv(l->fd, tmp, sizeof tmp, 0);
+    if (r <= 0) { if (r < 0) l->fd = -1; else { close(l->fd); l->fd = -1; } return 0; }
+    lb_put(l, tmp, (size_t)r);
+    return 1;
+}
+
+// deep-copy a JVal subtree (jdump+jparse round-trip)
+static JVal *jclone(const JVal *v) {
+    if (!v) return NULL;
+    char *s = jdump(v);
+    JVal *c = s ? jparse(s, strlen(s)) : NULL;
+    free(s);
+    return c;
+}
+
+// ---------- gemini -> anthropic request ----------
+// Gemini functionCall/functionResponse parts have no ids; pair them by name —
+// a functionResponse answers the most recent unanswered functionCall of the
+// same name. ids are synthetic (fc0, fc1, ...) and only need internal consistency.
+typedef struct { char *name; char *id; int answered; } FCId;
+
+static char *fc_register(FCId *map, int *nm, const char *name) {
+    if (*nm >= 256) return NULL;
+    char idbuf[40];
+    snprintf(idbuf, sizeof idbuf, "fc%d", *nm);
+    map[*nm].name = strdup(name);
+    map[*nm].id = strdup(idbuf);
+    map[*nm].answered = 0;
+    (*nm)++;
+    return map[*nm - 1].id;
+}
+
+static char *fc_answer(FCId *map, int nm, const char *name) {
+    for (int i = nm - 1; i >= 0; i--)
+        if (!map[i].answered && !strcmp(map[i].name, name)) {
+            map[i].answered = 1;
+            return map[i].id;
+        }
+    return NULL;
+}
+
+static void gem_text_block(JVal *blocks, const char *txt) {
+    JVal *b = jobj_new();
+    jobj_set(b, "type", jstr_new("text"));
+    jobj_set(b, "text", jstr_new(txt));
+    jarr_push(blocks, b);
+}
+
+static void gem_part_to_block(JVal *part, JVal *blocks, FCId *map, int *nm) {
+    const char *txt = jstr(jget(part, "text"));
+    if (txt && *txt) gem_text_block(blocks, txt);
+    const JVal *fc = jget(part, "functionCall");
+    if (fc) {
+        const char *fname = jstr(jget(fc, "name"));
+        if (!fname || !*fname) return;
+        char *id = fc_register(map, nm, fname);
+        JVal *b = jobj_new();
+        jobj_set(b, "type", jstr_new("tool_use"));
+        jobj_set(b, "id", jstr_new(id ? id : "fc0"));
+        jobj_set(b, "name", jstr_new(fname));
+        const JVal *args = jget(fc, "args");
+        jobj_set(b, "input", args ? jclone(args) : jobj_new());
+        jarr_push(blocks, b);
+    }
+    const JVal *fr = jget(part, "functionResponse");
+    if (fr) {
+        const char *fname = jstr(jget(fr, "name"));
+        char *id = fname ? fc_answer(map, *nm, fname) : NULL;
+        JVal *b = jobj_new();
+        jobj_set(b, "type", jstr_new("tool_result"));
+        jobj_set(b, "tool_use_id", jstr_new(id ? id : "fc0"));
+        const JVal *resp = jget(fr, "response");
+        char *rs = resp ? jdump(resp) : strdup("{}");
+        jobj_set(b, "content", jstr_new(rs ? rs : "{}"));
+        free(rs);
+        jarr_push(blocks, b);
+    }
+    if (jget(part, "inlineData") || jget(part, "executableCode"))
+        gem_text_block(blocks, "[binary content omitted]");
+}
+
+// build an Anthropic /v1/messages request JVal from a Gemini request body.
+// model = model id from the URL path. Returns NULL on bad input.
+static JVal *gem_to_anthropic(const char *body, size_t blen, const char *model,
+                              int *isStream) {
+    JVal *g = jparse(body, blen);
+    if (!g) return NULL;
+    const JVal *contents = jget(g, "contents");
+    if (!contents || contents->t != J_ARR || !contents->len) { jfree(g); return NULL; }
+
+    JVal *msgs = jarr_new();
+    FCId map[256]; int nm = 0;
+    for (size_t i = 0; i < contents->len; i++) {
+        JVal *c = contents->items[i];
+        const char *role = jstr(jget(c, "role"));
+        int isModel = role && !strcmp(role, "model");
+        const JVal *parts = jget(c, "parts");
+        JVal *blocks = jarr_new();
+        if (parts && parts->t == J_ARR) {
+            for (size_t j = 0; j < parts->len; j++)
+                gem_part_to_block(parts->items[j], blocks, map, &nm);
+        }
+        if (!blocks->len) { jfree(blocks); continue; }
+        JVal *m = jobj_new();
+        jobj_set(m, "role", jstr_new(isModel ? "assistant" : "user"));
+        jobj_set(m, "content", blocks);
+        jarr_push(msgs, m);
+    }
+    for (int i = 0; i < nm; i++) { free(map[i].name); free(map[i].id); }
+    if (!msgs->len) { jfree(msgs); jfree(g); return NULL; }
+    // Anthropic requires the first message to be a user turn
+    const char *r0 = jstr(jget(msgs->items[0], "role"));
+    if (!r0 || strcmp(r0, "user")) {
+        JVal *m = jobj_new();
+        jobj_set(m, "role", jstr_new("user"));
+        JVal *b = jarr_new();
+        JVal *t = jobj_new();
+        jobj_set(t, "type", jstr_new("text"));
+        jobj_set(t, "text", jstr_new(" "));
+        jarr_push(b, t);
+        jobj_set(m, "content", b);
+        // prepend
+        if (msgs->len == msgs->cap) {
+            msgs->cap = msgs->cap ? msgs->cap * 2 : 8;
+            msgs->items = realloc(msgs->items, msgs->cap * sizeof(JVal *));
+        }
+        memmove(msgs->items + 1, msgs->items, msgs->len * sizeof(JVal *));
+        msgs->items[0] = m; msgs->len++;
+    }
+
+    JVal *req = jobj_new();
+    jobj_set(req, "model", jstr_new(model && *model ? model : "auto"));
+    jobj_set(req, "messages", msgs);
+    jobj_set(req, "max_tokens", jnum_new(8192));
+    jobj_set(req, "stream", jbool_new(*isStream ? 1 : 0));
+
+    // systemInstruction
+    const JVal *si = jget(g, "systemInstruction");
+    if (si) {
+        SB sb; sb_init(&sb);
+        const JVal *sp = jget(si, "parts");
+        if (sp && sp->t == J_ARR)
+            for (size_t i = 0; i < sp->len; i++) {
+                const char *t = jstr(jget(sp->items[i], "text"));
+                if (t) { if (sb.n) sb_ch(&sb, '\n'); sb_puts(&sb, t); }
+            }
+        if (!sb.n) { const char *t = jstr(jget(si, "text")); if (t) sb_puts(&sb, t); }
+        const JVal *gc = jget(g, "generationConfig");
+        const char *mt = jstr(jget(gc, "responseMimeType"));
+        if (mt && strstr(mt, "json")) sb_puts(&sb, "\nRespond with a single valid JSON value and nothing else.");
+        if (sb.n) jobj_set(req, "system", jstr_new(sb.b));
+        sb_free(&sb);
+    }
+
+    // tools: functionDeclarations -> anthropic tools
+    const JVal *tools = jget(g, "tools");
+    if (tools && tools->t == J_ARR && tools->len) {
+        JVal *at = jarr_new();
+        for (size_t i = 0; i < tools->len; i++) {
+            const JVal *fds = jget(tools->items[i], "functionDeclarations");
+            if (!fds || fds->t != J_ARR) continue;
+            for (size_t j = 0; j < fds->len; j++) {
+                JVal *fd = fds->items[j];
+                const char *fn = jstr(jget(fd, "name"));
+                if (!fn || !*fn) continue;
+                JVal *t = jobj_new();
+                jobj_set(t, "name", jstr_new(fn));
+                const char *desc = jstr(jget(fd, "description"));
+                jobj_set(t, "description", jstr_new(desc ? desc : ""));
+                const JVal *params = jget(fd, "parameters");
+                if (params && params->t == J_OBJ) {
+                    JVal *cp = jclone(params);
+                    jobj_set(t, "input_schema", cp ? cp : jobj_new());
+                } else {
+                    JVal *sch = jobj_new();
+                    jobj_set(sch, "type", jstr_new("object"));
+                    JVal *pr = jobj_new();
+                    jobj_set(pr, "type", jstr_new("object"));
+                    jobj_set(sch, "properties", pr);
+                    jobj_set(t, "input_schema", sch);
+                }
+                jarr_push(at, t);
+            }
+        }
+        if (at->len) jobj_set(req, "tools", at); else jfree(at);
+    }
+
+    // generationConfig passthrough
+    const JVal *gc = jget(g, "generationConfig");
+    if (gc) {
+        const JVal *v;
+        if ((v = jget(gc, "maxOutputTokens"))) {
+            long mt = (long)jnum(v, 0);
+            if (mt > 0) jobj_set(req, "max_tokens", jnum_new(mt > 32000 ? 32000 : mt));
+        }
+        if ((v = jget(gc, "temperature"))) { JVal *cp = jclone(v); if (cp) jobj_set(req, "temperature", cp); }
+        if ((v = jget(gc, "topP"))) { JVal *cp = jclone(v); if (cp) jobj_set(req, "top_p", cp); }
+        const JVal *ss = jget(gc, "stopSequences");
+        if (ss && ss->t == J_ARR && ss->len) { JVal *cp = jclone(ss); if (cp) jobj_set(req, "stop_sequences", cp); }
+    }
+    const JVal *tc = jget(jget(g, "toolConfig"), "functionCallingConfig");
+    if (tc) {
+        const char *mode = jstr(jget(tc, "mode"));
+        if (mode && !strcmp(mode, "ANY")) {
+            JVal *tch = jobj_new();
+            jobj_set(tch, "type", jstr_new("any"));
+            jobj_set(req, "tool_choice", tch);
+        } else if (mode && !strcmp(mode, "NONE")) {
+            JVal *tch = jobj_new();
+            jobj_set(tch, "type", jstr_new("none"));
+            jobj_set(req, "tool_choice", tch);
+        }
+    }
+    jfree(g);
+    return req;
+}
+
+// ---------- anthropic -> gemini response ----------
+static const char *gem_finish(const char *stop) {
+    if (!stop) return "STOP";
+    if (!strcmp(stop, "max_tokens")) return "MAX_TOKENS";
+    if (!strcmp(stop, "refusal") || !strcmp(stop, "model_context_window_exceeded")) return "SAFETY";
+    return "STOP";
+}
+
+static void gem_part_from_block(JVal *blk, JVal *parts) {
+    const char *ty = jstr(jget(blk, "type"));
+    if (!ty) return;
+    if (!strcmp(ty, "text")) {
+        const char *t = jstr(jget(blk, "text"));
+        if (t && *t) {
+            JVal *p = jobj_new();
+            jobj_set(p, "text", jstr_new(t));
+            jarr_push(parts, p);
+        }
+    } else if (!strcmp(ty, "tool_use")) {
+        const char *nm = jstr(jget(blk, "name"));
+        if (!nm) return;
+        JVal *fc = jobj_new();
+        jobj_set(fc, "name", jstr_new(nm));
+        const JVal *inp = jget(blk, "input");
+        JVal *icp = inp ? jclone(inp) : NULL;
+        jobj_set(fc, "args", icp ? icp : jobj_new());
+        JVal *p = jobj_new();
+        jobj_set(p, "functionCall", fc);
+        jarr_push(parts, p);
+    } else if (!strcmp(ty, "thinking")) {
+        const char *t = jstr(jget(blk, "thinking"));
+        if (t && *t) {
+            JVal *p = jobj_new();
+            jobj_set(p, "text", jstr_new(t));
+            jobj_set(p, "thought", jbool_new(1));
+            jarr_push(parts, p);
+        }
+    }
+}
+
+static void gem_emit_chunk(Client *c, JVal *parts, const char *finish,
+                           long inTok, long outTok, const char *modelVer) {
+    JVal *cand = jobj_new();
+    JVal *cont = jobj_new();
+    jobj_set(cont, "role", jstr_new("model"));
+    jobj_set(cont, "parts", parts ? parts : jarr_new());
+    jobj_set(cand, "content", cont);
+    jobj_set(cand, "index", jnum_new(0));
+    if (finish) jobj_set(cand, "finishReason", jstr_new(finish));
+    JVal *cands = jarr_new();
+    jarr_push(cands, cand);
+    JVal *o = jobj_new();
+    jobj_set(o, "candidates", cands);
+    if (inTok || outTok) {
+        JVal *u = jobj_new();
+        jobj_set(u, "promptTokenCount", jnum_new(inTok));
+        jobj_set(u, "candidatesTokenCount", jnum_new(outTok));
+        jobj_set(u, "totalTokenCount", jnum_new(inTok + outTok));
+        jobj_set(o, "usageMetadata", u);
+    }
+    if (modelVer && *modelVer) jobj_set(o, "modelVersion", jstr_new(modelVer));
+    char *js = jdump(o); jfree(o);
+    csendf(c, "data: %s\n\n", js);
+    free(js);
+}
+
+// translate one Anthropic SSE event into gemini SSE chunk(s) on client c.
+// gs accumulates non-stream state; live!=0 streams deltas immediately.
+typedef struct {
+    Client *c;
+    int live;
+    char *modelVer;
+    long inTok, outTok;
+    char stop[64];
+    int blk;              // 0 none, 1 text, 2 tool_use, 3 thinking
+    char toolName[160];
+    SB toolArgs;
+    JVal *parts;          // non-stream accumulation
+    int sawData;
+} GShim;
+
+static void gem_sse_event(GShim *gs, const char *evname, const char *data, size_t dlen) {
+    (void)evname; (void)dlen;
+    JVal *ev = jparse(data, strlen(data));
+    if (!ev) return;
+    const char *type = jstr(jget(ev, "type"));
+    if (type && !strcmp(type, "message_start")) {
+        const JVal *m = jget(ev, "message");
+        if (m) {
+            const char *mv = jstr(jget(m, "model"));
+            if (mv) { free(gs->modelVer); gs->modelVer = strdup(mv); }
+            const JVal *u = jget(m, "usage");
+            if (u) gs->inTok = (long)jnum(jget(u, "input_tokens"), 0);
+        }
+    } else if (type && !strcmp(type, "content_block_start")) {
+        const JVal *cb = jget(ev, "content_block");
+        const char *ct = jstr(jget(cb, "type"));
+        gs->blk = !ct ? 0 : !strcmp(ct, "text") ? 1 : !strcmp(ct, "tool_use") ? 2 : 3;
+        if (gs->blk == 2) {
+            snprintf(gs->toolName, sizeof gs->toolName, "%s",
+                     jstr(jget(cb, "name")) ? jstr(jget(cb, "name")) : "");
+            gs->toolArgs.n = 0; if (gs->toolArgs.b) gs->toolArgs.b[0] = 0;
+        }
+    } else if (type && !strcmp(type, "content_block_delta")) {
+        const JVal *d = jget(ev, "delta");
+        const char *dt = jstr(jget(d, "type"));
+        if (dt && !strcmp(dt, "text_delta")) {
+            const char *t = jstr(jget(d, "text"));
+            if (t && *t) {
+                if (gs->live) {
+                    JVal *p = jobj_new();
+                    jobj_set(p, "text", jstr_new(t));
+                    JVal *ps = jarr_new(); jarr_push(ps, p);
+                    gem_emit_chunk(gs->c, ps, NULL, 0, 0, gs->modelVer);
+                } else {
+                    JVal *p = jobj_new();
+                    jobj_set(p, "text", jstr_new(t));
+                    jarr_push(gs->parts, p);
+                }
+            }
+        } else if (dt && !strcmp(dt, "thinking_delta")) {
+            const char *t = jstr(jget(d, "thinking"));
+            if (t && *t && gs->live) {
+                JVal *p = jobj_new();
+                jobj_set(p, "text", jstr_new(t));
+                jobj_set(p, "thought", jbool_new(1));
+                JVal *ps = jarr_new(); jarr_push(ps, p);
+                gem_emit_chunk(gs->c, ps, NULL, 0, 0, gs->modelVer);
+            }
+        } else if (dt && !strcmp(dt, "input_json_delta")) {
+            const char *t = jstr(jget(d, "partial_json"));
+            if (t) sb_puts(&gs->toolArgs, t);
+        }
+    } else if (type && !strcmp(type, "content_block_stop")) {
+        if (gs->blk == 2) {
+            JVal *args = jparse(gs->toolArgs.b ? gs->toolArgs.b : "", gs->toolArgs.n);
+            if (!args) {
+                char *fixed = gs->toolArgs.b ? gs->toolArgs.b : "";
+                args = jparse(fixed, strlen(fixed));
+            }
+            if (!args || args->t != J_OBJ) { if (args) jfree(args); args = jobj_new(); }
+            JVal *fc = jobj_new();
+            jobj_set(fc, "name", jstr_new(gs->toolName));
+            jobj_set(fc, "args", args);
+            JVal *p = jobj_new();
+            jobj_set(p, "functionCall", fc);
+            if (gs->live) {
+                JVal *ps = jarr_new(); jarr_push(ps, p);
+                gem_emit_chunk(gs->c, ps, NULL, 0, 0, gs->modelVer);
+            } else {
+                jarr_push(gs->parts, p);
+            }
+            gs->blk = 0;
+        }
+    } else if (type && !strcmp(type, "message_delta")) {
+        const JVal *d = jget(ev, "delta");
+        const char *sr = jstr(jget(d, "stop_reason"));
+        if (sr) snprintf(gs->stop, sizeof gs->stop, "%s", sr);
+        const JVal *u = jget(ev, "usage");
+        if (u) gs->outTok = (long)jnum(jget(u, "output_tokens"), 0);
+    } else if (type && !strcmp(type, "message_stop")) {
+        if (gs->live)
+            gem_emit_chunk(gs->c, NULL, gem_finish(gs->stop), gs->inTok, gs->outTok, gs->modelVer);
+        gs->sawData = 2;
+    } else if (type && !strcmp(type, "error")) {
+        // surfaced via empty finish; client sees truncated stream
+        gs->sawData = -1;
+    }
+    jfree(ev);
+}
+
+// non-stream: translate a complete Anthropic JSON response to Gemini JSON
+static char *gem_json_response(const char *ajson, size_t alen, const char *modelVer) {
+    JVal *a = jparse(ajson, alen);
+    if (!a) return NULL;
+    JVal *parts = jarr_new();
+    const JVal *content = jget(a, "content");
+    if (content && content->t == J_ARR)
+        for (size_t i = 0; i < content->len; i++)
+            gem_part_from_block(content->items[i], parts);
+    const char *stop = jstr(jget(a, "stop_reason"));
+    const JVal *u = jget(a, "usage");
+    long in = (long)jnum(jget(u, "input_tokens"), 0);
+    long out = (long)jnum(jget(u, "output_tokens"), 0);
+    if (!modelVer || !*modelVer) modelVer = jstr(jget(a, "model"));
+
+    JVal *cand = jobj_new();
+    JVal *cont = jobj_new();
+    jobj_set(cont, "role", jstr_new("model"));
+    jobj_set(cont, "parts", parts);
+    jobj_set(cand, "content", cont);
+    jobj_set(cand, "index", jnum_new(0));
+    jobj_set(cand, "finishReason", jstr_new(gem_finish(stop)));
+    JVal *cands = jarr_new(); jarr_push(cands, cand);
+    JVal *o = jobj_new();
+    jobj_set(o, "candidates", cands);
+    JVal *um = jobj_new();
+    jobj_set(um, "promptTokenCount", jnum_new(in));
+    jobj_set(um, "candidatesTokenCount", jnum_new(out));
+    jobj_set(um, "totalTokenCount", jnum_new(in + out));
+    jobj_set(o, "usageMetadata", um);
+    if (modelVer && *modelVer) jobj_set(o, "modelVersion", jstr_new(modelVer));
+    char *js = jdump(o); jfree(o); jfree(a);
+    return js;
+}
+
+// POST translated request to loopback /v1/messages; returns LB conn or NULL.
+static LB *gem_upstream(const char *gbody, size_t glen, const char *model, int stream) {
+    JVal *areq = gem_to_anthropic(gbody, glen, model, &stream);
+    if (!areq) return NULL;
+    char *js = jdump(areq); jfree(areq);
+    if (!js) return NULL;
+    LB *l = calloc(1, sizeof *l); l->fd = -1;
+    if (lb_open(l, "POST", "/v1/messages", js, strlen(js))) { free(js); lb_close(l); free(l); return NULL; }
+    free(js);
+    if (l->code != 200) { lb_close(l); free(l); return NULL; }
+    return l;
+}
+
+static void handle_gemini(Client *c, const char *path, const char *body, size_t blen) {
+    // /v1beta/models/<model>:generateContent | :streamGenerateContent[?alt=sse]
+    const char *mp = path + strlen("/v1beta/models/");
+    const char *colon = strchr(mp, ':');
+    if (!colon) { json_err(c, 404, "not found"); return; }
+    char model[160];
+    size_t ml = (size_t)(colon - mp);
+    if (ml >= sizeof model) ml = sizeof model - 1;
+    memcpy(model, mp, ml); model[ml] = 0;
+    int wantStream = strstr(path, ":streamGenerateContent") != NULL;
+
+    // non-alt=sse streamGenerateContent returns a JSON array of chunks —
+    // gemini-cli always uses alt=sse; support sse only, error otherwise.
+    if (wantStream && !strstr(path, "alt=sse") && strstr(path, "alt=")) {
+        json_err(c, 400, "only alt=sse streaming is supported");
+        return;
+    }
+
+    LB *up = gem_upstream(body, blen, model, wantStream);
+    if (!up) { json_err(c, 502, "upstream request failed"); return; }
+
+    if (!wantStream) {
+        // drain full body, translate JSON
+        for (;;) {
+            int r = lb_fill(up);
+            if (r <= 0) break;
+        }
+        size_t upn = up->n;
+        char *js = gem_json_response(up->buf, up->n, model);
+        if (!js) {
+            fprintf(stderr, "[ctok] gemini shim: unparseable upstream (%zu bytes): %.200s\n",
+                    upn, up->buf ? up->buf : "");
+        }
+        lb_close(up); free(up);
+        if (!js) { json_err(c, 502, "bad upstream response"); return; }
+        http_json(c, 200, js);
+        free(js);
+        return;
+    }
+
+    // streaming: translate Anthropic SSE -> Gemini SSE live
+    sse_headers(c);
+    GShim gs; memset(&gs, 0, sizeof gs);
+    gs.c = c; gs.live = 1; gs.modelVer = strdup(model);
+    gs.parts = jarr_new();
+    sb_init(&gs.toolArgs);
+    // pending buffer for partial SSE events; seed with bytes already read
+    // past the upstream response headers
+    SB pend; sb_init(&pend);
+    if (getenv("CTOK_DEBUG")) fprintf(stderr, "[gs] seeded upn=%zu code=%ld\n", up->n, up->code);
+    if (up->n) { sb_putn(&pend, up->buf, up->n); up->n = 0; if (up->buf) up->buf[0] = 0; }
+    for (;;) {
+        // extract complete events (\n\n delimited)
+        for (;;) {
+            char *sep = strstr(pend.b ? pend.b : "", "\n\n");
+            if (!sep) break;
+            size_t elen = (size_t)(sep - pend.b);
+            // parse event: / data: lines
+            char evname[64] = "message"; char *data = NULL; size_t dlen = 0;
+            char *p = pend.b, *evEnd = sep;
+            while (p < evEnd) {
+                char *eol = memchr(p, '\n', (size_t)(pend.b + pend.n - p));
+                if (!eol || eol > evEnd) break;
+                size_t ll = (size_t)(eol - p);
+                if (!strncmp(p, "event:", 6)) {
+                    snprintf(evname, sizeof evname, "%.*s", (int)(ll > 6 ? ll - 6 : 0), p + 6);
+                    while (evname[0] && evname[strlen(evname)-1] == ' ') evname[strlen(evname)-1] = 0;
+                } else if (!strncmp(p, "data:", 5)) {
+                    const char *d = p + 5;
+                    while (*d == ' ') d++;
+                    size_t dl = (size_t)(eol - d);
+                    while (dl && (d[dl-1] == '\r' || d[dl-1] == '\n')) dl--;
+                    data = strndup(d, dl); dlen = dl;
+                }
+                p = eol + 1;
+            }
+            if (data) {
+                if (getenv("CTOK_DEBUG")) fprintf(stderr, "[gs] ev=%s data=%.120s\n", evname, data);
+                gem_sse_event(&gs, evname, data, dlen); free(data);
+            }
+            memmove(pend.b, sep + 2, pend.n - elen - 2 + 1);
+            pend.n -= elen + 2;
+        }
+        int r = lb_fill(up);
+        if (getenv("CTOK_DEBUG")) fprintf(stderr, "[gs] fill r=%d upn=%zu pendn=%zu raw=%.80s\n", r, up->n, pend.n, up->buf ? up->buf : "");
+        if (up->n) { sb_putn(&pend, up->buf, up->n); up->n = 0; if (up->buf) up->buf[0] = 0; }
+        if (r <= 0 || c->dead) break;
+    }
+    // flush any trailing partial event
+    if (pend.b && pend.n) {
+        char *data = strstr(pend.b, "data:");
+        if (data) {
+            data += 5; while (*data == ' ') data++;
+            gem_sse_event(&gs, "message", data, strlen(data));
+        }
+    }
+    if (gs.live && gs.sawData != 2)
+        gem_emit_chunk(c, NULL, gem_finish(gs.stop[0] ? gs.stop : "end_turn"),
+                       gs.inTok, gs.outTok, gs.modelVer);
+    sb_free(&pend); sb_free(&gs.toolArgs); jfree(gs.parts);
+    free(gs.modelVer);
+    lb_close(up); free(up);
+}
+
+static void handle_gemini_models(Client *c) {
+    // minimal model listing so gemini-cli's SDK doesn't choke
+    const char *mv = g_pinModel[0] ? g_pinModel : "gemini-auto";
+    JVal *o = jobj_new();
+    JVal *ms = jarr_new();
+    JVal *m = jobj_new();
+    char nm[200]; snprintf(nm, sizeof nm, "models/%s", mv);
+    jobj_set(m, "name", jstr_new(nm));
+    jobj_set(m, "displayName", jstr_new(mv));
+    jobj_set(m, "supportedGenerationMethods", jarr_new());
+    JVal *sgm = jget_mut(m, "supportedGenerationMethods");
+    jarr_push(sgm, jstr_new("generateContent"));
+    jarr_push(sgm, jstr_new("streamGenerateContent"));
+    jarr_push(ms, m);
+    jobj_set(o, "models", ms);
+    char *js = jdump(o); jfree(o);
     http_json(c, 200, js);
     free(js);
 }
@@ -1422,6 +2742,11 @@ static void *conn_thread(void *arg) {
         http_json(&c, 200, "{\"ok\":true}");
     } else if (!strcmp(method, "GET") && !strncmp(path, "/v1/models", 10)) {
         handle_models(&c);
+    } else if (!strcmp(method, "GET") && !strncmp(path, "/v1beta/models", 12)) {
+        handle_gemini_models(&c);
+    } else if (!strcmp(method, "POST") && !strncmp(path, "/v1beta/models/", 14) &&
+               (strstr(path, ":generateContent") || strstr(path, ":streamGenerateContent"))) {
+        handle_gemini(&c, path, body ? body : "", blen);
     } else if (!strcmp(method, "POST") && !strncmp(path, "/v1/messages/count_tokens", 28)) {
         handle_count_tokens(&c, body ? body : "", blen);
     } else if (!strcmp(method, "POST") && !strncmp(path, "/v1/messages", 12)) {
@@ -1448,17 +2773,26 @@ static void *prewarm_thread(void *arg) {
                 ClaudeAcct *ca = acct_for(i, accs->items[i]);
                 acct_lock(ca);
                 int skip = acct_cd(ca) > now;
-                const char *st = acct_status(ca);
-                if (st && !strcmp(st, "expired")) skip = 1;
-                const char *sk = acct_session_key(ca);
-                if (!sk || !*sk) skip = 1;
+                if (!acct_usable_locked(accs->items[i])) skip = 1;
+                char tp[24] = {0};
+                snprintf(tp, sizeof tp, "%s", acctj_type(accs->items[i]));
+                const JVal *ms = jget(accs->items[i], "models");
+                int hasModels = ms && ms->t == J_ARR && ms->len > 0;
                 acct_unlock(ca);
                 if (skip) continue;
                 char err[256] = {0};
-                if (acct_ready_upstream(ca, err, sizeof err)) {
-                    char em[256];
-                    acct_lock(ca); snprintf(em, sizeof em, "%s", acct_email(ca)); acct_unlock(ca);
-                    fprintf(stderr, "[ctok] prewarm %s: %s\n", em, err);
+                if (!strcmp(tp, "claude")) {
+                    if (acct_ready_upstream(ca, err, sizeof err)) {
+                        char em[256];
+                        acct_lock(ca); snprintf(em, sizeof em, "%s", acct_email(ca)); acct_unlock(ca);
+                        fprintf(stderr, "[ctok] prewarm %s: %s\n", em, err);
+                    }
+                } else if (!hasModels) {
+                    acct_lock(ca);
+                    int inv = 0;
+                    if (!strcmp(tp, "gemini")) gemini_refresh_models(accs->items[i], &inv, err, sizeof err);
+                    else if (!strcmp(tp, "agy") || !strcmp(tp, "devin")) acp_refresh_models(accs->items[i], err, sizeof err);
+                    acct_unlock(ca);
                 }
             }
         }
@@ -1468,6 +2802,11 @@ static void *prewarm_thread(void *arg) {
 }
 
 int proxy_serve(int port, char *err, size_t errlen) {
+    g_port = port;
+    const char *op = getenv("CTOK_ONLY_PROVIDER");
+    if (op && *op) snprintf(g_onlyProvider, sizeof g_onlyProvider, "%s", op);
+    const char *pm = getenv("CTOK_PIN_MODEL");
+    if (pm && *pm) snprintf(g_pinModel, sizeof g_pinModel, "%s", pm);
     // init account wrappers count
     if (g_pool) {
         JVal *accs = pool_accounts(g_pool);

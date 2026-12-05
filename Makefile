@@ -3,8 +3,15 @@ CFLAGS = -O2 -Wall -Wextra -std=gnu11 -D_DARWIN_C_SOURCE
 CPPFLAGS = -I/opt/homebrew/include -I.
 LDFLAGS = -L/opt/homebrew/lib -lcurl-impersonate -lpthread
 
-SRCS = main.c json.c tok.c pool.c claude.c tagged.c proxy.c
-OBJS = $(SRCS:.c=.o)
+SRCS = main.c json.c tok.c pool.c claude.c gemini.c geminiweb.c acp.c oauth.c chatgpt.c tagged.c proxy.c order.c
+OBJS = $(SRCS:.c=.o) order_json.o
+.DEFAULT_GOAL := ctok
+
+# embed order.json as a C string literal (one literal per line)
+order_json.c: order.json
+	{ printf 'const char ctok_order_json[] =\n'; \
+	  awk '{ gsub(/\\/,"\\\\"); gsub(/"/,"\\\""); printf "\"%s\\n\"\n", $$0 }' order.json; \
+	  printf ';\n'; } > $@
 
 ctok: $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $(OBJS) $(LDFLAGS)
@@ -13,6 +20,10 @@ ctok: $(OBJS)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 
 clean:
-	rm -f $(OBJS) ctok
+	rm -f $(OBJS) order_json.c ctok
 
-.PHONY: clean
+install: ctok
+	rm -f $(HOME)/.claude-pool/bin/ctok
+	cp ctok $(HOME)/.claude-pool/bin/ctok
+
+.PHONY: clean install
