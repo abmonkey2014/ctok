@@ -99,6 +99,13 @@ Claude Code ──ANTHROPIC_BASE_URL=127.0.0.1:8317──> ctok proxy
   (max 2, even mid-stream — the retry's thinking blocks are suppressed
   so already-sent content isn't duplicated); exhausted retries surface
   `[tool call rejected: <why>]` as text.
+  Lenient tool-call format: `<tool_call>` also accepts non-JSON args —
+  `ToolName key=value`, `key: value` lines, or `key value` pairs
+  (quoted values may contain spaces; numbers/bools/objects auto-coerced).
+  `parse_tool_lenient` is the last resort after the JSON salvage ladder,
+  in both streaming and tolerant paths. Prompts steer single calls to the
+  lenient form and `<tool_calls>` JSON only for parallel calls, and require
+  the model to self-verify name/required-params/schema before emitting.
 - **`gemini.c/h`** — Gemini Developer API (`generativelanguage.googleapis.com`)
   provider, native SSE translation via `GeminiCB`. Dispatches to geminiweb.c
   when the account has cookies instead of an `apiKey`. `gemini_best_model`

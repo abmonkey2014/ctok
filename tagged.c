@@ -23,17 +23,18 @@ static const char *PROMPT_PARALLEL =
 "\n"
 "<think>...</think>\n"
 "<tool_calls>[{\"name\":\"ToolName\",\"arguments\":{...}}]</tool_calls>\n"
+"<tool_call>ToolName key=value key2=\"value with spaces\"</tool_call>\n"
 "<final_answer>...</final_answer>\n"
 "\n"
 "Rules:\n"
 "- Start your response immediately with <think> or <final_answer>; no commentary before the first tag.\n"
-"- Output <think> blocks as needed, then exactly one terminal block: <tool_calls> or <final_answer>.\n"
+"- Output <think> blocks as needed, then exactly one terminal block: <tool_calls>, <tool_call>, or <final_answer>.\n"
 "- Keep each <think> block under 2 sentences: state only the intent or decision. Never put code, file contents, algorithms, or step-by-step plans inside <think>.\n"
 "- No text outside tags; stop immediately after the closing tag.\n"
-"- <tool_calls> content must be a valid JSON array of {\"name\",\"arguments\"} objects (array of length 1 for a single call).\n"
-"- <tool_calls> must contain ONLY the JSON array — no markdown fences, comments, or trailing commas. Strings must use valid JSON escapes only (\\n \\t \\\" \\\\); never write \\: or raw newlines inside strings.\n"
+"- BEFORE writing any tool call, verify it: the name must exactly match an Available tool, every required parameter must be present, and each value must match its schema type. If anything is missing or wrong, fix it first — never emit a call you know is invalid; use <final_answer> to ask for clarification instead.\n"
+"- For ONE tool call prefer the simple form <tool_call>ToolName key=value</tool_call> — write args as key=value, key: value, or 'key value' pairs, one per line or space-separated; quote values containing spaces. No JSON needed.\n"
+"- Use <tool_calls> ONLY for parallel calls (2+ tools at once): content must be a valid JSON array of {\"name\",\"arguments\"} objects — no markdown fences, comments, or trailing commas; strings must use valid JSON escapes only (\\n \\t \\\" \\\\); never write \\: or raw newlines inside strings.\n"
 "- Tool names must exactly match the Available tools list, and arguments must include every required parameter shown in each tool's schema.\n"
-"- Escape quotes, backslashes and newlines inside JSON strings as JSON requires.\n"
 "- Never emit tool results, observations, or a second terminal block.\n"
 "- Never call Task or Agent tools; subagents are unavailable — do the work yourself.\n";
 
@@ -43,16 +44,17 @@ static const char *PROMPT_NOTHINK =
 "Respond using only these XML-like tags:\n"
 "\n"
 "<tool_calls>[{\"name\":\"ToolName\",\"arguments\":{...}}]</tool_calls>\n"
+"<tool_call>ToolName key=value key2=\"value with spaces\"</tool_call>\n"
 "<final_answer>...</final_answer>\n"
 "\n"
 "Rules:\n"
-"- Start your response immediately with <tool_calls> or <final_answer>; no commentary before the first tag.\n"
-"- Output exactly one terminal block: <tool_calls> or <final_answer>.\n"
+"- Start your response immediately with <tool_calls>, <tool_call>, or <final_answer>; no commentary before the first tag.\n"
+"- Output exactly one terminal block: <tool_calls>, <tool_call>, or <final_answer>.\n"
 "- No text outside tags; stop immediately after the closing tag.\n"
-"- <tool_calls> content must be a valid JSON array of {\"name\",\"arguments\"} objects (array of length 1 for a single call).\n"
-"- <tool_calls> must contain ONLY the JSON array — no markdown fences, comments, or trailing commas. Strings must use valid JSON escapes only (\\n \\t \\\" \\\\); never write \\: or raw newlines inside strings.\n"
+"- BEFORE writing any tool call, verify it: the name must exactly match an Available tool, every required parameter must be present, and each value must match its schema type. If anything is missing or wrong, fix it first — never emit a call you know is invalid; use <final_answer> to ask for clarification instead.\n"
+"- For ONE tool call prefer the simple form <tool_call>ToolName key=value</tool_call> — write args as key=value, key: value, or 'key value' pairs, one per line or space-separated; quote values containing spaces. No JSON needed.\n"
+"- Use <tool_calls> ONLY for parallel calls (2+ tools at once): content must be a valid JSON array of {\"name\",\"arguments\"} objects — no markdown fences, comments, or trailing commas; strings must use valid JSON escapes only (\\n \\t \\\" \\\\); never write \\: or raw newlines inside strings.\n"
 "- Tool names must exactly match the Available tools list, and arguments must include every required parameter shown in each tool's schema.\n"
-"- Escape quotes, backslashes and newlines inside JSON strings as JSON requires.\n"
 "- Never emit tool results, observations, or a second terminal block.\n"
 "- Never call Task or Agent tools; subagents are unavailable — do the work yourself.\n";
 
@@ -387,6 +389,189 @@ static int parse_tool_call_item(JVal *item, char **name, char **argsJson, char *
     return 0;
 }
 
+// ---------- lenient tool-call format ----------
+// <tool_call>Read file_path="/x" offset=100 limit=50</tool_call>
+// <tool_call>\nname: Read\nfile_path: /x\n</tool_call>
+// Args may be key=value, key: value, or key value (quoted or bare).
+// Values are coerced: JSON literals (numbers/bools/objects) parse, quoted
+// strings unescape, everything else stays a string. Single call only.
+
+static int kv_ident(int c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '-';
+}
+
+// strip one layer of matching quotes and unescape \' \" \\ \n \t
+static char *kv_unquote(const char *s, size_t n) {
+    while (n && isspace((unsigned char)*s)) { s++; n--; }
+    while (n && isspace((unsigned char)s[n-1])) n--;
+    if (n >= 2 && (*s == '"' || *s == '\'') && s[n-1] == *s) {
+        char *o = malloc(n); size_t w = 0;
+        for (size_t i = 1; i + 1 < n; i++) {
+            if (s[i] == '\\' && i + 2 < n) {
+                char nx = s[++i];
+                o[w++] = nx == 'n' ? '\n' : nx == 't' ? '\t' : nx;
+            } else o[w++] = s[i];
+        }
+        o[w] = 0;
+        return o;
+    }
+    return strndup(s, n);
+}
+
+// coerce a raw value token into a JVal (JSON literal -> parsed, else string)
+static JVal *kv_value(const char *s, size_t n) {
+    char *u = kv_unquote(s, n);
+    if (!u || !*u) { free(u); return jstr_new(""); }
+    JVal *v = jparse(u, strlen(u));
+    if (v && (v->t == J_NUM || v->t == J_BOOL || v->t == J_OBJ || v->t == J_ARR ||
+              v->t == J_NULL)) return v;
+    if (v) jfree(v);
+    JVal *sv = jstr_new(u);
+    free(u);
+    return sv;
+}
+
+static void kv_set(JVal *args, const char *key, size_t kn,
+                   const char *val, size_t vn, const char **name, char **namebuf) {
+    if (kn == 4 && !strncasecmp(key, "name", 4)) {
+        char *u = kv_unquote(val, vn);
+        free(*namebuf); *namebuf = u; *name = u;
+        return;
+    }
+    if (kn == 4 && !strncasecmp(key, "tool", 4)) {
+        char *u = kv_unquote(val, vn);
+        free(*namebuf); *namebuf = u; *name = u;
+        return;
+    }
+    char kbuf[128];
+    if (kn >= sizeof kbuf) kn = sizeof kbuf - 1;
+    memcpy(kbuf, key, kn); kbuf[kn] = 0;
+    jobj_set(args, kbuf, kv_value(val, vn));
+}
+
+// split on whitespace but keep "quoted strings" together; returns token
+// spans via out array of {ptr,len}. Max 512 tokens.
+static int kv_tokenize(const char *s, size_t n, const char **tok, size_t *tln, int maxt) {
+    int nt = 0;
+    size_t i = 0;
+    while (i < n && nt < maxt) {
+        while (i < n && isspace((unsigned char)s[i])) i++;
+        if (i >= n) break;
+        size_t st = i;
+        int q = 0;
+        while (i < n) {
+            char c = s[i];
+            if (q) {
+                if (c == '\\' && i + 1 < n) { i += 2; continue; }
+                if (c == q) { q = 0; i++; continue; }
+                i++; continue;
+            }
+            if (c == '"' || c == '\'') { q = c; i++; continue; }
+            if (isspace((unsigned char)c)) break;
+            i++;
+        }
+        tok[nt] = s + st; tln[nt] = i - st; nt++;
+    }
+    return nt;
+}
+
+// Try to parse non-JSON tool-call text into a single {name,arguments} call.
+// Returns 0 and pushes onto outCalls on success, -1 otherwise.
+static int parse_tool_lenient(const char *raw, size_t n, JVal *outCalls,
+                              char *err, size_t errlen) {
+    // only for content that is NOT json-shaped
+    const char *p = raw; size_t m = n;
+    while (m && isspace((unsigned char)*p)) { p++; m--; }
+    while (m && isspace((unsigned char)p[m-1])) m--;
+    if (!m || *p == '{' || *p == '[') {
+        snprintf(err, errlen, "not a lenient tool call");
+        return -1;
+    }
+    const char *tok[512]; size_t tln[512];
+    int nt = kv_tokenize(p, m, tok, tln, 512);
+    if (!nt) { snprintf(err, errlen, "empty tool call"); return -1; }
+
+    JVal *args = jobj_new();
+    const char *name = NULL; char *namebuf = NULL;
+    const char *pendKey = NULL; size_t pendKnl = 0;
+    int sawArg = 0;
+
+    for (int i = 0; i < nt; i++) {
+        const char *t = tok[i]; size_t tl = tln[i];
+        // key=value (value may be quoted with spaces — tokenizer kept it whole)
+        const char *eq = memchr(t, '=', tl);
+        int isKv = 0; size_t kn = 0, vn_off = 0;
+        if (eq && eq > t) {
+            // key must be identifier-ish
+            int okk = 1;
+            for (const char *q = t; q < eq; q++) if (!kv_ident((unsigned char)*q)) { okk = 0; break; }
+            if (okk) { isKv = 1; kn = (size_t)(eq - t); vn_off = (size_t)(eq - t) + 1; }
+        }
+        if (!isKv && tl > 1 && t[tl-1] == ':') {
+            // "key:" -> value is next token
+            int okk = 1;
+            for (size_t q = 0; q + 1 < tl; q++) if (!kv_ident((unsigned char)t[q])) { okk = 0; break; }
+            if (okk) { pendKey = t; pendKnl = tl - 1; continue; }
+        }
+        if (isKv) {
+            kv_set(args, t, kn, t + vn_off, tl - vn_off, &name, &namebuf);
+            sawArg = 1;
+            pendKey = NULL;
+            continue;
+        }
+        if (pendKey) {
+            if (pendKnl == 4 && !strncasecmp(pendKey, "name", 4)) {
+                char *u = kv_unquote(t, tl); free(namebuf); namebuf = u; name = u;
+            } else if (pendKnl == 4 && !strncasecmp(pendKey, "tool", 4)) {
+                char *u = kv_unquote(t, tl); free(namebuf); namebuf = u; name = u;
+            } else {
+                char kbuf[128]; size_t kl = pendKnl < sizeof kbuf - 1 ? pendKnl : sizeof kbuf - 1;
+                memcpy(kbuf, pendKey, kl); kbuf[kl] = 0;
+                jobj_set(args, kbuf, kv_value(t, tl));
+                sawArg = 1;
+            }
+            pendKey = NULL;
+            continue;
+        }
+        // bare token: first one is the tool name; later ones start a
+        // "key value" pair (value = next token)
+        int onlyName = 0;
+        for (size_t q = 0; q < tl; q++) if (!kv_ident((unsigned char)t[q])) { onlyName = -1; break; }
+        if (!name && onlyName >= 0) {
+            // strip a single trailing ':' or '=' just in case
+            size_t nl = tl;
+            if (nl && (t[nl-1] == ':' || t[nl-1] == '=')) nl--;
+            char *u = strndup(t, nl);
+            namebuf = u; name = u;
+            continue;
+        }
+        if (onlyName >= 0) { pendKey = t; pendKnl = tl; continue; }
+        // non-ident stray token: ignore
+    }
+    // trailing pending key with no value -> empty string value
+    if (pendKey) {
+        if (!(pendKnl == 4 && (!strncasecmp(pendKey, "name", 4) || !strncasecmp(pendKey, "tool", 4)))) {
+            char kbuf[128]; size_t kl = pendKnl < sizeof kbuf - 1 ? pendKnl : sizeof kbuf - 1;
+            memcpy(kbuf, pendKey, kl); kbuf[kl] = 0;
+            jobj_set(args, kbuf, jstr_new(""));
+        }
+    }
+    (void)sawArg;
+
+    if (!name || !*name) {
+        jfree(args); free(namebuf);
+        snprintf(err, errlen, "lenient tool call missing tool name");
+        return -1;
+    }
+    JVal *o = jobj_new();
+    jobj_set(o, "name", jstr_new(name));
+    jobj_set(o, "arguments", args);
+    jarr_push(outCalls, o);
+    free(namebuf);
+    return 0;
+}
+
 // Parse <tool_call>{obj}</tool_call> or <tool_calls>[...]</tool_calls>
 // Appends results into outCalls (JVal array of {name,arguments}).
 static int parse_tool_block(const char *raw, size_t n, int single, JVal *outCalls, char *err, size_t errlen) {
@@ -404,6 +589,17 @@ static int parse_tool_block(const char *raw, size_t n, int single, JVal *outCall
         free(fixed);
     }
     if (!payload) payload = json_salvage_stray_quote(trim, tl);
+    if (!payload) {
+        // last resort: lenient key=value / "ToolName key: value" format
+        JVal *lc = jarr_new();
+        char lerr[160] = "";
+        if (parse_tool_lenient(trim, tl, lc, lerr, sizeof lerr) == 0 && lc->len) {
+            int rc = parse_tool_block_raw(lc, 1, outCalls, err, errlen);
+            jfree(lc); free(trim);
+            return rc;
+        }
+        jfree(lc);
+    }
     free(trim);
     if (!payload) { snprintf(err, errlen, "invalid tool json"); return -1; }
     int rc = parse_tool_block_raw(payload, single, outCalls, err, errlen);
@@ -628,6 +824,12 @@ static void finish_tool_json(TaggedParser *p, int single, int (*cb)(const Tagged
     char err[256] = "";
     int ok = payload && parse_tool_block_raw(payload, single, calls, err, sizeof err) == 0;
     if (payload) jfree(payload);
+    if (!ok) {
+        // last resort: lenient "ToolName key=value" / "key: value" format
+        char lerr[160] = "";
+        if (parse_tool_lenient(trim, tl, calls, lerr, sizeof lerr) == 0 && calls->len)
+            ok = 1;
+    }
     if (!ok) {
         char jerr2[128] = "";
         snprintf(jerr2, sizeof jerr2, "%s", jerr());
