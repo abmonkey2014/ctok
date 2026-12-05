@@ -142,6 +142,18 @@ Claude Code ──ANTHROPIC_BASE_URL=127.0.0.1:8317──> ctok proxy
   `auto`/`pool` requests. Default chain: claude(sonnet-4-5) → gemini_api
   (2.5-flash) → agy → devin → chatgpt → oauth → gemini_web. Debug with
   `ctok routes [model ...]`. `CTOK_POOL_ALL` env override was removed.
+- **Single-provider pinning**: env `CTOK_ONLY_PROVIDER=<id>` +
+  `CTOK_PIN_MODEL=<model>` makes `pick_account` skip order.json entirely —
+  used for the gemini-cli second port (`ctok serve --port 8318` with
+  `gemini_web`/`gemini-auto`).
+- **Gemini API shim** (`/v1beta/models/<m>:generateContent` and
+  `:streamGenerateContent?alt=sse`, plus `GET /v1beta/models`): translates
+  Gemini requests ↔ Anthropic `/v1/messages` over a loopback socket
+  (`LB` client in proxy.c), so Google's gemini-cli can use ctok via
+  `GOOGLE_GEMINI_BASE_URL`. Supports text/thinking/functionCall parts,
+  functionDeclarations→tools, generationConfig passthrough, SSE streaming.
+  Auth headers are ignored. Powers `~/.gemini-cli/gemini-cli` wrapper
+  (see `~/.gemini-cli/AGENTS.md`; work lives on branch `gemini-cli`).
 - **`proxy.c/h`** — HTTP server + `/v1/messages` translation, rotation
   (round-robin, skips cooldowns/expired), 429 → cooldown from
   `message_limit.resets_at` else 1h, error → 2min backoff (`cdSrc` field:
