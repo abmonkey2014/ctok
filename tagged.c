@@ -729,16 +729,30 @@ static void kv_walk(const char *p, size_t m, JVal *args,
                 while (rn && isspace((unsigned char)*rest)) { rest++; rn--; }
                 // verbatim value ends at the next line-start "ident=" marker
                 // (lets multiple large args coexist: old_string= ... new_string=)
-                size_t vend = rn;
+                // or at a ">" tag-close followed by "ident=" mid-line — models
+                // sometimes write "</arg_value> new_string=" on one line
+                size_t vend = rn, tailOff = rn;
                 for (size_t i = 0; i + 2 < rn; i++) {
-                    if (rest[i] != '\n') continue;
-                    size_t j = i + 1;
-                    if (j >= rn || !(isalpha((unsigned char)rest[j]) || rest[j] == '_')) continue;
-                    size_t k = j;
-                    while (k < rn && kv_ident((unsigned char)rest[k])) k++;
-                    if (k < rn && rest[k] == '=' &&
-                        (k + 1 >= rn || rest[k+1] == '\n' || isspace((unsigned char)rest[k+1]))) {
-                        vend = i; break;
+                    if (rest[i] == '\n') {
+                        size_t j = i + 1;
+                        if (j >= rn || !(isalpha((unsigned char)rest[j]) || rest[j] == '_')) continue;
+                        size_t k = j;
+                        while (k < rn && kv_ident((unsigned char)rest[k])) k++;
+                        if (k < rn && rest[k] == '=' &&
+                            (k + 1 >= rn || rest[k+1] == '\n' || isspace((unsigned char)rest[k+1]))) {
+                            vend = i; tailOff = i + 1; break;
+                        }
+                    } else if (rest[i] == '>') {
+                        size_t j = i + 1;
+                        while (j < rn && (rest[j] == ' ' || rest[j] == '\t')) j++;
+                        if (j >= rn || !(isalpha((unsigned char)rest[j]) || rest[j] == '_')) continue;
+                        size_t k = j;
+                        while (k < rn && kv_ident((unsigned char)rest[k])) k++;
+                        if (k < rn && rest[k] == '=' &&
+                            (k + 1 >= rn || rest[k+1] == '\n' || isspace((unsigned char)rest[k+1]) ||
+                             rest[k+1] == '"' || rest[k+1] == '\'' || rest[k+1] == '{' || rest[k+1] == '[')) {
+                            vend = i; tailOff = j; break;
+                        }
                     }
                 }
                 // literal string — verbatim, no unescaping (file contents
@@ -748,6 +762,18 @@ static void kv_walk(const char *p, size_t m, JVal *args,
                 while (un && (u[un-1] == '\n' || u[un-1] == ' ' || u[un-1] == '\t')) u[--un] = 0;
                 if (un >= 2 && (u[0] == '"' || u[0] == '\'') && u[un-1] == u[0]) {
                     memmove(u, u + 1, un - 2); u[un-2] = 0;
+                }
+                // drop a dangling "</tag" fragment: when the boundary was a
+                // ">" mid-line, the tag's '<' stayed inside the value
+                {
+                    char *lt = strrchr(u, '<');
+                    if (lt && lt[1] == '/') {
+                        size_t body = un - (size_t)(lt - u) - 2;
+                        int okf = body >= 1;
+                        for (size_t q = 0; okf && q < body; q++)
+                            if (!kv_ident((unsigned char)lt[2 + q])) okf = 0;
+                        if (okf) { u[lt - u] = 0; un = (size_t)(lt - u); }
+                    }
                 }
                 // coerce bare scalars (100 -> num, true -> bool) but keep
                 // JSON-looking or quoted content as a literal string
@@ -769,10 +795,10 @@ static void kv_walk(const char *p, size_t m, JVal *args,
                     free(u);
                 }
                 pendKey = NULL;
-                if (vend < rn) {
-                    // tail after the boundary line's marker belongs to next args
-                    const char *tail = rest + vend + 1;
-                    size_t tn = rn - vend - 1;
+                if (tailOff < rn) {
+                    // tail after the boundary belongs to next args
+                    const char *tail = rest + tailOff;
+                    size_t tn = rn - tailOff;
                     while (tn && isspace((unsigned char)*tail)) { tail++; tn--; }
                     kv_walk(tail, tn, args, name, namebuf);
                 }

@@ -23,6 +23,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <netinet/in.h>
+#include <ctype.h>
 #include <arpa/inet.h>
 
 static JVal *g_pool;
@@ -664,6 +665,49 @@ static char *tool_args_fix(Req *r, const char *name, const char *argsJson) {
         free(mt);
         changed = 1;
         break;  // merged blob fills one param; others stay missing
+    }
+    // split repair: a verbatim "key=" arg swallowed the next arg because its
+    // " param=" marker landed mid-line (e.g. old_string=... </arg_value>
+    // new_string=...). For each still-missing required param, look for
+    // " param=" inside existing string arg values and split there.
+    for (size_t i = 0; i < required->len; i++) {
+        const char *pn = jstr(jarr_at(required, i));
+        if (!pn || jget(args, pn)) continue;
+        size_t pl = strlen(pn);
+        for (size_t k = 0; k < args->klen; k++) {
+            const char *vs = jstr(args->vals[k]);
+            if (!vs) continue;
+            const char *hit = NULL;
+            for (const char *p = vs; (p = strstr(p, pn)); p++) {
+                if (p > vs && p[-1] != ' ' && p[-1] != '\t' && p[-1] != '\n' && p[-1] != '>')
+                    continue;
+                const char *e = p + pl;
+                if (*e != '=') continue;
+                char a = e[1];
+                if (a && !isspace((unsigned char)a) && a != '"' && a != '\'' &&
+                    a != '{' && a != '[') continue;
+                hit = p; break;
+            }
+            if (!hit) continue;
+            size_t ll = (size_t)(hit - vs);
+            while (ll && (vs[ll-1] == ' ' || vs[ll-1] == '\t' || vs[ll-1] == '\n' || vs[ll-1] == '>')) ll--;
+            if (!ll) continue;
+            char *lv = strndup(vs, ll);
+            const char *rv = hit + pl + 1;
+            while (*rv == ' ' || *rv == '\t') rv++;
+            size_t rl = strlen(rv);
+            while (rl && (rv[rl-1] == ' ' || rv[rl-1] == '\t' || rv[rl-1] == '\n')) rl--;
+            char *rvv = strndup(rv, rl);
+            size_t rn2 = strlen(rvv);
+            if (rn2 >= 2 && (rvv[0] == '"' || rvv[0] == '\'') && rvv[rn2-1] == rvv[0]) {
+                memmove(rvv, rvv + 1, rn2 - 2); rvv[rn2-2] = 0;
+            }
+            jobj_set(args, args->keys[k], jstr_new(lv));
+            jobj_set(args, pn, jstr_new(rvv));
+            free(lv); free(rvv);
+            changed = 1;
+            break;
+        }
     }
     char *out = changed ? jdump(args) : NULL;
     jfree(args);
