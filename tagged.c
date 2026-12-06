@@ -391,13 +391,46 @@ static int parse_tool_call_item(JVal *item, char **name, char **argsJson, char *
     return 0;
 }
 
+// Dropped-brace salvage: models sometimes emit
+//   ..."},{"name":"Bash"...   (missing the call object's closing })
+// between array elements. Restore it: "},{"  ->  "}},{"  then re-parse,
+// trying a few missing-tail closers too. Returns JVal or NULL.
+static JVal *json_salvage_dropped_brace(const char *s, size_t n) {
+    // count occurrences of the broken separator "},{"
+    int cnt = 0;
+    for (size_t i = 0; i + 4 <= n; i++)
+        if (s[i] == '"' && s[i+1] == '}' && s[i+2] == ',' && s[i+3] == '{') cnt++;
+    if (!cnt) return NULL;
+    char *cand = malloc(n + cnt + 8);
+    if (!cand) return NULL;
+    size_t w = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (i + 4 <= n && s[i] == '"' && s[i+1] == '}' && s[i+2] == ',' && s[i+3] == '{') {
+            memcpy(cand + w, "\"}},{", 5); w += 5; i += 3; continue;
+        }
+        cand[w++] = s[i];
+    }
+    // try as-is, then with common missing tails
+    static const char *tails[] = { "", "}", "]", "}]", "}}]", "}]]", "}}]]", "]}" };
+    JVal *out = NULL;
+    for (size_t t = 0; t < sizeof tails / sizeof tails[0] && !out; t++) {
+        size_t tl = strlen(tails[t]);
+        memcpy(cand + w, tails[t], tl);
+        out = jparse(cand, w + tl);
+        if (!out) {
+            // trim trailing ws before appending tail next round
+        }
+    }
+    free(cand);
+    return out;
+}
+
 // Truncated-JSON salvage: when the model's output is cut off mid-call
 // ("expected key"), keep every COMPLETE {...} element and drop the
 // incomplete tail. Returns a JArr of parsed call objects, or NULL.
 static JVal *json_complete_values(const char *s, size_t n) {
     size_t i = 0;
-    while (i < n && isspace((unsigned char)s[i])) i++;
-    if (i < n && s[i] == '[') i++;   // array wrapper optional
+    while (i < n && (isspace((unsigned char)s[i]) || s[i] == '[')) i++;
     JVal *out = jarr_new();
     for (;;) {
         while (i < n && isspace((unsigned char)s[i])) i++;
@@ -770,6 +803,7 @@ static int parse_tool_block(const char *raw, size_t n, int single, JVal *outCall
         free(fixed);
     }
     if (!payload) payload = json_salvage_stray_quote(trim, tl);
+    if (!payload) payload = json_salvage_dropped_brace(trim, tl);
     if (!payload) {
         // truncated output: keep complete call objects, drop the tail
         JVal *cv = json_complete_values(trim, tl);
@@ -1012,6 +1046,7 @@ static void finish_tool_json(TaggedParser *p, int single, int (*cb)(const Tagged
             payload = jparse(fixed, strlen(fixed));
         free(fixed);
         if (!payload) payload = json_salvage_stray_quote(trim, tl);
+        if (!payload) payload = json_salvage_dropped_brace(trim, tl);
     }
     JVal *calls = jarr_new();
     char err[256] = "";
@@ -1149,6 +1184,10 @@ static char *json_repair_toolargs(const char *s, size_t n) {
 
 // parse already-parsed JSON payload (single object or array) into calls
 static int parse_tool_block_raw(JVal *payload, int single, JVal *outCalls, char *err, size_t errlen) {
+    // models sometimes double-wrap: [[{...}]] -> unwrap nested single arrays
+    while (payload->t == J_ARR && payload->len == 1 && payload->items[0] &&
+           payload->items[0]->t == J_ARR)
+        payload = payload->items[0];
     if (single) {
         if (payload->t == J_ARR && payload->len == 1) payload = payload->items[0];
         char *nm = NULL, *aj = NULL;
