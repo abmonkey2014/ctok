@@ -1,7 +1,16 @@
+UNAME := $(shell uname -s)
+
+ifeq ($(UNAME),Darwin)
 CC = clang
 CFLAGS = -O2 -Wall -Wextra -std=gnu11 -D_DARWIN_C_SOURCE
 CPPFLAGS = -I/opt/homebrew/include -I.
 LDFLAGS = -L/opt/homebrew/lib -lcurl-impersonate -lpthread
+else
+CC = gcc
+CFLAGS = -O2 -Wall -Wextra -std=gnu11 -D_GNU_SOURCE
+CPPFLAGS = -Ideps/include -I.
+LDFLAGS = -Ldeps/lib -lcurl-impersonate -lssl -lcrypto -lpthread
+endif
 
 SRCS = main.c json.c tok.c pool.c claude.c gemini.c geminiweb.c acp.c oauth.c chatgpt.c tagged.c proxy.c order.c mcp.c
 OBJS = $(SRCS:.c=.o) order_json.o

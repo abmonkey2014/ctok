@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <termios.h>
 #include <pthread.h>
+#include <stdint.h>
 
 static char g_home[1200];
 

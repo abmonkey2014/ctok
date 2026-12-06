@@ -6,7 +6,9 @@
 #include <ctype.h>
 #include <limits.h>
 #include <locale.h>
+#ifdef __APPLE__
 #include <xlocale.h>
+#endif
 
 #define MAX_DEPTH 200
 

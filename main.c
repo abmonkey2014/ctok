@@ -26,8 +26,24 @@ int cmd_mcp(int argc, char **argv);
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <stdint.h>
+#ifdef __APPLE__
 #include <mach-o/dyld.h>
+#endif
 #include <time.h>
+
+// path of the running executable (self for restart/deploy copies)
+static int self_path(char *buf, size_t n) {
+#ifdef __APPLE__
+    uint32_t sz = (uint32_t)n;
+    return _NSGetExecutablePath(buf, &sz) == 0;
+#else
+    ssize_t r = readlink("/proc/self/exe", buf, n - 1);
+    if (r < 0) return 0;
+    buf[r] = 0;
+    return 1;
+#endif
+}
 
 static int ensure_unlocked(void) {
     if (pool_is_unlocked()) return 0;
@@ -88,8 +104,8 @@ static void print_accounts(JVal *pool, int verbose) {
 // kill any running proxy and relaunch it detached so it reloads pool state
 static void restart_proxy(void) {
     system("pkill -f 'ctok serve' 2>/dev/null");
-    char self[1200]; uint32_t sz = sizeof self;
-    if (_NSGetExecutablePath(self, &sz) == 0) {
+    char self[1200];
+    if (self_path(self, sizeof self)) {
         // prefer the deployed binary so refresh/import restart the canonical build
         const char *home = getenv("HOME");
         char dep[1400];
@@ -522,8 +538,7 @@ static int cmd_setup(int argc, char **argv) {
 
     // copy ourselves as ctok binary for the daemon path
     char self[1200], dst[1400];
-    uint32_t sz = sizeof self;
-    if (_NSGetExecutablePath(self, &sz) != 0) {
+    if (!self_path(self, sizeof self)) {
         fprintf(stderr, "warning: cannot resolve own path; %s/ctok not installed\n", bindir);
     } else {
         snprintf(dst, sizeof dst, "%s/ctok", bindir);

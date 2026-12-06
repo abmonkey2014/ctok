@@ -4,14 +4,21 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __APPLE__
 #include <CommonCrypto/CommonCryptor.h>
 #include <CommonCrypto/CommonHMAC.h>
+#else
+#include <openssl/evp.h>
+#include <openssl/core_names.h>
+#include <openssl/params.h>
+#endif
 
 #define KDF_ITER 250000
 #define KEY_LEN 32
 #define MAC_LEN 32
 #define DK_LEN 64          // enc key [0:32] + mac key [32:64]
 
+#ifdef __APPLE__
 static void pbkdf2_sha256(const char *pass, size_t passlen,
                           const unsigned char *salt, size_t saltlen,
                           unsigned char *out, size_t outlen) {
@@ -38,6 +45,57 @@ static void pbkdf2_sha256(const char *pass, size_t passlen,
         blk++;
     }
 }
+#else
+static void pbkdf2_sha256(const char *pass, size_t passlen,
+                          const unsigned char *salt, size_t saltlen,
+                          unsigned char *out, size_t outlen) {
+    PKCS5_PBKDF2_HMAC(pass, (int)passlen, salt, (int)saltlen,
+                      KDF_ITER, EVP_sha256(), (int)outlen, out);
+}
+
+// HMAC-SHA256 via EVP_MAC (OpenSSL 3.x non-deprecated API)
+static void hmac_sha256(const unsigned char *key, size_t keylen,
+                        const unsigned char *data, size_t datalen,
+                        unsigned char out[MAC_LEN]) {
+    EVP_MAC *mac = EVP_MAC_fetch(NULL, "HMAC", NULL);
+    EVP_MAC_CTX *ctx = EVP_MAC_CTX_new(mac);
+    size_t olen = 0;
+    OSSL_PARAM params[2] = {
+        OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, "SHA256", 0),
+        OSSL_PARAM_construct_end()
+    };
+    if (ctx && EVP_MAC_init(ctx, key, keylen, params)) {
+        EVP_MAC_update(ctx, data, datalen);
+        EVP_MAC_final(ctx, out, &olen, MAC_LEN);
+    }
+    EVP_MAC_CTX_free(ctx);
+    EVP_MAC_free(mac);
+}
+
+// AES-256-CBC with PKCS7 padding via EVP
+static int aes_cbc(const unsigned char *key, const unsigned char *iv,
+                   const unsigned char *in, size_t inlen,
+                   unsigned char *out, size_t *outlen, int enc) {
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    const EVP_CIPHER *c = EVP_aes_256_cbc();
+    int ok = 0, fin = 0, olen = 0;
+    if (!ctx) return -1;
+    *outlen = 0;
+    if (enc) {
+        ok = EVP_EncryptInit_ex(ctx, c, NULL, key, iv)
+          && EVP_EncryptUpdate(ctx, out, &olen, in, (int)inlen)
+          && EVP_EncryptFinal_ex(ctx, out + olen, &fin);
+        *outlen = (size_t)olen + (size_t)fin;
+    } else {
+        ok = EVP_DecryptInit_ex(ctx, c, NULL, key, iv)
+          && EVP_DecryptUpdate(ctx, out, &olen, in, (int)inlen)
+          && EVP_DecryptFinal_ex(ctx, out + olen, &fin);
+        *outlen = (size_t)olen + (size_t)fin;
+    }
+    EVP_CIPHER_CTX_free(ctx);
+    return ok ? 0 : -1;
+}
+#endif
 
 void tok_derive(const char *pass, const unsigned char *salt, size_t saltlen, unsigned char dk[64]) {
     pbkdf2_sha256(pass, strlen(pass), salt, saltlen, dk, DK_LEN);
@@ -87,14 +145,22 @@ static JVal *decrypt_payload(const unsigned char *buf, size_t n,
     }
     (void)salt; (void)saltlen;
     unsigned char calc[MAC_LEN];
+#ifdef __APPLE__
     CCHmac(kCCHmacAlgSHA256, dk + KEY_LEN, KEY_LEN, buf, n - MAC_LEN, calc);
+#else
+    hmac_sha256(dk + KEY_LEN, KEY_LEN, buf, n - MAC_LEN, calc);
+#endif
     if (!ct_memeq(calc, mac, MAC_LEN)) { snprintf(err, errlen, "bad password or corrupted file"); return NULL; }
     unsigned char *pt = malloc(ctlen + 16);
     if (!pt) { snprintf(err, errlen, "out of memory"); return NULL; }
     size_t ptlen = 0;
+#ifdef __APPLE__
     CCCryptorStatus st = CCCrypt(kCCDecrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding,
                                  dk, KEY_LEN, iv, ct, ctlen, pt, ctlen + 16, &ptlen);
     if (st != kCCSuccess) { snprintf(err, errlen, "decrypt failed %d", st); free(pt); return NULL; }
+#else
+    if (aes_cbc(dk, iv, ct, ctlen, pt, &ptlen, 0)) { snprintf(err, errlen, "decrypt failed"); free(pt); return NULL; }
+#endif
     pt[ptlen] = 0;
     JVal *v = jparse((char *)pt, ptlen);
     free(pt);
@@ -139,9 +205,13 @@ int tok_write_dk(const char *path, const unsigned char salt[16], const unsigned 
     size_t ctcap = ((ptlen / 16) + 2) * 16;
     unsigned char *ct = malloc(ctcap);
     size_t ctlen = 0;
+#ifdef __APPLE__
     CCCryptorStatus st = CCCrypt(kCCEncrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding,
                                  dk, KEY_LEN, iv, (const unsigned char *)json, ptlen, ct, ctcap, &ctlen);
     if (st != kCCSuccess) { snprintf(err, errlen, "aes encrypt failed %d", st); free(json); free(ct); return -1; }
+#else
+    if (aes_cbc(dk, iv, (const unsigned char *)json, ptlen, ct, &ctlen, 1)) { snprintf(err, errlen, "aes encrypt failed"); free(json); free(ct); return -1; }
+#endif
 
     size_t total = 8 + 4 + 16 + 4 + 16 + 4 + ctlen + MAC_LEN;
     unsigned char *buf = calloc(1, total);
@@ -152,7 +222,11 @@ int tok_write_dk(const char *path, const unsigned char salt[16], const unsigned 
     wr32(p, 16); p += 4; memcpy(p, iv, 16); p += 16;
     wr32(p, (uint32_t)ctlen); p += 4;
     memcpy(p, ct, ctlen); p += ctlen;
+#ifdef __APPLE__
     CCHmac(kCCHmacAlgSHA256, dk + KEY_LEN, KEY_LEN, buf, (size_t)(p - buf), p);
+#else
+    hmac_sha256(dk + KEY_LEN, KEY_LEN, buf, (size_t)(p - buf), p);
+#endif
 
     char *dir = strdup(path);
     char *slash = strrchr(dir, '/');

@@ -10,7 +10,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
 #include <curl/curl.h>
+#else
+#include <curl-impersonate/curl/curl.h>
+#endif
 #include <sys/types.h>
 #include <pthread.h>
 #include "json.h"

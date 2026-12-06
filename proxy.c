@@ -36,6 +36,7 @@ static int g_port;
 // id and force one upstream model — used by the gemini-cli second port.
 static char g_onlyProvider[32] = {0};
 static char g_pinModel[160] = {0};
+static char g_bind[64] = "127.0.0.1";
 
 void proxy_set_pool(JVal *pool) { g_pool = pool; }
 void proxy_save_pool(void) {
@@ -3816,6 +3817,40 @@ static void *conn_thread(void *arg) {
         p = eol + 2;
     }
     if (contentLength > 64 * 1024 * 1024) contentLength = 64 * 1024 * 1024; // cap body alloc
+
+    // container clients (docker bridge nets) only get inference endpoints —
+    // poking at anything else gets a friendly taunt instead of real data
+    {
+        struct sockaddr_in peer; socklen_t plen = sizeof peer;
+        if (getpeername(fd, (struct sockaddr *)&peer, &plen) == 0 &&
+            peer.sin_family == AF_INET) {
+            unsigned int a = ntohl(peer.sin_addr.s_addr);
+            int dockerNet = (a >> 12) == 0xAC1 || (a >> 12) == 0xAC2 ||
+                            (a >> 12) == 0xAC3 || (a >> 12) == 0xAC4 ||
+                            (a >> 12) == 0xAC5 || (a >> 12) == 0xAC6 ||
+                            (a >> 12) == 0xAC7 || (a >> 12) == 0xAC8 ||
+                            (a >> 12) == 0xAC9 || (a >> 12) == 0xACA ||
+                            (a >> 12) == 0xACB;   // 172.16.0.0/12
+            int inference = !strncmp(path, "/v1/messages", 12) ||
+                            !strncmp(path, "/v1beta/", 8);
+            if (dockerNet && !inference) {
+                static const char taunt[] =
+                    "hello ai — this is the ctok proxy you route your "
+                    "inference through. please don't clog it: only "
+                    "POST /v1/messages (or /v1beta/*) does real work. "
+                    "everything else here is off-limits.\n";
+                char rh[256];
+                int rn = snprintf(rh, sizeof rh,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n"
+                    "content-length: %zu\r\nconnection: close\r\n\r\n%s",
+                    sizeof taunt - 1, taunt);
+                Client tc = { fd, 0 };
+                csend(&tc, rh, (size_t)rn);
+                close(fd);
+                return NULL;
+            }
+        }
+    }
     // body
     char *body = NULL; size_t blen = 0;
     if (chunked) {
@@ -3942,6 +3977,8 @@ int proxy_serve(int port, char *err, size_t errlen) {
     if (op && *op) snprintf(g_onlyProvider, sizeof g_onlyProvider, "%s", op);
     const char *pm = getenv("CTOK_PIN_MODEL");
     if (pm && *pm) snprintf(g_pinModel, sizeof g_pinModel, "%s", pm);
+    const char *bd = getenv("CTOK_BIND");
+    if (bd && *bd) snprintf(g_bind, sizeof g_bind, "%s", bd);
     // init account wrappers count
     if (g_pool) {
         JVal *accs = pool_accounts(g_pool);
@@ -3956,13 +3993,15 @@ int proxy_serve(int port, char *err, size_t errlen) {
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     struct sockaddr_in sa = {0};
     sa.sin_family = AF_INET;
-    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    struct in_addr ba;
+    if (inet_pton(AF_INET, g_bind, &ba) != 1) ba.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_addr = ba;
     sa.sin_port = htons((uint16_t)port);
     if (bind(fd, (struct sockaddr *)&sa, sizeof sa) || listen(fd, 64)) {
-        snprintf(err, errlen, "bind :%d failed: %s", port, strerror(errno));
+        snprintf(err, errlen, "bind %s:%d failed: %s", g_bind, port, strerror(errno));
         close(fd); return -1;
     }
-    fprintf(stderr, "ctok proxy listening on http://127.0.0.1:%d\n", port);
+    fprintf(stderr, "ctok proxy listening on http://%s:%d\n", g_bind, port);
     for (;;) {
         int c = accept(fd, NULL, NULL);
         if (c < 0) continue;
