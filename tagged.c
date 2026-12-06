@@ -391,6 +391,88 @@ static int parse_tool_call_item(JVal *item, char **name, char **argsJson, char *
     return 0;
 }
 
+// ---------- tool-call markup cleaner ----------
+// Models sometimes emit function-call XML artifacts inside the payload:
+//   <arg_value>x</arg_value>, <parameter name="k">v</parameter>,
+//   <invoke name="Tool">...</invoke>
+// Strip/convert them so both the JSON and lenient paths see clean text.
+// <parameter name="K"> -> "K=\n" (verbatim arg), closing tags -> "\n",
+// <arg_value>/<arg_key> tags removed entirely.
+
+// extract name="..." / name='...' / name=... attribute from a tag body
+static void tag_param_name(const char *body, size_t bn, char *out, size_t outlen) {
+    out[0] = 0;
+    const char *p = body, *end = body + bn;
+    while (p + 4 <= end) {
+        if ((p == body || !(isalnum((unsigned char)p[-1]) || p[-1] == '_')) &&
+            !strncasecmp(p, "name", 4) &&
+            (p + 4 >= end || !(isalnum((unsigned char)p[4]) || p[4] == '_'))) {
+            const char *q = p + 4;
+            while (q < end && isspace((unsigned char)*q)) q++;
+            if (q >= end || *q != '=') { p++; continue; }
+            q++;
+            while (q < end && isspace((unsigned char)*q)) q++;
+            const char *vs; size_t vl;
+            if (q < end && (*q == '"' || *q == '\'')) {
+                char qc = *q++;
+                vs = q;
+                while (q < end && *q != qc) q++;
+                vl = (size_t)(q - vs);
+            } else {
+                vs = q;
+                while (q < end && !isspace((unsigned char)*q)) q++;
+                vl = (size_t)(q - vs);
+            }
+            if (vl >= outlen) vl = outlen - 1;
+            memcpy(out, vs, vl); out[vl] = 0;
+            return;
+        }
+        p++;
+    }
+}
+
+static char *tool_markup_clean(const char *s, size_t n) {
+    SB o; sb_init(&o);
+    size_t i = 0;
+    while (i < n) {
+        if (s[i] != '<') { sb_ch(&o, s[i++]); continue; }
+        const char *gt = memchr(s + i, '>', n - i);
+        if (!gt) { sb_putn(&o, s + i, n - i); break; }
+        const char *tag = s + i + 1;
+        size_t tn = (size_t)(gt - tag);
+        int close = tn && tag[0] == '/';
+        const char *np = tag + close;
+        size_t rem = tn - close, nl = 0;
+        while (nl < rem && (isalnum((unsigned char)np[nl]) || np[nl] == '_')) nl++;
+        int bound = nl == rem || isspace((unsigned char)np[nl]) || np[nl] == '/';
+        int isArgWrap = bound && ((nl == 9 && !strncasecmp(np, "arg_value", 9)) ||
+                                  (nl == 7 && !strncasecmp(np, "arg_key", 7)));
+        int isParam   = bound && nl == 9 && !strncasecmp(np, "parameter", 9);
+        int isInvoke  = bound && nl == 6 && !strncasecmp(np, "invoke", 6);
+        if (isArgWrap) {
+            // drop entirely (inline value wrapper)
+        } else if (isParam && !close) {
+            char nm[128];
+            tag_param_name(np + nl, rem - nl, nm, sizeof nm);
+            if (*nm) { sb_puts(&o, nm); sb_puts(&o, "=\n"); }
+            else sb_ch(&o, '\n');
+        } else if (isParam && close) {
+            sb_ch(&o, '\n');
+        } else if (isInvoke) {
+            if (!close) {
+                char nm[128];
+                tag_param_name(np + nl, rem - nl, nm, sizeof nm);
+                if (*nm) sb_puts(&o, nm);
+            }
+            sb_ch(&o, '\n');
+        } else {
+            sb_putn(&o, s + i, (size_t)(gt - s - i) + 1);
+        }
+        i = (size_t)(gt - s) + 1;
+    }
+    return sb_steal(&o);
+}
+
 // ---------- lenient tool-call format ----------
 // <tool_call>Read file_path="/x" offset=100 limit=50</tool_call>
 // <tool_call>\nname: Read\nfile_path: /x\n</tool_call>
@@ -532,13 +614,23 @@ static void kv_walk(const char *p, size_t m, JVal *args,
                 if (un >= 2 && (u[0] == '"' || u[0] == '\'') && u[un-1] == u[0]) {
                     memmove(u, u + 1, un - 2); u[un-2] = 0;
                 }
+                // coerce bare scalars (100 -> num, true -> bool) but keep
+                // JSON-looking or quoted content as a literal string
+                JVal *vv = NULL;
+                if (u[0] != '{' && u[0] != '[' && u[0] != '"' && u[0] != '\'') {
+                    vv = jparse(u, un);
+                    if (vv && vv->t != J_NUM && vv->t != J_BOOL && vv->t != J_NULL) {
+                        jfree(vv); vv = NULL;
+                    }
+                }
                 if (kn == 4 && (!strncasecmp(t, "name", 4) || !strncasecmp(t, "tool", 4))) {
                     free(*namebuf); *namebuf = u; *name = u;
+                    jfree(vv);
                 } else {
                     char kbuf[128];
                     if (kn >= sizeof kbuf) kn = sizeof kbuf - 1;
                     memcpy(kbuf, t, kn); kbuf[kn] = 0;
-                    jobj_set(args, kbuf, jstr_new(u));
+                    jobj_set(args, kbuf, vv ? vv : jstr_new(u));
                     free(u);
                 }
                 pendKey = NULL;
@@ -628,7 +720,8 @@ static int parse_tool_block(const char *raw, size_t n, int single, JVal *outCall
     const char *end = raw + n;
     const char *p = skip_ws(raw, end);
     if (p >= end) { snprintf(err, errlen, "empty tool payload"); return -1; }
-    char *trim = strndup(p, (size_t)(end - p));
+    size_t tn0 = (size_t)(end - p);
+    char *trim = tool_markup_clean(p, tn0);
     size_t tl = strlen(trim);
     while (tl && isspace((unsigned char)trim[tl-1])) trim[--tl] = 0;
     JVal *payload = jparse(trim, tl);
@@ -855,8 +948,10 @@ static void finish_tool_json(TaggedParser *p, int single, int (*cb)(const Tagged
     // trim
     char *t = raw; size_t tl = strlen(t);
     while (tl && isspace((unsigned char)t[tl-1])) t[--tl] = 0;
-    // parse
-    char *trim = strndup(t, tl);
+    // parse — first strip function-call XML artifacts models sometimes emit
+    char *trim = tool_markup_clean(t, tl);
+    tl = strlen(trim);
+    while (tl && isspace((unsigned char)trim[tl-1])) trim[--tl] = 0;
     JVal *payload = jparse(trim, tl);
     char jerr1[128] = "";
     if (!payload) {
