@@ -804,6 +804,52 @@ static void kv_walk(const char *p, size_t m, JVal *args,
                 }
                 return;
             }
+            // "key=value {" / "key=value (" at end of line, or a value that
+            // ends the line followed by non-arg content: the model started a
+            // multi-line block without a bare key= — capture the following
+            // lines verbatim until the next sibling arg or tag boundary
+            {
+                const char *q = t + tl, *e = p + m;
+                while (q < e && (*q == ' ' || *q == '\t')) q++;
+                int blk = 0; const char *cont = NULL;
+                if (q < e && (*q == '{' || *q == '(')) {
+                    const char *x = q + 1;
+                    while (x < e && (*x == ' ' || *x == '\t')) x++;
+                    if (x >= e || *x == '\n' || *x == '\r') { blk = 1; cont = t + tl; }
+                } else if (q < e && *q == '\n') {
+                    const char *c = q + 1;
+                    while (c < e && (*c == ' ' || *c == '\t')) c++;
+                    if (c < e && *c != '<' && *c != '\n') {
+                        const char *k = c;
+                        while (k < e && kv_ident((unsigned char)*k)) k++;
+                        if (k == c || (*k != '=' && *k != ':')) { blk = 1; cont = t + tl; }
+                    }
+                }
+                if (blk) {
+                    const char *vend = e;
+                    for (const char *i2 = cont; i2 + 1 < e; i2++) {
+                        if (i2[0] != '\n') continue;
+                        const char *c2 = i2 + 1;
+                        while (c2 < e && (*c2 == ' ' || *c2 == '\t')) c2++;
+                        if (c2 >= e) break;
+                        if (*c2 == '<') { vend = i2; break; }
+                        if (*c2 == '\n') continue;   // blank line: keep going
+                        const char *k2 = c2;
+                        while (k2 < e && kv_ident((unsigned char)*k2)) k2++;
+                        if (k2 > c2 && k2 < e && (*k2 == '=' || *k2 == ':')) { vend = i2; break; }
+                    }
+                    size_t vn1 = tl - vn_off, cn = (size_t)(vend - cont);
+                    char *full = malloc(vn1 + cn + 1);
+                    memcpy(full, t + vn_off, vn1);
+                    memcpy(full + vn1, cont, cn);
+                    full[vn1 + cn] = 0;
+                    while (i + 1 < nt && tok[i + 1] < vend) i++;
+                    kv_set(args, t, kn, full, vn1 + cn, name, namebuf);
+                    free(full);
+                    pendKey = NULL;
+                    continue;
+                }
+            }
             kv_set(args, t, kn, t + vn_off, tl - vn_off, name, namebuf);
             pendKey = NULL;
             continue;

@@ -2701,6 +2701,12 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                 SB fb; sb_init(&fb);
                 sb_puts(&fb, "Your previous response was rejected before reaching the user: ");
                 sb_puts(&fb, r.toolBadWhy[0] ? r.toolBadWhy : "malformed tool call");
+                if (strstr(r.toolBadWhy, "new_string") || strstr(r.toolBadWhy, "old_string")) {
+                    sb_puts(&fb, ". CRITICAL — the ONLY working shape for Edit is exactly this, copy it literally:\n<tool_call>Edit\n file_path=/full/path/to/file\n old_string=\n<the exact existing text to replace>\n new_string=\n<the replacement text>\n</tool_call>\nBoth old_string= and new_string= must be BARE — nothing after the =, content starts on the NEXT line. NEVER write new_string=<anything> on the same line, and NEVER let a line inside the content start with word= at column 0.");
+                } else if (strstr(r.toolBadWhy, "content") || strstr(r.toolBadWhy, "command") ||
+                    strstr(r.toolBadWhy, "prompt") || strstr(r.toolBadWhy, "description")) {
+                    sb_puts(&fb, ". CRITICAL: multi-line values MUST use a BARE key — write `content=`/`command=`/`prompt=` ALONE on its line with NOTHING after the =, then put the content on the following lines. Do NOT put any text after the = on the key line — that truncates the value and corrupts every line after it.");
+                }
                 if (r.toolRetries == 1) {
                     sb_puts(&fb, ". Re-emit the response now. For ONE call write <tool_call>Name key=value</tool_call> — one key=value per line; use a bare key= with nothing after it to capture large text verbatim. For PARALLEL calls use <tool_calls> holding a strict JSON array of {\"name\":...,\"arguments\":{...}} objects.");
                 } else if (r.toolRetries == 2) {
