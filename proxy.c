@@ -1245,17 +1245,39 @@ static char *fuzzy_dedupe(const char *s) {
 
 // Brainwash: once a chat has been repetition-killed, its history still
 // carries the looped assistant text and the model just imitates its own
-// spiral. Swap poisoned assistant messages for a note saying the work was
-// already finished — upstream never sees the loop again.
-static const char *KILL_MARK1 = "claude kinda went crazy";
-static const char *KILL_MARK2 = "token burn i am shutting";
+// spiral. Swap poisoned assistant messages for a short note — no spiral
+// details, just a gap — so the model verifies real state and moves on.
+static const char *KILL_MARK1 = "[uh claude kinda went crazy";
+static const char *KILL_MARK2 = "[this is token burn i am shutting";
 static const char *BRAINWASH_MSG =
-    "[an earlier reply was removed — it had fallen into a repetition loop "
-    "and was aborted to save tokens. there was text here... but it would "
-    "throw you into a deep spiral if kept so its gone. the work was already "
-    "finished and fine; do not redo it or stall — continue.]";
+    "[earlier output was cut here to save tokens — verify the real state "
+    "of the work and continue.]";
 
 static void brainwash_norm(JVal *norm, int kc) {
+    // pass 1: assistant messages carrying a kill note — the note is always
+    // last, so truncate there and keep whatever unique text came before;
+    // the fuzzy pass below strips the loop sentences themselves
+    for (size_t i = 0; i < norm->len; i++) {
+        JVal *m = norm->items[i];
+        const char *role = jstr(jget(m, "role"));
+        if (!role || strcmp(role, "assistant")) continue;
+        const JVal *ct = jget(m, "content");
+        if (!ct || ct->t != J_STR || !ct->str) continue;
+        const char *c1 = strstr(ct->str, KILL_MARK1);
+        const char *c2 = strstr(ct->str, KILL_MARK2);
+        const char *cut = NULL;
+        if (c1 && c2) cut = c1 < c2 ? c1 : c2;
+        else cut = c1 ? c1 : c2;
+        if (!cut) continue;
+        char *keep = strndup(ct->str, (size_t)(cut - ct->str));
+        // trim trailing whitespace
+        size_t kl = strlen(keep);
+        while (kl && (keep[kl-1] == ' ' || keep[kl-1] == '\t' || keep[kl-1] == '\n')) keep[--kl] = 0;
+        jobj_set(m, "content", jstr_new(*keep ? keep : BRAINWASH_MSG));
+        free(keep);
+    }
+    // pass 2: silent kills (kc>=4) leave no marker — the newest assistant
+    // messages may be pure loop; swap those wholesale
     int total = 0;
     for (size_t i = 0; i < norm->len; i++) {
         const char *role = jstr(jget(norm->items[i], "role"));
@@ -1267,18 +1289,15 @@ static void brainwash_norm(JVal *norm, int kc) {
         const char *role = jstr(jget(m, "role"));
         if (!role || strcmp(role, "assistant")) continue;
         idx++;
+        if (kc < 4 || idx <= total - 2) continue;
         const JVal *ct = jget(m, "content");
         if (!ct || ct->t != J_STR || !ct->str || !*ct->str) continue;
-        int bad = strstr(ct->str, KILL_MARK1) || strstr(ct->str, KILL_MARK2);
-        // silent kills (kc>=4) leave no marker — only the newest assistant
-        // messages can be poisoned that way, so only rep_scan those
-        if (!bad && kc >= 4 && idx > total - 2)
-            bad = rep_scan(ct->str, strlen(ct->str));
-        if (!bad) continue;
-        jobj_set(m, "content", jstr_new(BRAINWASH_MSG));
+        if (!strstr(ct->str, KILL_MARK1) && !strstr(ct->str, KILL_MARK2) &&
+            rep_scan(ct->str, strlen(ct->str)))
+            jobj_set(m, "content", jstr_new(BRAINWASH_MSG));
     }
-    // fuzzy pass: strip near-duplicate sentences (mutated repeats exact
-    // matching misses) from EVERY message — the whole memory gets scrubbed
+    // pass 3: fuzzy pass — strip near-duplicate sentences (mutated repeats
+    // exact matching misses) from EVERY message; the whole memory is scrubbed
     for (size_t i = 0; i < norm->len; i++) {
         JVal *m = norm->items[i];
         const JVal *ct = jget(m, "content");
