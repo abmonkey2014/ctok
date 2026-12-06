@@ -462,6 +462,70 @@ static JVal *json_complete_values(const char *s, size_t n) {
     return out;
 }
 
+// Bare-name salvage: models emit  Bash{"command":"cd x"}  — tool name
+// immediately followed by a raw JSON arguments object, multiple calls
+// separated by stray tags like </arg_value><tool_call>. For each complete
+// {...} object: if preceded by a bare identifier, treat the object AS the
+// arguments; if it already has "name", use it directly. Truncated tail
+// dropped. Returns JArr of {name,arguments} call objects or NULL.
+static JVal *json_bare_named_calls(const char *s, size_t n) {
+    JVal *out = jarr_new();
+    size_t i = 0;
+    while (i < n) {
+        // skip whitespace and any stray <...> tag remnants
+        if (isspace((unsigned char)s[i])) { i++; continue; }
+        if (s[i] == '<') {
+            const char *gt = memchr(s + i, '>', n - i);
+            i = gt ? (size_t)(gt - s) + 1 : n;
+            continue;
+        }
+        // read a bare identifier (the tool name) if present
+        size_t ns = i;
+        while (i < n && (isalnum((unsigned char)s[i]) || s[i] == '_')) i++;
+        size_t nl = i - ns;
+        // skip ws between name and {
+        size_t save = i;
+        while (i < n && isspace((unsigned char)s[i])) i++;
+        if (i >= n || s[i] != '{') { i = save > ns ? save : i; if (i <= ns) i = ns + 1; continue; }
+        // brace-match the object
+        int depth = 0, instr = 0, esc = 0;
+        size_t start = i, j = i;
+        for (; j < n; j++) {
+            char c = s[j];
+            if (instr) {
+                if (esc) esc = 0;
+                else if (c == '\\') esc = 1;
+                else if (c == '"') instr = 0;
+                continue;
+            }
+            if (c == '"') { instr = 1; continue; }
+            if (c == '{') depth++;
+            else if (c == '}') { if (!--depth) { j++; break; } }
+        }
+        if (depth) break;   // truncated — drop tail
+        JVal *obj = jparse(s + start, j - start);
+        if (!obj) break;
+        JVal *call = jobj_new();
+        if (nl && !jget(obj, "name")) {
+            // bare name + raw args object -> wrap
+            jobj_set(call, "name", jstrn_new(s + ns, nl));
+            jobj_set(call, "arguments", obj);
+        } else if (jget(obj, "name")) {
+            // already a {name,arguments,...} call object — adopt as-is
+            jfree(call);
+            call = obj; obj = NULL;
+        } else {
+            jfree(obj); jfree(call);
+            i = j;
+            continue;
+        }
+        jarr_push(out, call);   // call owns obj (as arguments or adopted)
+        i = j;
+    }
+    if (!out->len) { jfree(out); return NULL; }
+    return out;
+}
+
 // ---------- tool-call markup cleaner ----------
 // Models sometimes emit function-call XML artifacts inside the payload:
 //   <arg_value>x</arg_value>, <parameter name="k">v</parameter>,
@@ -805,6 +869,15 @@ static int parse_tool_block(const char *raw, size_t n, int single, JVal *outCall
     if (!payload) payload = json_salvage_stray_quote(trim, tl);
     if (!payload) payload = json_salvage_dropped_brace(trim, tl);
     if (!payload) {
+        JVal *bv = json_bare_named_calls(trim, tl);
+        if (bv) {
+            int sgl = single && bv->len == 1;
+            int rc = parse_tool_block_raw(bv, sgl, outCalls, err, errlen);
+            jfree(bv); free(trim);
+            return rc;
+        }
+    }
+    if (!payload) {
         // truncated output: keep complete call objects, drop the tail
         JVal *cv = json_complete_values(trim, tl);
         if (cv) {
@@ -1052,6 +1125,18 @@ static void finish_tool_json(TaggedParser *p, int single, int (*cb)(const Tagged
     char err[256] = "";
     int ok = payload && parse_tool_block_raw(payload, single, calls, err, sizeof err) == 0;
     if (payload) jfree(payload);
+    if (!ok) {
+        // bare Name{args} calls (name jammed against raw JSON object)
+        JVal *bv = json_bare_named_calls(trim, tl);
+        if (bv) {
+            JVal *tmp = jarr_new();
+            int sgl = single && bv->len == 1;
+            if (parse_tool_block_raw(bv, sgl, tmp, err, sizeof err) == 0 && tmp->len) {
+                jfree(calls); calls = tmp; ok = 1;
+            } else jfree(tmp);
+            jfree(bv);
+        }
+    }
     if (!ok) {
         // truncated output: keep complete call objects, drop the tail
         JVal *cv = json_complete_values(trim, tl);
