@@ -1336,6 +1336,17 @@ static void brainwash_norm(JVal *norm, int kc) {
     }
 }
 
+// leaked tool-call markup inside a Write's content arg means the model's
+// stream degenerated and glued subsequent calls into this one argument —
+// the file would be written with garbage tails (bit us on continuity-app)
+static int is_write_tool(const char *n) {
+    return n && !strcasecmp(n, "Write");
+}
+static int args_have_leak(const char *j) {
+    return j && (strstr(j, "file_path=") || strstr(j, "<tool_call>") ||
+                 strstr(j, "Bash command=") || strstr(j, "</think>"));
+}
+
 static int on_tagged(const TaggedEvent *ev, void *ctx) {
     Req *r = ctx;
     if (r->c->dead) return 1;
@@ -1470,6 +1481,20 @@ static int on_tagged(const TaggedEvent *ev, void *ctx) {
         if (canon && *canon) emitName = canon;
         char *unwrapArgs = tool_args_unwrap(r, emitName, emitArgs);
         if (unwrapArgs) emitArgs = unwrapArgs;
+        if (is_write_tool(emitName) && args_have_leak(emitArgs)) {
+            r->toolBad = 1;
+            snprintf(r->toolBadWhy, sizeof r->toolBadWhy,
+                     "Write content contained leaked tool-call markup — emit ONE clean Write with only the file's real content, nothing after it");
+            FILE *df = fopen("/tmp/ctok-toolraw.log", "a");
+            if (df) {
+                fprintf(df, "=== LEAK-REJECT name=%s\nARGS:%.2000s\n",
+                        emitName, emitArgs ? emitArgs : "");
+                fclose(df);
+            }
+            free(unwrapArgs);
+            free(fixedArgs);
+            break;   // suppress — retry loop makes the model re-emit cleanly
+        }
         r->stopTool = 1;
         emit_tool_use_sse(r, NULL, emitName, emitArgs);
         free(unwrapArgs);
