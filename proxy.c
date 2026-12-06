@@ -1014,9 +1014,11 @@ static int on_tagged(const TaggedEvent *ev, void *ctx) {
             r->repN += el;
             r->repBuf[r->repN] = 0;
             if (rep_detect(r->repBuf, r->repN)) {
-                // degenerate echo loop — kill the request outright
+                // degenerate echo loop — kill upstream, show plain-text note
                 r->repDrop = 1; r->repDead = 1;
-                stream_error(r, "api_error", "uh claude kinda went crazy so request aborted");
+                if (!r->blockOpen) { r->blockKind = 0; stream_open_block(r, "{\"type\":\"text\",\"text\":\"\"}"); }
+                emit_delta_text(r, "text_delta", "text", "\n\n[uh claude kinda went crazy so request aborted]");
+                stream_close_block(r);
                 return 1;
             }
             if (r->blockKind == 1) emit_delta_text(r, "thinking_delta", "thinking", ev->text);
@@ -2223,7 +2225,8 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     if (!done) cooldown_note(exhaustMsg, sizeof exhaustMsg);
 
     if (r.repDead) {
-        // repetition kill: error event already emitted mid-stream; close out
+        // repetition kill: note already emitted as text; end the turn cleanly
+        stream_message_stop(&r, "end_turn", NULL, outTok);
     } else if (stream) {
         if (failedMidStream || (!done && r.emitted)) {
             stream_error(&r, "overloaded_error", lastErr[0] ? lastErr : "upstream error");
