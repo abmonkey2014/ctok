@@ -7,6 +7,7 @@
 //   ctok setup               create profile + claude wrapper, offer PATH replace
 //   ctok uninstall           restore original claude, remove wrapper
 //   ctok status              pool + proxy status
+int cmd_mcp(int argc, char **argv);
 #include "json.h"
 #include "tok.h"
 #include "pool.h"
@@ -715,6 +716,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     const char *cmd = argv[1];
+    if (!strcmp(cmd, "mcp")) return cmd_mcp(argc - 1, argv + 1);
     if (!strcmp(cmd, "import")) return cmd_import(argc - 1, argv + 1);
     if (!strcmp(cmd, "add-gemini")) return cmd_add_gemini(argc - 1, argv + 1);
     if (!strcmp(cmd, "add-agy")) return cmd_add_acp("agy", argc - 1, argv + 1);

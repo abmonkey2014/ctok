@@ -3,7 +3,7 @@ CFLAGS = -O2 -Wall -Wextra -std=gnu11 -D_DARWIN_C_SOURCE
 CPPFLAGS = -I/opt/homebrew/include -I.
 LDFLAGS = -L/opt/homebrew/lib -lcurl-impersonate -lpthread
 
-SRCS = main.c json.c tok.c pool.c claude.c gemini.c geminiweb.c acp.c oauth.c chatgpt.c tagged.c proxy.c order.c
+SRCS = main.c json.c tok.c pool.c claude.c gemini.c geminiweb.c acp.c oauth.c chatgpt.c tagged.c proxy.c order.c mcp.c
 OBJS = $(SRCS:.c=.o) order_json.o
 .DEFAULT_GOAL := ctok
 

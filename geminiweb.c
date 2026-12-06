@@ -15,6 +15,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <pthread.h>
 #include <curl-impersonate/curl/curl.h>
 
 #define GW_BASE "https://gemini.google.com"
@@ -810,10 +811,32 @@ static long think_num_for(JVal *acctJson, long mode, int wantThink, const char *
     return 4;
 }
 
+// geminiweb_complete mutates the shared acctJson (bootstrap tokens, reqid
+// seq) and reads it lock-free elsewhere — serialize web calls so concurrent
+// /v1/messages requests can't corrupt the account JSON. One Google session
+// per account anyway; parallel hits on it look bot-like upstream.
+static pthread_mutex_t g_gwmu = PTHREAD_MUTEX_INITIALIZER;
+
+static int geminiweb_complete_locked(JVal *acctJson, const char *modelId, int wantThink,
+                                     const char *thinkLevel, const JVal *anthReq,
+                                     GeminiCB *cb, char *err, size_t errlen,
+                                     long *http_status, long *retryAfterMs);
+
 int geminiweb_complete(JVal *acctJson, const char *modelId, int wantThink,
                        const char *thinkLevel, const JVal *anthReq,
                        GeminiCB *cb, char *err, size_t errlen,
                        long *http_status, long *retryAfterMs) {
+    pthread_mutex_lock(&g_gwmu);
+    int rc = geminiweb_complete_locked(acctJson, modelId, wantThink, thinkLevel,
+                                       anthReq, cb, err, errlen, http_status, retryAfterMs);
+    pthread_mutex_unlock(&g_gwmu);
+    return rc;
+}
+
+static int geminiweb_complete_locked(JVal *acctJson, const char *modelId, int wantThink,
+                                     const char *thinkLevel, const JVal *anthReq,
+                                     GeminiCB *cb, char *err, size_t errlen,
+                                     long *http_status, long *retryAfterMs) {
     if (http_status) *http_status = 0;
     if (retryAfterMs) *retryAfterMs = 0;
     if (gw_bootstrap(acctJson, err, errlen)) return -1;

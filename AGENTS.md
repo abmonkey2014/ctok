@@ -56,6 +56,7 @@ Requires curl-impersonate: `brew install curl-impersonate` (headers in
 | `ctok setup` | Install claude wrapper + profile; offers to replace `claude` on PATH |
 | `ctok uninstall` | Restore real `claude` binary, remove wrapper |
 | `ctok status` | Pool + proxy health |
+| `ctok mcp [--port N]` | MCP stdio server. Exposes `subagent_inf` tool — forwards prompts through the proxy's `gemini-web:` route (raw text mode), effectively unlimited requests. tools/call runs on threads so parallel calls work; gemini-web upstream calls are mutex-serialized per process (single Google session). |
 
 ## Architecture
 
