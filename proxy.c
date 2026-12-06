@@ -884,6 +884,12 @@ static int on_tagged(const TaggedEvent *ev, void *ctx) {
             if (!fixedArgs) {
                 r->toolBad = 1;
                 snprintf(r->toolBadWhy, sizeof r->toolBadWhy, "%s", why);
+                FILE *df = fopen("/tmp/ctok-toolraw.log", "a");
+                if (df) {
+                    fprintf(df, "=== VALIDATE-FAIL name=%s why=%s\nARGS:%s\n",
+                            ev->name ? ev->name : "?", why, ev->argsJson ? ev->argsJson : "");
+                    fclose(df);
+                }
                 break;   // suppress — never send an invalid tool_use to the client
             }
         }
@@ -2124,6 +2130,12 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                                 if (!r.toolBadWhy[0])
                                     snprintf(r.toolBadWhy, sizeof r.toolBadWhy, "%s", why);
                                 r.toolBad = 1;
+                                FILE *df = fopen("/tmp/ctok-toolraw.log", "a");
+                                if (df) {
+                                    fprintf(df, "=== VALIDATE-FAIL name=%s why=%s\nARGS:%s\n",
+                                            cn0 ? cn0 : "?", why, aj ? aj : "");
+                                    fclose(df);
+                                }
                                 free(aj);
                                 continue;   // suppress invalid call — never leak it
                             }
