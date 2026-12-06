@@ -1316,9 +1316,12 @@ static void brainwash_norm(JVal *norm, int kc) {
     }
     // pass 3: strip stale <summary> blocks + fuzzy pass — near-duplicate
     // sentences (mutated repeats exact matching misses) get dropped from
-    // EVERY message; the whole memory is scrubbed
+    // text messages only. "tool" results are data (file dumps, logs, JSON)
+    // — legitimately repetitive — and must pass through verbatim.
     for (size_t i = 0; i < norm->len; i++) {
         JVal *m = norm->items[i];
+        const char *role = jstr(jget(m, "role"));
+        if (role && !strcmp(role, "tool")) continue;
         const JVal *ct = jget(m, "content");
         if (!ct || ct->t != J_STR || !ct->str) continue;
         int hassum = strstr(ct->str, "<summary>") != NULL;
