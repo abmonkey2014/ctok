@@ -844,8 +844,7 @@ static char *scrub_coauthor(const char *s) {
 
 // Remove every occurrence of the see-thinking magic tokens from a string,
 // dropping lines left empty. Returns malloc'd string.
-static char *strip_see_magic(const char *s) {
-    static const char *toks[] = { "see-thinking=1", "see_thinking=1", "see-thinking=true", "seethinking=1" };
+static char *strip_magic(const char *s, const char *const *toks, size_t nt) {
     SB out; sb_init(&out);
     const char *p = s;
     int needNl = 0;
@@ -853,7 +852,7 @@ static char *strip_see_magic(const char *s) {
         const char *e = strchr(p, '\n');
         size_t ln = e ? (size_t)(e - p) : strlen(p);
         char *line = strndup(p, ln);
-        for (size_t t = 0; t < sizeof toks / sizeof toks[0]; t++) {
+        for (size_t t = 0; t < nt; t++) {
             char *q;
             size_t tl = strlen(toks[t]);
             while ((q = strstr(line, toks[t])))
@@ -986,6 +985,18 @@ static int chat_kill_peek(unsigned long long key) {
     return r;
 }
 
+static void chat_kill_reset(unsigned long long key) {
+    if (!key) return;
+    pthread_mutex_lock(&g_ckmu);
+    size_t h = (size_t)key & (CK_SLOTS - 1);
+    for (int i = 0; i < CK_SLOTS; i++) {
+        size_t s = (h + i) & (CK_SLOTS - 1);
+        if (g_ck[s].k == key) { g_ck[s].n = 0; break; }
+        if (!g_ck[s].k) break;
+    }
+    pthread_mutex_unlock(&g_ckmu);
+}
+
 static unsigned long long fnv1a(const char *s, size_t n, unsigned long long h) {
     for (size_t i = 0; i < n; i++) { h ^= (unsigned char)s[i]; h *= 1099511628211ULL; }
     return h;
@@ -1038,6 +1049,200 @@ static int rep_scan(const char *buf, size_t n) {
     return hit;
 }
 
+// ---- fuzzy near-duplicate sentence removal ----
+// Looping models don't repeat byte-exact — they mutate words each pass
+// ("aaronbroughton" -> "aonbroughton"). Exact repeat detection misses those.
+// Instead: split content into sentence-ish segments, fingerprint each by its
+// sorted set of word hashes, and drop the 3rd+ member of any cluster whose
+// word sets are >=60% identical. First two occurrences always survive.
+
+typedef struct { unsigned long long *w; int nw; int kept; } FProto;
+typedef struct { unsigned long long sig; int *mem; int nm, capm; } FBucket;
+typedef struct {
+    FProto *protos; int nprotos, capprotos;
+    FBucket *buckets; int nbuckets, capbuckets;
+    int *bmap; size_t mapcap;   // sig -> bucket index, open addressing, -1 empty
+} FSet;
+
+static int fset_bucket(FSet *f, unsigned long long sig, int create) {
+    if (!f->mapcap) return -1;
+    size_t mask = f->mapcap - 1;
+    size_t s = (size_t)(sig * 0x9E3779B97F4A7C15ULL >> 32) & mask;
+    while (f->bmap[s] >= 0) {
+        int bi = f->bmap[s];
+        if (f->buckets[bi].sig == sig) return bi;
+        s = (s + 1) & mask;
+    }
+    if (!create) return -1;
+    if ((f->nbuckets + 1) * 2 > (int)f->mapcap) {
+        // grow map
+        size_t nc = f->mapcap * 2;
+        int *nm = malloc(nc * sizeof *nm);
+        for (size_t i = 0; i < nc; i++) nm[i] = -1;
+        for (int i = 0; i < f->nbuckets; i++) {
+            size_t h = (size_t)(f->buckets[i].sig * 0x9E3779B97F4A7C15ULL >> 32) & (nc - 1);
+            while (nm[h] >= 0) h = (h + 1) & (nc - 1);
+            nm[h] = i;
+        }
+        free(f->bmap); f->bmap = nm; f->mapcap = nc;
+        mask = nc - 1;
+        s = (size_t)(sig * 0x9E3779B97F4A7C15ULL >> 32) & mask;
+        while (f->bmap[s] >= 0) s = (s + 1) & mask;
+    }
+    if (f->nbuckets == f->capbuckets) {
+        f->capbuckets = f->capbuckets ? f->capbuckets * 2 : 64;
+        f->buckets = realloc(f->buckets, f->capbuckets * sizeof *f->buckets);
+    }
+    int bi = f->nbuckets++;
+    f->buckets[bi].sig = sig; f->buckets[bi].mem = NULL;
+    f->buckets[bi].nm = f->buckets[bi].capm = 0;
+    f->bmap[s] = bi;
+    return bi;
+}
+
+static int fset_init(FSet *f, int hint) {
+    memset(f, 0, sizeof *f);
+    f->mapcap = 1024;
+    while (f->mapcap < (size_t)hint * 4) f->mapcap *= 2;
+    f->bmap = malloc(f->mapcap * sizeof *f->bmap);
+    for (size_t i = 0; i < f->mapcap; i++) f->bmap[i] = -1;
+    return 0;
+}
+
+static void fset_free(FSet *f) {
+    for (int i = 0; i < f->nprotos; i++) free(f->protos[i].w);
+    free(f->protos);
+    for (int i = 0; i < f->nbuckets; i++) free(f->buckets[i].mem);
+    free(f->buckets); free(f->bmap);
+}
+
+static int wh_cmp(const void *a, const void *b) {
+    unsigned long long x = *(const unsigned long long *)a, y = *(const unsigned long long *)b;
+    return x < y ? -1 : x > y;
+}
+
+// word-set similarity: |A intersect B| / min(|A|,|B|) on sorted unique hashes
+static int wh_sim(const unsigned long long *a, int na, const unsigned long long *b, int nb) {
+    int i = 0, j = 0, inter = 0;
+    while (i < na && j < nb) {
+        if (a[i] == b[j]) { inter++; i++; j++; }
+        else if (a[i] < b[j]) i++; else j++;
+    }
+    int m = na < nb ? na : nb;
+    return m > 0 && inter * 5 >= m * 3;   // >=60%
+}
+
+// extract sorted-unique word hashes + signature for segment [a,b).
+// returns nw (>0) or -1 if segment too small to bother deduping.
+static int seg_words(const char *s, size_t a, size_t b,
+                     unsigned long long **outw, unsigned long long *outsig) {
+    size_t cap = (b - a) / 2 + 8, nw = 0;
+    unsigned long long *tmp = malloc(cap * sizeof *tmp);
+    int alnum = 0;
+    size_t i = a;
+    while (i < b) {
+        unsigned char c = (unsigned char)s[i];
+        if (isalnum(c)) {
+            unsigned long long h = 1469598103934665603ULL;
+            while (i < b && isalnum((unsigned char)s[i])) {
+                h ^= (unsigned long long)tolower((unsigned char)s[i]);
+                h *= 1099511628211ULL;
+                alnum++; i++;
+            }
+            if (nw == cap) { cap *= 2; tmp = realloc(tmp, cap * sizeof *tmp); }
+            tmp[nw++] = h;
+        } else i++;
+    }
+    if (alnum < 30 || nw < 4) { free(tmp); return -1; }
+    qsort(tmp, nw, sizeof *tmp, wh_cmp);
+    size_t u = 0;
+    for (size_t k = 0; k < nw; k++)
+        if (!u || tmp[k] != tmp[u-1]) tmp[u++] = tmp[k];
+    *outw = tmp; *outsig = tmp[0];
+    return (int)u;
+}
+
+// drop 3rd+ near-duplicate sentences; returns malloc'd string
+static char *fuzzy_dedupe(const char *s) {
+    size_t n = strlen(s);
+    if (n < 200) return strdup(s);
+    // pass 1: cut points — after '\n', and after [.!?] followed by space/EOS
+    size_t *cuts = malloc((n / 8 + 16) * sizeof *cuts);
+    size_t nc = 0, capc = n / 8 + 16;
+    for (size_t i = 0; i < n; i++) {
+        int cut = 0;
+        if (s[i] == '\n') cut = 1;
+        else if ((s[i] == '.' || s[i] == '!' || s[i] == '?') &&
+                 (i + 1 >= n || s[i+1] == ' ' || s[i+1] == '\t' ||
+                  s[i+1] == '\n' || s[i+1] == '\r')) cut = 1;
+        if (cut) {
+            if (nc == capc) { capc *= 2; cuts = realloc(cuts, capc * sizeof *cuts); }
+            cuts[nc++] = i + 1;
+        }
+    }
+    if (!nc) { free(cuts); return strdup(s); }
+    // pass 2: segment spans
+    size_t ns = nc;
+    size_t *ss = malloc(ns * sizeof *ss), *se = malloc(ns * sizeof *se);
+    size_t prev = 0;
+    for (size_t i = 0; i < nc; i++) { ss[i] = prev; se[i] = cuts[i]; prev = cuts[i]; }
+    free(cuts);
+    // pass 3: cluster eligible segments
+    FSet f; fset_init(&f, (int)ns);
+    int *sproto = malloc(ns * sizeof *sproto);
+    for (size_t i = 0; i < ns; i++) {
+        sproto[i] = -1;
+        unsigned long long *w = NULL, sig = 0;
+        int nw = seg_words(s, ss[i], se[i], &w, &sig);
+        if (nw < 0) continue;
+        int bi = fset_bucket(&f, sig, 1);
+        FBucket *b = &f.buckets[bi];
+        int match = -1;
+        for (int k = 0; k < b->nm; k++) {
+            FProto *p = &f.protos[b->mem[k]];
+            if (wh_sim(p->w, p->nw, w, nw)) { match = b->mem[k]; break; }
+        }
+        if (match < 0) {
+            if (f.nprotos == f.capprotos) {
+                f.capprotos = f.capprotos ? f.capprotos * 2 : 256;
+                f.protos = realloc(f.protos, f.capprotos * sizeof *f.protos);
+            }
+            match = f.nprotos++;
+            f.protos[match].w = w; f.protos[match].nw = nw; f.protos[match].kept = 0;
+            if (b->nm == b->capm) {
+                b->capm = b->capm ? b->capm * 2 : 4;
+                b->mem = realloc(b->mem, b->capm * sizeof *b->mem);
+            }
+            b->mem[b->nm++] = match;
+        } else free(w);
+        sproto[i] = match;
+    }
+    // pass 4: emit, keeping first 2 members of each proto cluster
+    SB out; sb_init(&out);
+    for (size_t i = 0; i < ns; i++) {
+        int pi = sproto[i];
+        if (pi >= 0) {
+            FProto *p = &f.protos[pi];
+            if (p->kept >= 2) continue;
+            p->kept++;
+        }
+        sb_putn(&out, s + ss[i], se[i] - ss[i]);
+    }
+    free(sproto); free(ss); free(se); fset_free(&f);
+    // collapse runs of blank lines left by dropped segments
+    char *r = sb_steal(&out);
+    SB cl; sb_init(&cl);
+    int nl = 0;
+    for (char *p = r; *p; p++) {
+        if (*p == '\n') { if (++nl <= 2) sb_ch(&cl, '\n'); }
+        else { nl = 0; sb_ch(&cl, *p); }
+    }
+    free(r);
+    r = sb_steal(&cl);
+    if (!*r) { free(r); r = strdup(s); }
+    return r;
+}
+
 // Brainwash: once a chat has been repetition-killed, its history still
 // carries the looped assistant text and the model just imitates its own
 // spiral. Swap poisoned assistant messages for a note saying the work was
@@ -1071,6 +1276,18 @@ static void brainwash_norm(JVal *norm, int kc) {
             bad = rep_scan(ct->str, strlen(ct->str));
         if (!bad) continue;
         jobj_set(m, "content", jstr_new(BRAINWASH_MSG));
+    }
+    // fuzzy pass: strip near-duplicate sentences (mutated repeats exact
+    // matching misses) from EVERY message — the whole memory gets scrubbed
+    for (size_t i = 0; i < norm->len; i++) {
+        JVal *m = norm->items[i];
+        const JVal *ct = jget(m, "content");
+        if (!ct || ct->t != J_STR || !ct->str || strlen(ct->str) < 200) continue;
+        char *dd = fuzzy_dedupe(ct->str);
+        if (dd && strcmp(dd, ct->str)) {
+            jobj_set(m, "content", jstr_new(dd));
+        }
+        free(dd);
     }
 }
 
@@ -2022,10 +2239,12 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     // see-thinking magic: user typed see-thinking=1 (or variants) — strip it
     // from the prompt so upstream never sees it, and flag thinking to be
     // emitted as visible marked-up text instead of hidden thinking blocks.
-    int seeThink = 0;
+    int seeThink = 0, freshChat = 0;
     {
         static const char *mtoks[] = { "see-thinking=1", "see_thinking=1",
                                        "see-thinking=true", "seethinking=1" };
+        static const char *ftoks[] = { "brainwash=1", "fresh=1",
+                                       "freshstart=1", "newchat=1" };
         for (size_t i = 0; i < norm->len; i++) {
             JVal *m = norm->items[i];
             const JVal *ct = jget(m, "content");
@@ -2033,9 +2252,19 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             int hit = 0;
             for (size_t t = 0; t < sizeof mtoks / sizeof mtoks[0]; t++)
                 if (strstr(ct->str, mtoks[t])) { hit = 1; break; }
-            if (!hit) continue;
-            seeThink = 1;
-            char *clean = strip_see_magic(ct->str);
+            if (hit) {
+                seeThink = 1;
+                char *clean = strip_magic(ct->str, mtoks, sizeof mtoks / sizeof mtoks[0]);
+                jobj_set(m, "content", jstr_new(clean));
+                free(clean);
+                ct = jget(m, "content");
+                if (!ct || ct->t != J_STR || !ct->str) continue;
+            }
+            int fhit = 0;
+            for (size_t t = 0; t < sizeof ftoks / sizeof ftoks[0]; t++)
+                if (strstr(ct->str, ftoks[t])) { fhit = 1; freshChat = 1; break; }
+            if (!fhit) continue;
+            char *clean = strip_magic(ct->str, ftoks, sizeof ftoks / sizeof ftoks[0]);
             jobj_set(m, "content", jstr_new(clean));
             free(clean);
         }
@@ -2058,9 +2287,11 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     const char *uid = md ? jstr(jget(md, "user_id")) : NULL;
     if (uid) ckey = fnv1a(uid, strlen(uid), ckey);
 
-    // brainwash looped history on chats that already ate a repetition kill
-    int kc0 = chat_kill_peek(ckey);
+    // brainwash looped history on chats that already ate a repetition kill;
+    // brainwash=1/fresh=1 tokens force it and reset the kill counter
+    int kc0 = freshChat ? 4 : chat_kill_peek(ckey);
     if (kc0 > 0) brainwash_norm(norm, kc0);
+    if (freshChat) chat_kill_reset(ckey);
 
     char *sysRaw = flatten_system(jget(req, "system"));
     char *sys = sanitize_system(sysRaw);
