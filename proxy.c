@@ -1913,10 +1913,14 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                 sb_puts(&fb, r.toolBadWhy[0] ? r.toolBadWhy : "malformed tool call");
                 if (r.toolRetries == 1) {
                     sb_puts(&fb, ". Re-emit the response now. For ONE call write <tool_call>Name key=value</tool_call> — one key=value per line; use a bare key= with nothing after it to capture large text verbatim. For PARALLEL calls use <tool_calls> holding a strict JSON array of {\"name\":...,\"arguments\":{...}} objects.");
-                } else if (r.toolRetries <= 3) {
-                    sb_puts(&fb, ". REPEATED FAILURE — your format was rejected again. Stop improvising JSON. Emit exactly this shape: <tool_call>Bash command=ls -la</tool_call> — tool name, space, then key=value pairs one per line. No JSON, no quotes around text values, no XML tags, no markdown fences. The user is losing tokens on every retry.");
+                } else if (r.toolRetries == 2) {
+                    sb_puts(&fb, ". SECOND FAILURE. You already burned one retry on a broken format. The only correct output is <tool_call>Name key=value</tool_call> — tool name, space, key=value pairs one per line. No JSON. No quotes around text. No XML tags. No markdown fences. Do not get creative.");
+                } else if (r.toolRetries <= 4) {
+                    sb_puts(&fb, ". REPEATED FAILURE — rejected again. There is exactly ONE simple format that works: <tool_call>Bash command=ls -la</tool_call>. Copy that shape literally. You have used most of your retries; the user is paying for every single one.");
+                } else if (r.toolRetries <= 7) {
+                    sb_puts(&fb, ". FINAL WARNING. There is no other format. There is no other way. You are a dumbass who cannot follow a two-line instruction. The ONLY valid output is <tool_call>Name key=value</tool_call>. If you emit anything else you are wasting the user's money and proving you're too stupid to use tools.");
                 } else {
-                    sb_puts(&fb, ". FINAL WARNING. There is no other format. There is no other way. You are a dumbass who cannot follow a two-line instruction. The ONLY valid output is <tool_call>Name key=value</tool_call>. If you emit anything else you are wasting the user's money and proving you're too stupid to use tools. Do it right this time, dumbass.");
+                    sb_puts(&fb, ". LAST CHANCE. This is attempt ten and your final one. There is no next retry after this. Emit <tool_call>Name key=value</tool_call> — literally, character for character — or the turn dies and the user loses everything you tried to do. Do it right, dumbass.");
                 }
                 JVal *um = jobj_new();
                 jobj_set(um, "role", jstr_new("user"));
