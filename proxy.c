@@ -65,9 +65,8 @@ static void sb_free(SB *s) { free(s->b); s->b = NULL; s->n = s->cap = 0; }
 
 // subagent/delegation tools are refused: emit text instead of tool_use
 static int is_agent_tool(const char *n) {
-    // case-insensitive: tool_decl canonicalizes "task" -> "Task", so an exact
-    // match here would let lowercase variants leak through as real subagents
-    return n && (!strcasecmp(n, "Task") || !strcasecmp(n, "Agent"));
+    (void)n;
+    return 0;   // subagents allowed — re-block by restoring the strcasecmp checks
 }
 #define AGENT_REFUSAL "can't use sub-agents dumbass"
 
