@@ -1900,7 +1900,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             // attempt and send the reason back to the model, then retry
             // upstream with the feedback appended. Safe mid-stream too —
             // the retry's thinking is suppressed so nothing duplicates.
-            if (r.toolBad && r.toolRetries < 10 && now_ms() < deadline) {
+            if (r.toolBad && now_ms() < deadline) {
                 r.toolRetries++;
                 if (r.stream) stream_close_block(&r);   // close any dangling block
                 char *seg = strndup(r.raw.b ? r.raw.b + rawBefore : "", r.raw.n - rawBefore);
@@ -1917,10 +1917,11 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                     sb_puts(&fb, ". SECOND FAILURE. You already burned one retry on a broken format. The only correct output is <tool_call>Name key=value</tool_call> — tool name, space, key=value pairs one per line. No JSON. No quotes around text. No XML tags. No markdown fences. Do not get creative.");
                 } else if (r.toolRetries <= 4) {
                     sb_puts(&fb, ". REPEATED FAILURE — rejected again. There is exactly ONE simple format that works: <tool_call>Bash command=ls -la</tool_call>. Copy that shape literally. You have used most of your retries; the user is paying for every single one.");
-                } else if (r.toolRetries <= 7) {
-                    sb_puts(&fb, ". FINAL WARNING. There is no other format. There is no other way. You are a dumbass who cannot follow a two-line instruction. The ONLY valid output is <tool_call>Name key=value</tool_call>. If you emit anything else you are wasting the user's money and proving you're too stupid to use tools.");
                 } else {
-                    sb_puts(&fb, ". LAST CHANCE. This is attempt ten and your final one. There is no next retry after this. Emit <tool_call>Name key=value</tool_call> — literally, character for character — or the turn dies and the user loses everything you tried to do. Do it right, dumbass.");
+                    sb_puts(&fb, ". FINAL WARNING — attempt ");
+                    char nb[16]; snprintf(nb, sizeof nb, "%d", r.toolRetries + 1);
+                    sb_puts(&fb, nb);
+                    sb_puts(&fb, " and there is no other format. There is no other way. You are a dumbass who cannot follow a two-line instruction. The ONLY valid output is <tool_call>Name key=value</tool_call>. If you emit anything else you are wasting the user's money and proving you're too stupid to use tools. I will keep rejecting you forever until you get it right.");
                 }
                 JVal *um = jobj_new();
                 jobj_set(um, "role", jstr_new("user"));
@@ -1934,7 +1935,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                 free(np);
                 free(promptText);
                 promptText = sb_steal(&nb);
-                fprintf(stderr, "[ctok] tool call rejected (%s); retrying with feedback (%d/10)\n",
+                fprintf(stderr, "[ctok] tool call rejected (%s); retrying with feedback (%d)\n",
                         r.toolBadWhy[0] ? r.toolBadWhy : "?", r.toolRetries);
                 // drop the failed attempt's buffered output
                 r.raw.n = rawBefore;
