@@ -610,6 +610,64 @@ static char *tool_args_fix(Req *r, const char *name, const char *argsJson) {
     JVal *args = jparse(argsJson, strlen(argsJson));
     if (!args || args->t != J_OBJ) { jfree(args); return NULL; }
     int changed = 0;
+    // agent-args rebuild (Task/Agent): models emit prose-style calls where
+    // unquoted multi-word values shred into alternating key/value pairs —
+    // {"type":"general-purpose","description":"List","home":"directory",
+    //  "prompt":"Use","the":"Bash",...}. Reassemble sections in order.
+    if (!strcasecmp(name, "Task") || !strcasecmp(name, "Agent")) {
+        int iT = -1, iD = -1, iP = -1;
+        for (size_t k = 0; k < args->klen; k++) {
+            const char *s = args->keys[k];
+            if (iP < 0 && !strcmp(s, "prompt")) iP = (int)k;
+            else if (iD < 0 && !strcmp(s, "description")) iD = (int)k;
+            else if (iT < 0 && (!strcmp(s, "subagent_type") || !strcmp(s, "type"))) iT = (int)k;
+        }
+        if (iP >= 0 && args->klen >= 6) {
+            int b[3], nb = 0;
+            if (iT >= 0) b[nb++] = iT;
+            if (iD >= 0) b[nb++] = iD;
+            if (iP >= 0) b[nb++] = iP;
+            for (int x = 1; x < nb; x++) {
+                int v = b[x], y = x - 1;
+                while (y >= 0 && b[y] > v) { b[y+1] = b[y]; y--; }
+                b[y+1] = v;
+            }
+            char *tType = NULL, *tDesc = NULL, *tPrompt = NULL;
+            for (int x = 0; x < nb; x++) {
+                int s = b[x], e = (x + 1 < nb) ? b[x+1] : (int)args->klen;
+                SB sb; sb_init(&sb);
+                const char *v0 = jstr(args->vals[s]);
+                if (v0) sb_puts(&sb, v0);
+                for (int k = s + 1; k < e; k++) {
+                    char *vd = NULL;
+                    const char *vv = jstr(args->vals[k]);
+                    if (!vv) { vd = jdump(args->vals[k]); vv = vd; }
+                    sb_ch(&sb, ' ');
+                    if (args->keys[k]) sb_puts(&sb, args->keys[k]);
+                    sb_ch(&sb, ' ');
+                    if (vv) sb_puts(&sb, vv);
+                    free(vd);
+                }
+                char *txt = sb_steal(&sb);
+                char *ts = txt; while (*ts == ' ') ts++;
+                size_t tl2 = strlen(ts);
+                while (tl2 && ts[tl2-1] == ' ') ts[--tl2] = 0;
+                const char *kn = args->keys[s];
+                if (!strcmp(kn, "prompt")) tPrompt = strdup(ts);
+                else if (!strcmp(kn, "description")) tDesc = strdup(ts);
+                else tType = strdup(ts);
+                free(txt);
+            }
+            JVal *na = jobj_new();
+            jobj_set(na, "subagent_type", jstr_new(tType && *tType ? tType : "general-purpose"));
+            jobj_set(na, "description", jstr_new(tDesc && *tDesc ? tDesc : (tPrompt && *tPrompt ? tPrompt : "subagent")));
+            jobj_set(na, "prompt", jstr_new(tPrompt && *tPrompt ? tPrompt : ""));
+            free(tType); free(tDesc); free(tPrompt);
+            jfree(args); args = na;
+            changed = 1;
+            goto fix_done;
+        }
+    }
     for (size_t i = 0; i < required->len; i++) {
         const char *pn = jstr(jarr_at(required, i));
         if (!pn || jget(args, pn)) continue;
@@ -710,9 +768,35 @@ static char *tool_args_fix(Req *r, const char *name, const char *argsJson) {
             break;
         }
     }
+fix_done:;
     char *out = changed ? jdump(args) : NULL;
     jfree(args);
     return out;
+}
+
+// Guess the declared tool from arg-key overlap when the model mangled the
+// tool name itself (e.g. "to use Agent ..." -> name "to"). Returns the
+// declared name or NULL when nothing scores.
+static const char *guess_tool_name(Req *r, const char *argsJson) {
+    const JVal *tools = r->req ? jget(r->req, "tools") : NULL;
+    if (!tools || tools->t != J_ARR || !argsJson) return NULL;
+    JVal *args = jparse(argsJson, strlen(argsJson));
+    if (!args || args->t != J_OBJ) { jfree(args); return NULL; }
+    const char *best = NULL; int bs = 0;
+    for (size_t i = 0; i < tools->len; i++) {
+        const JVal *props = jget(jget(tools->items[i], "input_schema"), "properties");
+        if (!props || props->t != J_OBJ) continue;
+        int sc = 0;
+        for (size_t k = 0; k < args->klen; k++)
+            if (jget(props, args->keys[k])) sc++;
+        if (jget(args, "prompt") && jget(props, "prompt")) sc += 3;
+        if (sc > bs) {
+            bs = sc;
+            best = jstr(jget(tools->items[i], "name"));
+        }
+    }
+    jfree(args);
+    return bs >= 2 ? best : NULL;
 }
 
 static JVal *jclone(const JVal *v);
@@ -914,19 +998,35 @@ static int on_tagged(const TaggedEvent *ev, void *ctx) {
         char *fixedArgs = NULL;
         if (tool_call_check(r, ev->name, ev->argsJson, &canon, why, sizeof why)) {
             // try repairing mistyped/missing params before rejecting
-            fixedArgs = tool_args_fix(r, canon && *canon ? canon : ev->name, ev->argsJson);
+            const char *fixName = canon && *canon ? canon : ev->name;
+            int guessed = 0;
+            if (!strncmp(why, "unknown tool", 12)) {
+                const char *gn = guess_tool_name(r, ev->argsJson);
+                if (gn) { fixName = gn; guessed = 1; }
+            }
+            fixedArgs = tool_args_fix(r, fixName, ev->argsJson);
             if (fixedArgs) {
                 // re-validate the repaired args before emitting
                 char why2[400]; const char *c2 = NULL;
-                if (!tool_call_check(r, canon && *canon ? canon : ev->name, fixedArgs, &c2, why2, sizeof why2)) {
+                if (!tool_call_check(r, fixName, fixedArgs, &c2, why2, sizeof why2)) {
                     emitArgs = fixedArgs;
-                    if (c2 && *c2) emitName = c2;
+                    emitName = c2 && *c2 ? c2 : fixName;
+                    canon = c2;
                     fprintf(stderr, "[ctok] auto-repaired %s args: %s\n", emitName, why);
                 } else {
                     free(fixedArgs); fixedArgs = NULL;
                 }
             }
-            if (!fixedArgs) {
+            int guessedOk = 0;
+            if (!fixedArgs && guessed) {
+                // args may already be valid for the guessed tool as-is
+                char why3[400]; const char *c3 = NULL;
+                if (!tool_call_check(r, fixName, ev->argsJson, &c3, why3, sizeof why3)) {
+                    canon = c3; emitName = c3 && *c3 ? c3 : fixName;
+                    guessedOk = 1;
+                }
+            }
+            if (!fixedArgs && !guessedOk) {
                 r->toolBad = 1;
                 snprintf(r->toolBadWhy, sizeof r->toolBadWhy, "%s", why);
                 FILE *df = fopen("/tmp/ctok-toolraw.log", "a");
