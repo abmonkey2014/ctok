@@ -667,6 +667,64 @@ static char *tool_args_fix(Req *r, const char *name, const char *argsJson) {
     return out;
 }
 
+static JVal *jclone(const JVal *v);
+
+// Unwrap double-encoded args: models sometimes emit
+//   {"command":"{\"command\":\"cd x && make\"}"}
+// i.e. a string param whose value is itself a JSON object. If the inner
+// object has the same key, or all of its keys are declared properties,
+// merge/unwrap it into the real arguments. Returns malloc'd JSON or NULL.
+static char *tool_args_unwrap(Req *r, const char *name, const char *argsJson) {
+    const char *canon = NULL;
+    const JVal *decl = tool_decl(r, name, &canon);
+    if (!decl || !argsJson) return NULL;
+    const JVal *schema = jget(decl, "input_schema");
+    const JVal *props = schema ? jget(schema, "properties") : NULL;
+    if (!props || props->t != J_OBJ) return NULL;
+    JVal *args = jparse(argsJson, strlen(argsJson));
+    if (!args || args->t != J_OBJ) { jfree(args); return NULL; }
+    int changed = 0;
+    // snapshot keys — we may add/remove during iteration
+    size_t nk = args->klen;
+    char **keys = malloc(nk * sizeof *keys);
+    for (size_t i = 0; i < nk; i++) keys[i] = args->keys[i];
+    for (size_t i = 0; i < nk; i++) {
+        const char *k = keys[i];
+        JVal *v = jget_mut(args, k);
+        if (!v || v->t != J_STR || !v->str || !*v->str) continue;
+        JVal *inner = jparse(v->str, strlen(v->str));
+        if (!inner || inner->t != J_OBJ) { jfree(inner); continue; }
+        const JVal *same = jget(inner, k);
+        if (same) {
+            // {"command":"{\"command\":\"cd x\"}"} -> command="cd x"
+            JVal *cp = jclone(same);
+            jfree(v); v = cp;
+            // replace in vals array
+            for (size_t j = 0; j < args->klen; j++)
+                if (args->keys[j] == k || !strcmp(args->keys[j], k)) { args->vals[j] = v; break; }
+            changed = 1;
+        } else {
+            // inner object whose keys are all declared props -> merge in
+            int allProps = inner->klen > 0;
+            for (size_t j = 0; j < inner->klen && allProps; j++)
+                if (!jget(props, inner->keys[j])) allProps = 0;
+            if (allProps) {
+                for (size_t j = 0; j < inner->klen; j++) {
+                    if (jget(args, inner->keys[j])) continue;
+                    JVal *cp = jclone(inner->vals[j]);
+                    jobj_set(args, inner->keys[j], cp);
+                }
+                changed = 1;
+            }
+        }
+        jfree(inner);
+    }
+    free(keys);
+    char *out = changed ? jdump(args) : NULL;
+    jfree(args);
+    return out;
+}
+
 static int on_tagged(const TaggedEvent *ev, void *ctx) {
     Req *r = ctx;
     if (r->c->dead) return 1;
@@ -739,8 +797,11 @@ static int on_tagged(const TaggedEvent *ev, void *ctx) {
             }
         }
         if (canon && *canon) emitName = canon;
+        char *unwrapArgs = tool_args_unwrap(r, emitName, emitArgs);
+        if (unwrapArgs) emitArgs = unwrapArgs;
         r->stopTool = 1;
         emit_tool_use_sse(r, NULL, emitName, emitArgs);
+        free(unwrapArgs);
         free(fixedArgs);
         break;
     }
@@ -1908,6 +1969,8 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                             }
                         }
                         keptCalls++;
+                        char *un = tool_args_unwrap(&r, canon && *canon ? canon : cn0, aj);
+                        if (un) { free(aj); aj = un; }
                         JVal *cp = jparse(aj, strlen(aj)); free(aj);
                         JVal *b = jobj_new();
                         jobj_set(b, "type", jstr_new("tool_use"));
