@@ -146,6 +146,7 @@ typedef struct {
     int seeThinkBlk;        // currently inside a thinking-as-text block
     int repDrop;            // repetition loop detected — drop remaining deltas
     int repDead;            // repetition kill: error emitted, abort request
+    unsigned long long chatKey; // stable per-conversation key for kill counting
     size_t repN;            // bytes in repBuf sliding window
     char repBuf[4100];      // last ~4KB of emitted text for loop detection
     char servedModel[160];  // real upstream model id that served the request
@@ -951,6 +952,31 @@ static void rep_pow_init(void) {
     repPowInit = 1;
 }
 
+// per-chat repetition-kill counter: same conversation keeps looping ->
+// escalate the note, then go silent. Keyed by first-message hash + session.
+#define CK_SLOTS 128
+static struct { unsigned long long k; int n; } g_ck[CK_SLOTS];
+static pthread_mutex_t g_ckmu = PTHREAD_MUTEX_INITIALIZER;
+
+static int chat_kill_count(unsigned long long key) {
+    if (!key) return 1;
+    pthread_mutex_lock(&g_ckmu);
+    size_t h = (size_t)key & (CK_SLOTS - 1);
+    for (int i = 0; i < CK_SLOTS; i++) {
+        size_t s = (h + i) & (CK_SLOTS - 1);
+        if (g_ck[s].k == key) { int r = ++g_ck[s].n; pthread_mutex_unlock(&g_ckmu); return r; }
+        if (!g_ck[s].k) { g_ck[s].k = key; g_ck[s].n = 1; pthread_mutex_unlock(&g_ckmu); return 1; }
+    }
+    g_ck[h].k = key; g_ck[h].n = 1;   // table full: evict probe slot
+    pthread_mutex_unlock(&g_ckmu);
+    return 1;
+}
+
+static unsigned long long fnv1a(const char *s, size_t n, unsigned long long h) {
+    for (size_t i = 0; i < n; i++) { h ^= (unsigned char)s[i]; h *= 1099511628211ULL; }
+    return h;
+}
+
 static int rep_detect(const char *buf, size_t n) {
     if (n < 1200) return 0;
     rep_pow_init();
@@ -1014,11 +1040,17 @@ static int on_tagged(const TaggedEvent *ev, void *ctx) {
             r->repN += el;
             r->repBuf[r->repN] = 0;
             if (rep_detect(r->repBuf, r->repN)) {
-                // degenerate echo loop — kill upstream, show plain-text note
+                // degenerate echo loop — kill upstream, escalating note
                 r->repDrop = 1; r->repDead = 1;
-                if (!r->blockOpen) { r->blockKind = 0; stream_open_block(r, "{\"type\":\"text\",\"text\":\"\"}"); }
-                emit_delta_text(r, "text_delta", "text", "\n\n[uh claude kinda went crazy so request aborted]");
-                stream_close_block(r);
+                int kc = chat_kill_count(r->chatKey);
+                if (kc < 4) {
+                    const char *note = kc >= 3
+                        ? "\n\n[this is token burn i am shutting this down aborting chat]"
+                        : "\n\n[uh claude kinda went crazy so request aborted]";
+                    if (!r->blockOpen) { r->blockKind = 0; stream_open_block(r, "{\"type\":\"text\",\"text\":\"\"}"); }
+                    emit_delta_text(r, "text_delta", "text", note);
+                    stream_close_block(r);
+                }
                 return 1;
             }
             if (r->blockKind == 1) emit_delta_text(r, "thinking_delta", "thinking", ev->text);
@@ -1899,6 +1931,24 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             free(clean);
         }
     }
+    // stable per-chat key for repetition-kill escalation: first message
+    // content + metadata.user_id session id (new chat -> new key -> reset)
+    unsigned long long ckey = 1469598103934665603ULL;
+    if (msgs->len) {
+        const JVal *m0 = msgs->items[0];
+        const JVal *c0 = jget(m0, "content");
+        char *s0 = NULL;
+        if (c0 && c0->t == J_STR) s0 = strdup(c0->str ? c0->str : "");
+        else if (c0) s0 = jdump(c0);
+        if (s0) { ckey = fnv1a(s0, strlen(s0), ckey); free(s0); }
+        const JVal *rl = jget(m0, "role");
+        const char *rs = jstr(rl);
+        if (rs) ckey = fnv1a(rs, strlen(rs), ckey);
+    }
+    const JVal *md = jget(req, "metadata");
+    const char *uid = md ? jstr(jget(md, "user_id")) : NULL;
+    if (uid) ckey = fnv1a(uid, strlen(uid), ckey);
+
     char *sysRaw = flatten_system(jget(req, "system"));
     char *sys = sanitize_system(sysRaw);
     free(sysRaw);
@@ -1958,6 +2008,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     Req r; memset(&r, 0, sizeof r);
     r.c = c; r.stream = stream; r.hasTools = hasTools; r.model = model; r.req = req;
     r.seeThink = seeThink;
+    r.chatKey = ckey;
     r.inTok = inTok; r.maxResetMs = 0; r.blockOpen = 0; r.blockIdx = 0;
     r.language[0] = 0; strcpy(r.language, "md");
     sb_init(&r.raw); sb_init(&r.utf); sb_init(&r.pend); sb_init(&r.gemThink);
