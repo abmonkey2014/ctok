@@ -2326,6 +2326,14 @@ static void http_json(Client *c, long code, const char *json) {
     csend(c, hdr, (size_t)hl);
     csend(c, json, strlen(json));
 }
+static void http_text(Client *c, long code, const char *txt, size_t n) {
+    char hdr[256];
+    int hl = snprintf(hdr, sizeof hdr,
+        "HTTP/1.1 %ld %s\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: %zu\r\nconnection: close\r\n\r\n",
+        code, code == 200 ? "OK" : "Error", n);
+    csend(c, hdr, (size_t)hl);
+    csend(c, txt, n);
+}
 static void sse_headers(Client *c) {
     static const char hdr[] = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n";
     csend(c, hdr, sizeof hdr - 1);
@@ -2409,7 +2417,11 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     if (!req) { json_err(c, 400, "invalid JSON body"); return; }
     const char *model = jstr(jget(req, "model"));
     if (!model || !*model) model = "claude-sonnet-4-5";
-    int stream = jbool(jget(req, "stream"), 0);
+    // "raw": true / "raw_output": true / "ctok_raw": true -> respond with
+    // text/plain containing the model's raw output instead of Anthropic JSON
+    int rawOut = jbool(jget(req, "raw"), 0) || jbool(jget(req, "raw_output"), 0) ||
+               jbool(jget(req, "ctok_raw"), 0);
+    int stream = jbool(jget(req, "stream"), 0) && !rawOut;
     const JVal *msgs = jget(req, "messages");
     if (!msgs || msgs->t != J_ARR || !msgs->len) { jfree(req); json_err(c, 400, "messages is required"); return; }
 
@@ -2834,6 +2846,11 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
         }
     } else {
         if (done) {
+            if (rawOut) {
+                char *rc = utf8_clean_str(r.raw.b ? r.raw.b : "", r.raw.n);
+                http_text(c, 200, rc ? rc : "", rc ? strlen(rc) : 0);
+                free(rc);
+            } else {
             // build content blocks
             JVal *content = jarr_new();
             char *rawClean = utf8_clean_str(r.raw.b ? r.raw.b : "", r.raw.n);
@@ -2986,6 +3003,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             char *js = jdump(o); jfree(o);
             http_json(c, 200, js);
             free(js); free(rawClean);
+            }
         } else {
             json_err(c, last429 ? 429 : 503, exhaustMsg[0] ? exhaustMsg : lastErr);
         }
