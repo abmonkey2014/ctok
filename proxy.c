@@ -144,6 +144,10 @@ typedef struct {
     int suppThink;          // currently inside a suppressed thinking block
     int seeThink;           // user sent see-thinking=1: emit thinking as visible text
     int seeThinkBlk;        // currently inside a thinking-as-text block
+    int repDrop;            // repetition loop detected — drop remaining deltas
+    int repDead;            // repetition kill: error emitted, abort request
+    size_t repN;            // bytes in repBuf sliding window
+    char repBuf[4100];      // last ~4KB of emitted text for loop detection
     char servedModel[160];  // real upstream model id that served the request
     int msgStarted;         // lazy message_start already emitted (stream)
 } Req;
@@ -933,6 +937,40 @@ static char *tool_args_unwrap(Req *r, const char *name, const char *argsJson) {
     return out;
 }
 
+// ---------- degenerate repetition detector ----------
+// Models sometimes fall into echo loops (same paragraph repeated forever).
+// Detect when the tail of the emitted-text window is >=3 consecutive copies
+// of a >=30-byte block. Polynomial rolling hashes make each check O(window).
+static unsigned long long repPow[4200];
+static int repPowInit = 0;
+
+static void rep_pow_init(void) {
+    if (repPowInit) return;
+    repPow[0] = 1;
+    for (int i = 1; i < 4200; i++) repPow[i] = repPow[i-1] * 1099511628211ULL;
+    repPowInit = 1;
+}
+
+static int rep_detect(const char *buf, size_t n) {
+    if (n < 1200) return 0;
+    rep_pow_init();
+    // prefix hashes over the window
+    unsigned long long H[4101];
+    H[0] = 0;
+    for (size_t i = 0; i < n; i++) H[i+1] = H[i] * 1099511628211ULL + (unsigned char)buf[i];
+    // candidate period p: last 3p bytes = 3 copies of a p-byte unit
+    for (size_t p = 30; p + 2 * p <= n && p <= 1400; p++) {
+        size_t a = n - 3 * p, b = n - 2 * p, c = n - p;
+        unsigned long long ha = H[a+p] - H[a] * repPow[p];
+        unsigned long long hb = H[b+p] - H[b] * repPow[p];
+        unsigned long long hc = H[c+p] - H[c] * repPow[p];
+        if (ha == hb && hb == hc &&
+            !memcmp(buf + a, buf + b, p) && !memcmp(buf + b, buf + c, p))
+            return 1;
+    }
+    return 0;
+}
+
 static int on_tagged(const TaggedEvent *ev, void *ctx) {
     Req *r = ctx;
     if (r->c->dead) return 1;
@@ -944,6 +982,7 @@ static int on_tagged(const TaggedEvent *ev, void *ctx) {
         r->suppThink = (ev->block == 1 && r->suppressThink);
         if (r->suppThink) break;
         stream_close_block(r);
+        r->repN = 0;
         if (ev->block == 1 && r->seeThink) {
             // see-thinking=1: render thinking as plain text with a marker
             r->blockKind = 0;
@@ -957,11 +996,28 @@ static int on_tagged(const TaggedEvent *ev, void *ctx) {
         }
         break;
     case TE_BLOCK_DELTA:
-        if (r->suppThink) break;
+        if (r->suppThink || r->repDrop) break;
         if (ev->text && *ev->text) {
             if (getenv("CTOK_DEBUG")) {
                 FILE *df = fopen("/tmp/ctok-tagged.log", "a");
                 if (df) { fprintf(df, "[%d] %s\n", ev->block, ev->text); fclose(df); }
+            }
+            // sliding ~4KB window of emitted text for echo-loop detection
+            size_t el = strlen(ev->text);
+            if (el > 4000) el = 4000;
+            if (r->repN + el > 4096) {
+                size_t drop = r->repN + el - 4096;
+                memmove(r->repBuf, r->repBuf + drop, r->repN - drop);
+                r->repN -= drop;
+            }
+            memcpy(r->repBuf + r->repN, ev->text, el);
+            r->repN += el;
+            r->repBuf[r->repN] = 0;
+            if (rep_detect(r->repBuf, r->repN)) {
+                // degenerate echo loop — kill the request outright
+                r->repDrop = 1; r->repDead = 1;
+                stream_error(r, "api_error", "uh claude kinda went crazy so request aborted");
+                return 1;
             }
             if (r->blockKind == 1) emit_delta_text(r, "thinking_delta", "thinking", ev->text);
             else emit_delta_text(r, "text_delta", "text", ev->text);
@@ -1956,9 +2012,11 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
         r.upErrFlag = 0; r.upErr[0] = 0;
         if (wantThink) think = 1;
         size_t rawBefore = r.raw.n;
+        r.repDrop = 0; r.repN = 0;   // fresh repetition window per attempt
         int invalidKey = 0;
         int rc = try_complete(&r, ca, upModel, think, thinkLevel, promptText, opts, err, sizeof err, &invalidKey);
         free(upModel);
+        if (r.repDead) { done = 1; break; }   // echo loop killed — error already sent
         if (rc == 0) {
             acct_set_status(ca, "active");
             acct_lock(ca); jobj_set(acct_json(ca), "cdSrc", jstr_new("")); acct_unlock(ca);
@@ -2164,7 +2222,9 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     char exhaustMsg[512] = {0};
     if (!done) cooldown_note(exhaustMsg, sizeof exhaustMsg);
 
-    if (stream) {
+    if (r.repDead) {
+        // repetition kill: error event already emitted mid-stream; close out
+    } else if (stream) {
         if (failedMidStream || (!done && r.emitted)) {
             stream_error(&r, "overloaded_error", lastErr[0] ? lastErr : "upstream error");
         } else if (done) {
