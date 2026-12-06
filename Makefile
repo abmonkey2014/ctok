@@ -7,7 +7,8 @@ CPPFLAGS = -I/opt/homebrew/include -I.
 LDFLAGS = -L/opt/homebrew/lib -lcurl-impersonate -lpthread
 else
 CC = gcc
-CFLAGS = -O2 -Wall -Wextra -std=gnu11 -D_GNU_SOURCE
+CFLAGS = -O2 -Wall -Wextra -std=gnu11 -D_GNU_SOURCE \
+         -Wno-format-truncation -Wno-unused-result
 CPPFLAGS = -Ideps/include -I.
 LDFLAGS = -Ldeps/lib -lcurl-impersonate -lssl -lcrypto -lpthread
 endif

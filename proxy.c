@@ -72,7 +72,7 @@ static int is_agent_tool(const char *n) {
 #define AGENT_REFUSAL "can't use sub-agents dumbass"
 
 // ---------- client IO ----------
-typedef struct { int fd; int dead; } Client;
+typedef struct { int fd; int dead; char prio[64]; } Client;
 
 static int csend(Client *c, const char *p, size_t n) {
     while (n) {
@@ -2447,6 +2447,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                jbool(jget(req, "ctok_raw"), 0);
     int stream = jbool(jget(req, "stream"), 0) && !rawOut;
     const char *prio = jstr(jget(req, "priority"));   // preferred provider id
+    if ((!prio || !*prio) && c->prio[0]) prio = c->prio;   // x-ctok-priority header
     const JVal *msgs = jget(req, "messages");
     if (!msgs || msgs->t != J_ARR || !msgs->len) { jfree(req); json_err(c, 400, "messages is required"); return; }
 
@@ -3787,7 +3788,7 @@ static void handle_gemini_models(Client *c) {
 // ---------- HTTP server ----------
 static void *conn_thread(void *arg) {
     int fd = (int)(intptr_t)arg;
-    Client c = { fd, 0 };
+    Client c = { fd, 0, {0} };
     // read headers
     SB hdr; sb_init(&hdr);
     char tmp[8192];
@@ -3814,6 +3815,13 @@ static void *conn_thread(void *arg) {
         if (!eol || eol > hend) break;
         if (!strncasecmp(p, "content-length:", 15)) contentLength = atol(p + 15);
         if (!strncasecmp(p, "transfer-encoding:", 18) && strstr(p, "chunked")) chunked = 1;
+        if (!strncasecmp(p, "x-ctok-priority:", 17)) {
+            const char *v = p + 17;
+            while (*v == ' ' || *v == '\t') v++;
+            size_t vl = strcspn(v, "\r\n");
+            if (vl >= sizeof c.prio) vl = sizeof c.prio - 1;
+            memcpy(c.prio, v, vl); c.prio[vl] = 0;
+        }
         p = eol + 2;
     }
     if (contentLength > 64 * 1024 * 1024) contentLength = 64 * 1024 * 1024; // cap body alloc
@@ -3825,12 +3833,7 @@ static void *conn_thread(void *arg) {
         if (getpeername(fd, (struct sockaddr *)&peer, &plen) == 0 &&
             peer.sin_family == AF_INET) {
             unsigned int a = ntohl(peer.sin_addr.s_addr);
-            int dockerNet = (a >> 12) == 0xAC1 || (a >> 12) == 0xAC2 ||
-                            (a >> 12) == 0xAC3 || (a >> 12) == 0xAC4 ||
-                            (a >> 12) == 0xAC5 || (a >> 12) == 0xAC6 ||
-                            (a >> 12) == 0xAC7 || (a >> 12) == 0xAC8 ||
-                            (a >> 12) == 0xAC9 || (a >> 12) == 0xACA ||
-                            (a >> 12) == 0xACB;   // 172.16.0.0/12
+            int dockerNet = (a >> 20) == 0xAC1;   // 172.16.0.0/12
             int inference = !strncmp(path, "/v1/messages", 12) ||
                             !strncmp(path, "/v1beta/", 8);
             if (dockerNet && !inference) {
@@ -3844,7 +3847,7 @@ static void *conn_thread(void *arg) {
                     "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n"
                     "content-length: %zu\r\nconnection: close\r\n\r\n%s",
                     sizeof taunt - 1, taunt);
-                Client tc = { fd, 0 };
+                Client tc = { fd, 0, {0} };
                 csend(&tc, rh, (size_t)rn);
                 close(fd);
                 return NULL;
