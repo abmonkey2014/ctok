@@ -151,6 +151,9 @@ typedef struct {
     char repBuf[4100];      // last ~4KB of emitted text for loop detection
     char servedModel[160];  // real upstream model id that served the request
     int msgStarted;         // lazy message_start already emitted (stream)
+    char prio[40];          // request "priority" provider id (tried first)
+    int prioNoted;          // fallback notice already emitted
+    char prioNote[300];     // "priority X exhausted — fell back to Y" text
 } Req;
 
 // ---------- upstream SSE event -> display text ----------
@@ -2223,8 +2226,10 @@ static const char *strip_provider_prefix(const char *m) {
 // provider 1 is fully exhausted (all accounts cooldowns/pick failures) before
 // provider 2 is attempted. Per-entry "model" is the upstream model used only
 // for auto/pool requests.
-static int pick_account(const char *clientModel, ClaudeAcct **cap, char **modelOut,
-                        int *thinkOut, char *thinkLevelOut, size_t tlCap) {
+static int pick_account(const char *clientModel, const char *prio,
+                        ClaudeAcct **cap, char **modelOut,
+                        int *thinkOut, char *thinkLevelOut, size_t tlCap,
+                        char *usedProv, size_t upCap) {
     if (!g_pool) return 0;
     const char *m = (clientModel && *clientModel) ? clientModel : "claude-sonnet-4-5";
 
@@ -2234,8 +2239,10 @@ static int pick_account(const char *clientModel, ClaudeAcct **cap, char **modelO
         snprintf(e.provider, sizeof e.provider, "%s", g_onlyProvider);
         snprintf(e.model, sizeof e.model, "%s", g_pinModel);
         const char *t[] = { e.provider };
-        return try_pick_types(t, 1, "auto", e.model, 0,
-                              cap, modelOut, thinkOut, thinkLevelOut, tlCap);
+        int ok = try_pick_types(t, 1, "auto", e.model, 0,
+                                cap, modelOut, thinkOut, thinkLevelOut, tlCap);
+        if (ok && usedProv) snprintf(usedProv, upCap, "%s", e.provider);
+        return ok;
     }
 
     OrderEntry ents[16];
@@ -2243,11 +2250,27 @@ static int pick_account(const char *clientModel, ClaudeAcct **cap, char **modelO
     if (!n) return 0;
     const char *mForPick = strip_provider_prefix(m);
 
+    // per-request priority: try that provider first (with its chain model
+    // override if present), then the normal resolved order minus the dupe
+    if (prio && *prio) {
+        const char *pmodel = "";
+        for (int i = 0; i < n; i++)
+            if (!strcmp(ents[i].provider, prio)) { pmodel = ents[i].model; break; }
+        const char *t[] = { prio };
+        if (try_pick_types(t, 1, mForPick, pmodel, 0,
+                           cap, modelOut, thinkOut, thinkLevelOut, tlCap)) {
+            if (usedProv) snprintf(usedProv, upCap, "%s", prio);
+            return 1;
+        }
+    }
     for (int i = 0; i < n; i++) {
+        if (prio && *prio && !strcmp(ents[i].provider, prio)) continue;
         const char *t[] = { ents[i].provider };
         if (try_pick_types(t, 1, mForPick, ents[i].model, 0,
-                           cap, modelOut, thinkOut, thinkLevelOut, tlCap))
+                           cap, modelOut, thinkOut, thinkLevelOut, tlCap)) {
+            if (usedProv) snprintf(usedProv, upCap, "%s", ents[i].provider);
             return 1;
+        }
     }
     return 0;
 }
@@ -2422,6 +2445,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     int rawOut = jbool(jget(req, "raw"), 0) || jbool(jget(req, "raw_output"), 0) ||
                jbool(jget(req, "ctok_raw"), 0);
     int stream = jbool(jget(req, "stream"), 0) && !rawOut;
+    const char *prio = jstr(jget(req, "priority"));   // preferred provider id
     const JVal *msgs = jget(req, "messages");
     if (!msgs || msgs->t != J_ARR || !msgs->len) { jfree(req); json_err(c, 400, "messages is required"); return; }
 
@@ -2547,6 +2571,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     r.c = c; r.stream = stream; r.hasTools = hasTools; r.model = model; r.req = req;
     r.seeThink = seeThink;
     r.chatKey = ckey;
+    if (prio) snprintf(r.prio, sizeof r.prio, "%s", prio);
     r.inTok = inTok; r.maxResetMs = 0; r.blockOpen = 0; r.blockIdx = 0;
     r.language[0] = 0; strcpy(r.language, "md");
     sb_init(&r.raw); sb_init(&r.utf); sb_init(&r.pend); sb_init(&r.gemThink);
@@ -2587,7 +2612,9 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
 
     while (attempts < maxAttempts && !done && now_ms() < deadline) {
         ClaudeAcct *ca = NULL; char *upModel = NULL; int think = 0; char thinkLevel[32] = {0};
-        if (!pick_account(model, &ca, &upModel, &think, thinkLevel, sizeof thinkLevel)) {
+        char usedProv[40] = {0};
+        if (!pick_account(model, r.prio[0] ? r.prio : NULL, &ca, &upModel, &think,
+                          thinkLevel, sizeof thinkLevel, usedProv, sizeof usedProv)) {
             long cd = earliest_cd_ms();
             long remain = deadline - now_ms();
             if (!cd || cd - now_ms() > remain) break;
@@ -2597,6 +2624,18 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
         }
         attempts++;
         r.acct = ca;
+        // priority provider exhausted mid-rotation: tell the client once
+        if (r.prio[0] && *usedProv && strcmp(usedProv, r.prio) && !r.prioNoted) {
+            r.prioNoted = 1;
+            snprintf(r.prioNote, sizeof r.prioNote,
+                     "[priority '%s' exhausted — fell back to pool provider '%s']",
+                     r.prio, usedProv);
+            if (r.stream) {
+                if (!r.blockOpen) { r.blockKind = 0; stream_open_block(&r, "{\"type\":\"text\",\"text\":\"\"}"); }
+                emit_delta_text(&r, "text_delta", "text", r.prioNote);
+                stream_close_block(&r);
+            }
+        }
         // report the real upstream model that was picked for this attempt
         snprintf(r.servedModel, sizeof r.servedModel, "%s", upModel ? upModel : model);
         char err[512] = {0};
@@ -2848,6 +2887,11 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
         if (done) {
             if (rawOut) {
                 char *rc = utf8_clean_str(r.raw.b ? r.raw.b : "", r.raw.n);
+                if (r.prioNote[0]) {
+                    char *nb = malloc(strlen(r.prioNote) + (rc ? strlen(rc) : 0) + 4);
+                    sprintf(nb, "%s\n\n%s", r.prioNote, rc ? rc : "");
+                    free(rc); rc = nb;
+                }
                 http_text(c, 200, rc ? rc : "", rc ? strlen(rc) : 0);
                 free(rc);
             } else {
@@ -2855,6 +2899,12 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             JVal *content = jarr_new();
             char *rawClean = utf8_clean_str(r.raw.b ? r.raw.b : "", r.raw.n);
             const char *rawText = rawClean;
+            char *rawTextBuf = NULL;
+            if (r.prioNote[0]) {
+                rawTextBuf = malloc(strlen(r.prioNote) + strlen(rawText) + 4);
+                sprintf(rawTextBuf, "%s\n\n%s", r.prioNote, rawText);
+                rawText = rawTextBuf;
+            }
             if (r.usedNativeGemini) {
                 if (r.gemThink.b && r.gemThink.n) {
                     char *thClean = utf8_clean_str(r.gemThink.b, r.gemThink.n);
@@ -3002,7 +3052,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             jobj_set(o, "usage", u);
             char *js = jdump(o); jfree(o);
             http_json(c, 200, js);
-            free(js); free(rawClean);
+            free(js); free(rawClean); free(rawTextBuf);
             }
         } else {
             json_err(c, last429 ? 429 : 503, exhaustMsg[0] ? exhaustMsg : lastErr);
