@@ -819,22 +819,25 @@ static pthread_mutex_t g_gwmu = PTHREAD_MUTEX_INITIALIZER;
 
 static int geminiweb_complete_locked(JVal *acctJson, const char *modelId, int wantThink,
                                      const char *thinkLevel, const JVal *anthReq,
+                                     const char *promptText,
                                      GeminiCB *cb, char *err, size_t errlen,
                                      long *http_status, long *retryAfterMs);
 
 int geminiweb_complete(JVal *acctJson, const char *modelId, int wantThink,
                        const char *thinkLevel, const JVal *anthReq,
+                       const char *promptText,
                        GeminiCB *cb, char *err, size_t errlen,
                        long *http_status, long *retryAfterMs) {
     pthread_mutex_lock(&g_gwmu);
     int rc = geminiweb_complete_locked(acctJson, modelId, wantThink, thinkLevel,
-                                       anthReq, cb, err, errlen, http_status, retryAfterMs);
+                                       anthReq, promptText, cb, err, errlen, http_status, retryAfterMs);
     pthread_mutex_unlock(&g_gwmu);
     return rc;
 }
 
 static int geminiweb_complete_locked(JVal *acctJson, const char *modelId, int wantThink,
                                      const char *thinkLevel, const JVal *anthReq,
+                                     const char *promptText,
                                      GeminiCB *cb, char *err, size_t errlen,
                                      long *http_status, long *retryAfterMs) {
     if (http_status) *http_status = 0;
@@ -869,7 +872,7 @@ static int geminiweb_complete_locked(JVal *acctJson, const char *modelId, int wa
     if (!hash) { snprintf(err, errlen, "model entry missing hash"); return -1; }
     long thinkNum = think_num_for(acctJson, mode, wantThink, thinkLevel);
 
-    char *prompt = flatten_request(anthReq);
+    char *prompt = promptText && *promptText ? strdup(promptText) : flatten_request(anthReq);
     if (getenv("CTOK_DEBUG")) {
         char *rq = jdump(anthReq);
         fprintf(stderr, "[gw] prompt: %.300s\n[gw] req: %.500s\n", prompt, rq ? rq : "?");

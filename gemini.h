@@ -31,7 +31,7 @@ char *gemini_best_model(JVal *acctJson, char *err, size_t errlen);
 // Run streaming completion against Gemini v1beta :streamGenerateContent?alt=sse.
 // Returns 0 on completed stream, -2 on 429/quota (fills *retryAfterMs), -3 on abort, -1 on error.
 int gemini_complete(const JVal *acctJson, const char *model, int wantThink, const char *thinkLevel,
-                    const JVal *anthReq, GeminiCB *cb, char *err, size_t errlen,
+                    const JVal *anthReq, const char *promptText, GeminiCB *cb, char *err, size_t errlen,
                     long *http_status, long *retryAfterMs, int *invalid_key);
 
 // Deterministic 12-char id suffix from an API key, plus masked display string "AIzaSy...xxxxxx".

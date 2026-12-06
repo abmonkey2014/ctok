@@ -2423,7 +2423,7 @@ static int try_complete(Req *r, ClaudeAcct *ca, const char *model, int think,
     int rc = -1;
     if (!strcmp(tp, "gemini")) {
         r->usedNativeGemini = 1;
-        rc = gemini_complete(acct_json(ca), model, think, thinkLevel, r->req, &gcb,
+        rc = gemini_complete(acct_json(ca), model, think, thinkLevel, r->req, promptText, &gcb,
                              err, errlen, &hs, &r->retryAfterMs, invalidKey);
         if (rc == 0 && r->pend.n && !r->stopHit) {
             char *f = sb_steal(&r->pend);

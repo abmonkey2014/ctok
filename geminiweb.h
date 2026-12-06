@@ -20,6 +20,7 @@ int geminiweb_refresh_models(JVal *acctJson, char *err, size_t errlen);
 // in err when the Google session is dead).
 int geminiweb_complete(JVal *acctJson, const char *modelId, int wantThink,
                        const char *thinkLevel, const JVal *anthReq,
+                       const char *promptText,
                        GeminiCB *cb, char *err, size_t errlen,
                        long *http_status, long *retryAfterMs);
 

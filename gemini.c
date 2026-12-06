@@ -820,14 +820,14 @@ static char *build_gemini_body(const JVal *req, int wantThink, const char *think
 }
 
 int gemini_complete(const JVal *acctJson, const char *model, int wantThink, const char *thinkLevel,
-                    const JVal *anthReq, GeminiCB *cb, char *err, size_t errlen,
+                    const JVal *anthReq, const char *promptText, GeminiCB *cb, char *err, size_t errlen,
                     long *http_status, long *retryAfterMs, int *invalid_key) {
     if (http_status) *http_status = 0;
     if (retryAfterMs) *retryAfterMs = 0;
     if (invalid_key) *invalid_key = 0;
     if (geminiweb_is_web((JVal *)acctJson))
         return geminiweb_complete((JVal *)acctJson, model, wantThink, thinkLevel,
-                                  anthReq, cb, err, errlen, http_status, retryAfterMs);
+                                  anthReq, promptText, cb, err, errlen, http_status, retryAfterMs);
     const char *key = jstr(jget(acctJson, "apiKey"));
     if (!key || !*key) { snprintf(err, errlen, "missing gemini apiKey"); return -1; }
 
