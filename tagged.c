@@ -391,6 +391,44 @@ static int parse_tool_call_item(JVal *item, char **name, char **argsJson, char *
     return 0;
 }
 
+// Truncated-JSON salvage: when the model's output is cut off mid-call
+// ("expected key"), keep every COMPLETE {...} element and drop the
+// incomplete tail. Returns a JArr of parsed call objects, or NULL.
+static JVal *json_complete_values(const char *s, size_t n) {
+    size_t i = 0;
+    while (i < n && isspace((unsigned char)s[i])) i++;
+    if (i < n && s[i] == '[') i++;   // array wrapper optional
+    JVal *out = jarr_new();
+    for (;;) {
+        while (i < n && isspace((unsigned char)s[i])) i++;
+        if (i >= n || s[i] != '{') break;
+        int depth = 0, instr = 0, esc = 0;
+        size_t start = i, j = i;
+        for (; j < n; j++) {
+            char c = s[j];
+            if (instr) {
+                if (esc) esc = 0;
+                else if (c == '\\') esc = 1;
+                else if (c == '"') instr = 0;
+                continue;
+            }
+            if (c == '"') { instr = 1; continue; }
+            if (c == '{') depth++;
+            else if (c == '}') { if (!--depth) { j++; break; } }
+        }
+        if (depth) break;              // truncated element — drop it
+        JVal *v = jparse(s + start, j - start);
+        if (!v) break;
+        jarr_push(out, v);
+        i = j;
+        while (i < n && isspace((unsigned char)s[i])) i++;
+        if (i < n && s[i] == ',') { i++; continue; }
+        break;                         // ']' or junk — done
+    }
+    if (!out->len) { jfree(out); return NULL; }
+    return out;
+}
+
 // ---------- tool-call markup cleaner ----------
 // Models sometimes emit function-call XML artifacts inside the payload:
 //   <arg_value>x</arg_value>, <parameter name="k">v</parameter>,
@@ -733,6 +771,16 @@ static int parse_tool_block(const char *raw, size_t n, int single, JVal *outCall
     }
     if (!payload) payload = json_salvage_stray_quote(trim, tl);
     if (!payload) {
+        // truncated output: keep complete call objects, drop the tail
+        JVal *cv = json_complete_values(trim, tl);
+        if (cv) {
+            int sgl = single && cv->len == 1;
+            int rc = parse_tool_block_raw(cv, sgl, outCalls, err, errlen);
+            jfree(cv); free(trim);
+            return rc;
+        }
+    }
+    if (!payload) {
         // last resort: lenient key=value / "ToolName key: value" format
         JVal *lc = jarr_new();
         char lerr[160] = "";
@@ -969,6 +1017,18 @@ static void finish_tool_json(TaggedParser *p, int single, int (*cb)(const Tagged
     char err[256] = "";
     int ok = payload && parse_tool_block_raw(payload, single, calls, err, sizeof err) == 0;
     if (payload) jfree(payload);
+    if (!ok) {
+        // truncated output: keep complete call objects, drop the tail
+        JVal *cv = json_complete_values(trim, tl);
+        if (cv) {
+            JVal *tmp = jarr_new();
+            int sgl = single && cv->len == 1;
+            if (parse_tool_block_raw(cv, sgl, tmp, err, sizeof err) == 0 && tmp->len) {
+                jfree(calls); calls = tmp; ok = 1;
+            } else jfree(tmp);
+            jfree(cv);
+        }
+    }
     if (!ok) {
         // last resort: lenient "ToolName key=value" / "key: value" format
         char lerr[160] = "";
