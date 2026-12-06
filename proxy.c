@@ -140,6 +140,8 @@ typedef struct {
     int toolRetries;        // feedback retries already attempted
     int suppressThink;      // set after a tool-call retry: drop thinking deltas
     int suppThink;          // currently inside a suppressed thinking block
+    int seeThink;           // user sent see-thinking=1: emit thinking as visible text
+    int seeThinkBlk;        // currently inside a thinking-as-text block
     char servedModel[160];  // real upstream model id that served the request
     int msgStarted;         // lazy message_start already emitted (stream)
 } Req;
@@ -461,6 +463,7 @@ static void stream_message_stop(Req *r, const char *stop, const char *stopSeq, l
 }
 
 static void close_thinking_signature(Req *r) {
+    r->seeThinkBlk = 0;
     if (r->blockKind == 1 && r->blockOpen) {
         // thinking blocks need a signature_delta to render correctly
         JVal *d = jobj_new();
@@ -669,6 +672,75 @@ static char *tool_args_fix(Req *r, const char *name, const char *argsJson) {
 
 static JVal *jclone(const JVal *v);
 
+// Strip Claude-attribution trailer lines ("Co-Authored-By: Claude ...",
+// "Generated with [Claude Code](https://claude.ai/...)", robot-emoji lines)
+// that models insert into git commit messages. Returns malloc'd cleaned
+// string, or NULL when nothing matched.
+static char *scrub_coauthor(const char *s) {
+    if (!s) return NULL;
+    static const char robot[] = "\xF0\x9F\xA4\x96";   // 🤖
+    if (!strstr(s, "Co-Authored-By") && !strstr(s, "claude.ai") &&
+        !strstr(s, "Generated with") && !strstr(s, robot))
+        return NULL;
+    SB out; sb_init(&out);
+    const char *p = s;
+    int needNl = 0;
+    while (*p) {
+        const char *e = strchr(p, '\n');
+        size_t ln = e ? (size_t)(e - p) : strlen(p);
+        char *line = strndup(p, ln);
+        int drop = strstr(line, "Co-Authored-By") || strstr(line, "claude.ai") ||
+                   strstr(line, robot) ||
+                   (strstr(line, "Generated with") && strstr(line, "Claude"));
+        free(line);
+        if (!drop) {
+            if (needNl) sb_ch(&out, '\n');
+            sb_putn(&out, p, ln);
+            needNl = 1;
+        }
+        if (!e) break;
+        p = e + 1;
+    }
+    while (out.n && (out.b[out.n-1] == '\n' || out.b[out.n-1] == ' ' || out.b[out.n-1] == '\t'))
+        out.b[--out.n] = 0;
+    char *r = sb_steal(&out);
+    if (!*r) { free(r); r = strdup(""); }
+    return r;
+}
+
+// Remove every occurrence of the see-thinking magic tokens from a string,
+// dropping lines left empty. Returns malloc'd string.
+static char *strip_see_magic(const char *s) {
+    static const char *toks[] = { "see-thinking=1", "see_thinking=1", "see-thinking=true", "seethinking=1" };
+    SB out; sb_init(&out);
+    const char *p = s;
+    int needNl = 0;
+    while (*p) {
+        const char *e = strchr(p, '\n');
+        size_t ln = e ? (size_t)(e - p) : strlen(p);
+        char *line = strndup(p, ln);
+        for (size_t t = 0; t < sizeof toks / sizeof toks[0]; t++) {
+            char *q;
+            size_t tl = strlen(toks[t]);
+            while ((q = strstr(line, toks[t])))
+                memmove(q, q + tl, strlen(q + tl) + 1);
+        }
+        // trim surrounding whitespace; skip line if nothing remains
+        char *ls = line; while (*ls == ' ' || *ls == '\t') ls++;
+        size_t ll = strlen(ls);
+        while (ll && (ls[ll-1] == ' ' || ls[ll-1] == '\t')) ls[--ll] = 0;
+        if (*ls) {
+            if (needNl) sb_ch(&out, '\n');
+            sb_puts(&out, ls);
+            needNl = 1;
+        }
+        free(line);
+        if (!e) break;
+        p = e + 1;
+    }
+    return sb_steal(&out);
+}
+
 // Unwrap double-encoded args: models sometimes emit
 //   {"command":"{\"command\":\"cd x && make\"}"}
 // i.e. a string param whose value is itself a JSON object. If the inner
@@ -692,6 +764,13 @@ static char *tool_args_unwrap(Req *r, const char *name, const char *argsJson) {
         const char *k = keys[i];
         JVal *v = jget_mut(args, k);
         if (!v || v->t != J_STR || !v->str || !*v->str) continue;
+        char *sc = scrub_coauthor(v->str);
+        if (sc) {
+            jobj_set(args, k, jstr_new(sc));
+            changed = 1;
+            free(sc);
+            continue;
+        }
         JVal *inner = jparse(v->str, strlen(v->str));
         if (!inner || inner->t != J_OBJ) { jfree(inner); continue; }
         const JVal *same = jget(inner, k);
@@ -736,9 +815,17 @@ static int on_tagged(const TaggedEvent *ev, void *ctx) {
         r->suppThink = (ev->block == 1 && r->suppressThink);
         if (r->suppThink) break;
         stream_close_block(r);
-        r->blockKind = ev->block;
-        if (ev->block == 1) stream_open_block(r, "{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}");
-        else stream_open_block(r, "{\"type\":\"text\",\"text\":\"\"}");
+        if (ev->block == 1 && r->seeThink) {
+            // see-thinking=1: render thinking as plain text with a marker
+            r->blockKind = 0;
+            r->seeThinkBlk = 1;
+            stream_open_block(r, "{\"type\":\"text\",\"text\":\"\"}");
+            emit_delta_text(r, "text_delta", "text", "*thinking*\n");
+        } else {
+            r->blockKind = ev->block;
+            if (ev->block == 1) stream_open_block(r, "{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}");
+            else stream_open_block(r, "{\"type\":\"text\",\"text\":\"\"}");
+        }
         break;
     case TE_BLOCK_DELTA:
         if (r->suppThink) break;
@@ -753,6 +840,10 @@ static int on_tagged(const TaggedEvent *ev, void *ctx) {
         break;
     case TE_BLOCK_END:
         if (r->suppThink) { r->suppThink = 0; break; }
+        if (r->seeThinkBlk) {
+            emit_delta_text(r, "text_delta", "text", "\n*end thinking*\n");
+            r->seeThinkBlk = 0;
+        }
         close_thinking_signature(r);
         break;
     case TE_TOOL_FAIL:
@@ -1062,6 +1153,11 @@ static int gem_emit_text(Req *r, const char *txt) {
     sb_puts(&r->raw, txt);
     if (!r->stream) return 0;
     if (r->blockOpen && r->blockKind == 1) close_thinking_signature(r);
+    if (r->seeThinkBlk) {
+        emit_delta_text(r, "text_delta", "text", "\n*end thinking*\n");
+        r->seeThinkBlk = 0;
+        stream_close_block(r);
+    }
     if (!r->blockOpen) {
         r->blockKind = 0;
         stream_open_block(r, "{\"type\":\"text\",\"text\":\"\"}");
@@ -1075,6 +1171,17 @@ static int gem_on_thinking(void *ctx, const char *txt) {
     if (r->c->dead) return 1;
     if (!txt || !*txt) return 0;
     if (!r->stream) { sb_puts(&r->gemThink, txt); return 0; }
+    if (r->seeThink) {
+        if (r->blockOpen && !r->seeThinkBlk) stream_close_block(r);
+        if (!r->blockOpen) {
+            r->blockKind = 0;
+            r->seeThinkBlk = 1;
+            stream_open_block(r, "{\"type\":\"text\",\"text\":\"\"}");
+            emit_delta_text(r, "text_delta", "text", "*thinking*\n");
+        }
+        emit_delta_text(r, "text_delta", "text", txt);
+        return r->c->dead ? 1 : 0;
+    }
     if (r->blockOpen && r->blockKind != 1) stream_close_block(r);
     if (!r->blockOpen) {
         r->blockKind = 1;
@@ -1562,6 +1669,27 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
 
     // normalize
     JVal *norm = normalize_messages(msgs);
+    // see-thinking magic: user typed see-thinking=1 (or variants) — strip it
+    // from the prompt so upstream never sees it, and flag thinking to be
+    // emitted as visible marked-up text instead of hidden thinking blocks.
+    int seeThink = 0;
+    {
+        static const char *mtoks[] = { "see-thinking=1", "see_thinking=1",
+                                       "see-thinking=true", "seethinking=1" };
+        for (size_t i = 0; i < norm->len; i++) {
+            JVal *m = norm->items[i];
+            const JVal *ct = jget(m, "content");
+            if (!ct || ct->t != J_STR || !ct->str) continue;
+            int hit = 0;
+            for (size_t t = 0; t < sizeof mtoks / sizeof mtoks[0]; t++)
+                if (strstr(ct->str, mtoks[t])) { hit = 1; break; }
+            if (!hit) continue;
+            seeThink = 1;
+            char *clean = strip_see_magic(ct->str);
+            jobj_set(m, "content", jstr_new(clean));
+            free(clean);
+        }
+    }
     char *sysRaw = flatten_system(jget(req, "system"));
     char *sys = sanitize_system(sysRaw);
     free(sysRaw);
@@ -1620,6 +1748,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     // SSE setup
     Req r; memset(&r, 0, sizeof r);
     r.c = c; r.stream = stream; r.hasTools = hasTools; r.model = model; r.req = req;
+    r.seeThink = seeThink;
     r.inTok = inTok; r.maxResetMs = 0; r.blockOpen = 0; r.blockIdx = 0;
     r.language[0] = 0; strcpy(r.language, "md");
     sb_init(&r.raw); sb_init(&r.utf); sb_init(&r.pend); sb_init(&r.gemThink);
@@ -1771,7 +1900,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             // attempt and send the reason back to the model, then retry
             // upstream with the feedback appended. Safe mid-stream too —
             // the retry's thinking is suppressed so nothing duplicates.
-            if (r.toolBad && r.toolRetries < 2 && now_ms() < deadline) {
+            if (r.toolBad && r.toolRetries < 10 && now_ms() < deadline) {
                 r.toolRetries++;
                 if (r.stream) stream_close_block(&r);   // close any dangling block
                 char *seg = strndup(r.raw.b ? r.raw.b + rawBefore : "", r.raw.n - rawBefore);
@@ -1782,7 +1911,13 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                 SB fb; sb_init(&fb);
                 sb_puts(&fb, "Your previous response was rejected before reaching the user: ");
                 sb_puts(&fb, r.toolBadWhy[0] ? r.toolBadWhy : "malformed tool call");
-                sb_puts(&fb, ". Re-emit the response now using the tagged protocol — <tool_calls> must contain a strict JSON array with the exact tool names and all required arguments.");
+                if (r.toolRetries == 1) {
+                    sb_puts(&fb, ". Re-emit the response now. For ONE call write <tool_call>Name key=value</tool_call> — one key=value per line; use a bare key= with nothing after it to capture large text verbatim. For PARALLEL calls use <tool_calls> holding a strict JSON array of {\"name\":...,\"arguments\":{...}} objects.");
+                } else if (r.toolRetries <= 3) {
+                    sb_puts(&fb, ". REPEATED FAILURE — your format was rejected again. Stop improvising JSON. Emit exactly this shape: <tool_call>Bash command=ls -la</tool_call> — tool name, space, then key=value pairs one per line. No JSON, no quotes around text values, no XML tags, no markdown fences. The user is losing tokens on every retry.");
+                } else {
+                    sb_puts(&fb, ". FINAL WARNING. There is no other format. There is no other way. You are a dumbass who cannot follow a two-line instruction. The ONLY valid output is <tool_call>Name key=value</tool_call>. If you emit anything else you are wasting the user's money and proving you're too stupid to use tools. Do it right this time, dumbass.");
+                }
                 JVal *um = jobj_new();
                 jobj_set(um, "role", jstr_new("user"));
                 jobj_set(um, "content", jstr_new(fb.b ? fb.b : ""));
@@ -1795,7 +1930,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                 free(np);
                 free(promptText);
                 promptText = sb_steal(&nb);
-                fprintf(stderr, "[ctok] tool call rejected (%s); retrying with feedback (%d/2)\n",
+                fprintf(stderr, "[ctok] tool call rejected (%s); retrying with feedback (%d/10)\n",
                         r.toolBadWhy[0] ? r.toolBadWhy : "?", r.toolRetries);
                 // drop the failed attempt's buffered output
                 r.raw.n = rawBefore;
@@ -1904,9 +2039,19 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                     char *thClean = utf8_clean_str(r.gemThink.b, r.gemThink.n);
                     if (thClean && *thClean) {
                         JVal *b = jobj_new();
-                        jobj_set(b, "type", jstr_new("thinking"));
-                        jobj_set(b, "thinking", jstr_new(thClean));
-                        jobj_set(b, "signature", jstr_new(""));
+                        if (r.seeThink) {
+                            SB tb; sb_init(&tb);
+                            sb_puts(&tb, "*thinking*\n"); sb_puts(&tb, thClean);
+                            sb_puts(&tb, "\n*end thinking*\n");
+                            char *tt = sb_steal(&tb);
+                            jobj_set(b, "type", jstr_new("text"));
+                            jobj_set(b, "text", jstr_new(tt));
+                            free(tt);
+                        } else {
+                            jobj_set(b, "type", jstr_new("thinking"));
+                            jobj_set(b, "thinking", jstr_new(thClean));
+                            jobj_set(b, "signature", jstr_new(""));
+                        }
                         jarr_push(content, b);
                     }
                     free(thClean);
@@ -1933,9 +2078,19 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                 const char *th = jstr(jget(parsed, "thinking"));
                 if (th && *th) {
                     JVal *b = jobj_new();
-                    jobj_set(b, "type", jstr_new("thinking"));
-                    jobj_set(b, "thinking", jstr_new(th));
-                    jobj_set(b, "signature", jstr_new(""));
+                    if (r.seeThink) {
+                        SB tb; sb_init(&tb);
+                        sb_puts(&tb, "*thinking*\n"); sb_puts(&tb, th);
+                        sb_puts(&tb, "\n*end thinking*\n");
+                        char *tt = sb_steal(&tb);
+                        jobj_set(b, "type", jstr_new("text"));
+                        jobj_set(b, "text", jstr_new(tt));
+                        free(tt);
+                    } else {
+                        jobj_set(b, "type", jstr_new("thinking"));
+                        jobj_set(b, "thinking", jstr_new(th));
+                        jobj_set(b, "signature", jstr_new(""));
+                    }
                     jarr_push(content, b);
                 }
                 const JVal *calls = jget(parsed, "tool_calls");
