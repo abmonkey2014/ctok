@@ -33,6 +33,7 @@ static const char *PROMPT_PARALLEL =
 "- No text outside tags; stop immediately after the closing tag.\n"
 "- BEFORE writing any tool call, verify it: the name must exactly match an Available tool, every required parameter must be present, and each value must match its schema type. If anything is missing or wrong, fix it first — never emit a call you know is invalid; use <final_answer> to ask for clarification instead.\n"
 "- For ONE tool call prefer the simple form <tool_call>ToolName key=value</tool_call> — write args as key=value, key: value, or 'key value' pairs, one per line or space-separated; quote values containing spaces. No JSON needed.\n"
+"- For LARGE text arguments (file content, old_string/new_string, commands) write the key with = and NOTHING after it, then paste the raw text on the following lines — it is taken verbatim, quotes and newlines included, until the next key= line. Use one key= line per large argument.\n"
 "- Use <tool_calls> ONLY for parallel calls (2+ tools at once): content must be a valid JSON array of {\"name\",\"arguments\"} objects — no markdown fences, comments, or trailing commas; strings must use valid JSON escapes only (\\n \\t \\\" \\\\); never write \\: or raw newlines inside strings.\n"
 "- Tool names must exactly match the Available tools list, and arguments must include every required parameter shown in each tool's schema.\n"
 "- Never emit tool results, observations, or a second terminal block.\n"
@@ -53,6 +54,7 @@ static const char *PROMPT_NOTHINK =
 "- No text outside tags; stop immediately after the closing tag.\n"
 "- BEFORE writing any tool call, verify it: the name must exactly match an Available tool, every required parameter must be present, and each value must match its schema type. If anything is missing or wrong, fix it first — never emit a call you know is invalid; use <final_answer> to ask for clarification instead.\n"
 "- For ONE tool call prefer the simple form <tool_call>ToolName key=value</tool_call> — write args as key=value, key: value, or 'key value' pairs, one per line or space-separated; quote values containing spaces. No JSON needed.\n"
+"- For LARGE text arguments (file content, old_string/new_string, commands) write the key with = and NOTHING after it, then paste the raw text on the following lines — it is taken verbatim, quotes and newlines included, until the next key= line. Use one key= line per large argument.\n"
 "- Use <tool_calls> ONLY for parallel calls (2+ tools at once): content must be a valid JSON array of {\"name\",\"arguments\"} objects — no markdown fences, comments, or trailing commas; strings must use valid JSON escapes only (\\n \\t \\\" \\\\); never write \\: or raw newlines inside strings.\n"
 "- Tool names must exactly match the Available tools list, and arguments must include every required parameter shown in each tool's schema.\n"
 "- Never emit tool results, observations, or a second terminal block.\n"
@@ -476,26 +478,13 @@ static int kv_tokenize(const char *s, size_t n, const char **tok, size_t *tln, i
     return nt;
 }
 
-// Try to parse non-JSON tool-call text into a single {name,arguments} call.
-// Returns 0 and pushes onto outCalls on success, -1 otherwise.
-static int parse_tool_lenient(const char *raw, size_t n, JVal *outCalls,
-                              char *err, size_t errlen) {
-    // only for content that is NOT json-shaped
-    const char *p = raw; size_t m = n;
-    while (m && isspace((unsigned char)*p)) { p++; m--; }
-    while (m && isspace((unsigned char)p[m-1])) m--;
-    if (!m || *p == '{' || *p == '[') {
-        snprintf(err, errlen, "not a lenient tool call");
-        return -1;
-    }
+// walk one segment of key/value tokens, appending into args. Recurses when a
+// "key=" verbatim arg ends at the next line-start "ident=" marker.
+static void kv_walk(const char *p, size_t m, JVal *args,
+                    const char **name, char **namebuf) {
     const char *tok[512]; size_t tln[512];
     int nt = kv_tokenize(p, m, tok, tln, 512);
-    if (!nt) { snprintf(err, errlen, "empty tool call"); return -1; }
-
-    JVal *args = jobj_new();
-    const char *name = NULL; char *namebuf = NULL;
     const char *pendKey = NULL; size_t pendKnl = 0;
-    int sawArg = 0;
 
     for (int i = 0; i < nt; i++) {
         const char *t = tok[i]; size_t tl = tln[i];
@@ -515,21 +504,66 @@ static int parse_tool_lenient(const char *raw, size_t n, JVal *outCalls,
             if (okk) { pendKey = t; pendKnl = tl - 1; continue; }
         }
         if (isKv) {
-            kv_set(args, t, kn, t + vn_off, tl - vn_off, &name, &namebuf);
-            sawArg = 1;
+            // "key=" with empty value -> everything remaining is the value
+            // verbatim (lets models dump raw file contents without quoting)
+            if (vn_off == tl) {
+                const char *rest = t + tl;
+                size_t rn = (size_t)(p + m - rest);
+                while (rn && isspace((unsigned char)*rest)) { rest++; rn--; }
+                // verbatim value ends at the next line-start "ident=" marker
+                // (lets multiple large args coexist: old_string= ... new_string=)
+                size_t vend = rn;
+                for (size_t i = 0; i + 2 < rn; i++) {
+                    if (rest[i] != '\n') continue;
+                    size_t j = i + 1;
+                    if (j >= rn || !(isalpha((unsigned char)rest[j]) || rest[j] == '_')) continue;
+                    size_t k = j;
+                    while (k < rn && kv_ident((unsigned char)rest[k])) k++;
+                    if (k < rn && rest[k] == '=' &&
+                        (k + 1 >= rn || rest[k+1] == '\n' || isspace((unsigned char)rest[k+1]))) {
+                        vend = i; break;
+                    }
+                }
+                // literal string — verbatim, no unescaping (file contents
+                // may contain backslashes/quotes that must survive intact)
+                char *u = strndup(rest, vend);
+                size_t un = strlen(u);
+                while (un && (u[un-1] == '\n' || u[un-1] == ' ' || u[un-1] == '\t')) u[--un] = 0;
+                if (un >= 2 && (u[0] == '"' || u[0] == '\'') && u[un-1] == u[0]) {
+                    memmove(u, u + 1, un - 2); u[un-2] = 0;
+                }
+                if (kn == 4 && (!strncasecmp(t, "name", 4) || !strncasecmp(t, "tool", 4))) {
+                    free(*namebuf); *namebuf = u; *name = u;
+                } else {
+                    char kbuf[128];
+                    if (kn >= sizeof kbuf) kn = sizeof kbuf - 1;
+                    memcpy(kbuf, t, kn); kbuf[kn] = 0;
+                    jobj_set(args, kbuf, jstr_new(u));
+                    free(u);
+                }
+                pendKey = NULL;
+                if (vend < rn) {
+                    // tail after the boundary line's marker belongs to next args
+                    const char *tail = rest + vend + 1;
+                    size_t tn = rn - vend - 1;
+                    while (tn && isspace((unsigned char)*tail)) { tail++; tn--; }
+                    kv_walk(tail, tn, args, name, namebuf);
+                }
+                return;
+            }
+            kv_set(args, t, kn, t + vn_off, tl - vn_off, name, namebuf);
             pendKey = NULL;
             continue;
         }
         if (pendKey) {
             if (pendKnl == 4 && !strncasecmp(pendKey, "name", 4)) {
-                char *u = kv_unquote(t, tl); free(namebuf); namebuf = u; name = u;
+                char *u = kv_unquote(t, tl); free(*namebuf); *namebuf = u; *name = u;
             } else if (pendKnl == 4 && !strncasecmp(pendKey, "tool", 4)) {
-                char *u = kv_unquote(t, tl); free(namebuf); namebuf = u; name = u;
+                char *u = kv_unquote(t, tl); free(*namebuf); *namebuf = u; *name = u;
             } else {
                 char kbuf[128]; size_t kl = pendKnl < sizeof kbuf - 1 ? pendKnl : sizeof kbuf - 1;
                 memcpy(kbuf, pendKey, kl); kbuf[kl] = 0;
                 jobj_set(args, kbuf, kv_value(t, tl));
-                sawArg = 1;
             }
             pendKey = NULL;
             continue;
@@ -538,12 +572,12 @@ static int parse_tool_lenient(const char *raw, size_t n, JVal *outCalls,
         // "key value" pair (value = next token)
         int onlyName = 0;
         for (size_t q = 0; q < tl; q++) if (!kv_ident((unsigned char)t[q])) { onlyName = -1; break; }
-        if (!name && onlyName >= 0) {
+        if (!*name && onlyName >= 0) {
             // strip a single trailing ':' or '=' just in case
             size_t nl = tl;
             if (nl && (t[nl-1] == ':' || t[nl-1] == '=')) nl--;
             char *u = strndup(t, nl);
-            namebuf = u; name = u;
+            *namebuf = u; *name = u;
             continue;
         }
         if (onlyName >= 0) { pendKey = t; pendKnl = tl; continue; }
@@ -557,7 +591,23 @@ static int parse_tool_lenient(const char *raw, size_t n, JVal *outCalls,
             jobj_set(args, kbuf, jstr_new(""));
         }
     }
-    (void)sawArg;
+}
+
+// Try to parse non-JSON tool-call text into a single {name,arguments} call.
+// Returns 0 and pushes onto outCalls on success, -1 otherwise.
+static int parse_tool_lenient(const char *raw, size_t n, JVal *outCalls,
+                              char *err, size_t errlen) {
+    // only for content that is NOT json-shaped
+    const char *p = raw; size_t m = n;
+    while (m && isspace((unsigned char)*p)) { p++; m--; }
+    while (m && isspace((unsigned char)p[m-1])) m--;
+    if (!m || *p == '{' || *p == '[') {
+        snprintf(err, errlen, "not a lenient tool call");
+        return -1;
+    }
+    JVal *args = jobj_new();
+    const char *name = NULL; char *namebuf = NULL;
+    kv_walk(p, m, args, &name, &namebuf);
 
     if (!name || !*name) {
         jfree(args); free(namebuf);
