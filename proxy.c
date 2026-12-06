@@ -623,6 +623,45 @@ static char *tool_args_fix(Req *r, const char *name, const char *argsJson) {
             changed = 1;
         }
     }
+    // merge repair: model wrote e.g. "Bash ls -la" -> {"ls":"-la"} — every
+    // arg key is a non-schema key, so fold them into "key value" text for
+    // the missing required parameter
+    for (size_t i = 0; i < required->len; i++) {
+        const char *pn = jstr(jarr_at(required, i));
+        if (!pn || jget(args, pn)) continue;
+        int allNon = args->klen > 0;
+        for (size_t k = 0; k < args->klen && allNon; k++) {
+            const char *key = args->keys[k];
+            if (props && props->t == J_OBJ && jget(props, key)) allNon = 0;
+        }
+        if (!allNon) break;
+        SB m; sb_init(&m);
+        for (size_t k = 0; k < args->klen; k++) {
+            const char *vs = jstr(args->vals[k]);
+            if (!vs) continue;
+            if (m.n) sb_ch(&m, ' ');
+            sb_puts(&m, args->keys[k]);
+            sb_ch(&m, ' ');
+            sb_puts(&m, vs);
+        }
+        char *mt = sb_steal(&m);
+        // single arg whose value already contains spaces is probably the
+        // whole value ("cmd=ls -la") — prefer the value alone
+        if (args->klen == 1) {
+            const char *vs = jstr(args->vals[0]);
+            if (vs && strchr(vs, ' ')) { free(mt); mt = strdup(vs); }
+        }
+        if (!*mt) { free(mt); break; }
+        // drop all arg keys, set the merged value on the required param
+        for (size_t k = 0; k < args->klen; k++) {
+            free(args->keys[k]); jfree(args->vals[k]);
+        }
+        args->klen = 0;
+        jobj_set(args, pn, jstr_new(mt));
+        free(mt);
+        changed = 1;
+        break;  // merged blob fills one param; others stay missing
+    }
     char *out = changed ? jdump(args) : NULL;
     jfree(args);
     return out;
