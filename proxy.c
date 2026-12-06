@@ -1243,6 +1243,24 @@ static char *fuzzy_dedupe(const char *s) {
     return r;
 }
 
+// remove <summary>...</summary> blocks (stale file-state summaries that
+// survive in flagged-chat history and feed bad edits); unclosed tag cuts
+// to end of string
+static char *strip_summary(const char *s) {
+    const char *open = strstr(s, "<summary>");
+    if (!open) return strdup(s);
+    SB out; sb_init(&out);
+    const char *p = s;
+    while ((open = strstr(p, "<summary>"))) {
+        sb_putn(&out, p, (size_t)(open - p));
+        const char *close = strstr(open + 9, "</summary>");
+        p = close ? close + 10 : open + strlen(open);
+        if (!close) break;
+    }
+    sb_puts(&out, p);
+    return sb_steal(&out);
+}
+
 // Brainwash: once a chat has been repetition-killed, its history still
 // carries the looped assistant text and the model just imitates its own
 // spiral. Swap poisoned assistant messages for a short note — no spiral
@@ -1296,13 +1314,18 @@ static void brainwash_norm(JVal *norm, int kc) {
             rep_scan(ct->str, strlen(ct->str)))
             jobj_set(m, "content", jstr_new(BRAINWASH_MSG));
     }
-    // pass 3: fuzzy pass — strip near-duplicate sentences (mutated repeats
-    // exact matching misses) from EVERY message; the whole memory is scrubbed
+    // pass 3: strip stale <summary> blocks + fuzzy pass — near-duplicate
+    // sentences (mutated repeats exact matching misses) get dropped from
+    // EVERY message; the whole memory is scrubbed
     for (size_t i = 0; i < norm->len; i++) {
         JVal *m = norm->items[i];
         const JVal *ct = jget(m, "content");
-        if (!ct || ct->t != J_STR || !ct->str || strlen(ct->str) < 200) continue;
-        char *dd = fuzzy_dedupe(ct->str);
+        if (!ct || ct->t != J_STR || !ct->str) continue;
+        int hassum = strstr(ct->str, "<summary>") != NULL;
+        if (!hassum && strlen(ct->str) < 200) continue;
+        char *sm = strip_summary(ct->str);
+        char *dd = fuzzy_dedupe(sm);
+        free(sm);
         if (dd && strcmp(dd, ct->str)) {
             jobj_set(m, "content", jstr_new(dd));
         }
@@ -1525,6 +1548,34 @@ static int upstream_on_event(void *vctx, JVal *ev) {
 // ---------- message normalization ----------
 // normMsg: {"role","content","tool_calls":[{id,name,arguments}],"tool_call_id"}
 
+static const char *const SEE_TOKS[] = { "see-thinking=1", "see_thinking=1",
+                                        "see-thinking=true", "seethinking=1" };
+static const char *const FRESH_TOKS[] = { "brainwash=1", "fresh=1",
+                                          "freshstart=1", "newchat=1" };
+
+// cheap pre-scan of raw messages for magic tokens (norm may truncate old
+// messages, so detect on the raw array before normalize_messages runs)
+static int msgs_contain(const JVal *msgs, const char *const *toks, size_t nt) {
+    if (!msgs || msgs->t != J_ARR) return 0;
+    for (size_t i = 0; i < msgs->len; i++) {
+        const JVal *c = jget(msgs->items[i], "content");
+        if (!c) continue;
+        if (c->t == J_STR) {
+            if (!c->str) continue;
+            for (size_t t = 0; t < nt; t++)
+                if (strstr(c->str, toks[t])) return 1;
+        } else if (c->t == J_ARR) {
+            for (size_t k = 0; k < c->len; k++) {
+                const char *tx = jstr(jget(c->items[k], "text"));
+                if (!tx) continue;
+                for (size_t t = 0; t < nt; t++)
+                    if (strstr(tx, toks[t])) return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 // upstream is stateless: the full history is resent every turn, so stale
 // tool payloads (file dumps, command output) dominate token cost. Keep the
 // tail of long strings so errors/results at the end survive.
@@ -1624,9 +1675,62 @@ static char *content_text(const JVal *content) {
 #define NORM_ARGS_MAX   1500  // chars kept per stale tool_call arguments JSON
 #define NORM_TEXT_MAX   8000  // chars kept per stale plain-text message
 
-// Normalize Anthropic messages[] into normMsg array.
-static JVal *normalize_messages(const JVal *msgs) {
+// tool_use_id -> {name, file_path} so failed edit calls can get a targeted
+// "re-read first" directive injected into the tool result
+typedef struct { char *id, *name, *path; } ToolRef;
+static void toolrefs_add(ToolRef **refs, int *n, int *cap, const JVal *calls) {
+    if (!calls || calls->t != J_ARR) return;
+    for (size_t i = 0; i < calls->len; i++) {
+        JVal *c = calls->items[i];
+        const char *id = jstr(jget(c, "id"));
+        if (!id || !*id) continue;
+        if (*n == *cap) {
+            *cap = *cap ? *cap * 2 : 32;
+            *refs = realloc(*refs, *cap * sizeof **refs);
+        }
+        ToolRef *t = &(*refs)[(*n)++];
+        t->id = strdup(id);
+        t->name = strdup(jstr(jget(c, "name")) ? jstr(jget(c, "name")) : "");
+        t->path = NULL;
+        const char *aj = jstr(jget(c, "arguments"));
+        if (aj) {
+            JVal *a = jparse(aj, strlen(aj));
+            if (a) {
+                const char *p = jstr(jget(a, "file_path"));
+                if (!p) p = jstr(jget(a, "path"));
+                if (!p) p = jstr(jget(a, "notebook_path"));
+                if (p) t->path = strdup(p);
+                jfree(a);
+            }
+        }
+    }
+}
+
+static const ToolRef *toolrefs_find(ToolRef *refs, int n, const char *id) {
+    for (int i = 0; i < n; i++)
+        if (!strcmp(refs[i].id, id)) return &refs[i];
+    return NULL;
+}
+
+static int is_edit_tool(const char *n) {
+    static const char *names[] = { "Edit", "MultiEdit", "Update", "Write",
+                                   "NotebookEdit", "edit", "multi_edit",
+                                   "notebook_edit", "write", "update" };
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+        if (!strcasecmp(n, names[i])) return 1;
+    return 0;
+}
+
+static void toolrefs_free(ToolRef *refs, int n) {
+    for (int i = 0; i < n; i++) { free(refs[i].id); free(refs[i].name); free(refs[i].path); }
+    free(refs);
+}
+
+// Normalize Anthropic messages[] into normMsg array. flagged=1 (chat already
+// ate a loop kill) enables tool-error directive injection.
+static JVal *normalize_messages(const JVal *msgs, int flagged) {
     JVal *out = jarr_new();
+    ToolRef *trefs = NULL; int ntrefs = 0, captrefs = 0;
     if (!msgs || msgs->t != J_ARR) return out;
     size_t total = msgs->len;
     for (size_t i = 0; i < total; i++) {
@@ -1654,6 +1758,7 @@ static JVal *normalize_messages(const JVal *msgs) {
                     if (!recent) { char *tt = trunc_mid(t, NORM_TEXT_MAX); free(t); t = tt; } \
                     JVal *cc = calls; calls = NULL; \
                     norm_push(out, role, t, cc, NULL); \
+                    toolrefs_add(&trefs, &ntrefs, &captrefs, cc); \
                     free(t); \
                 } \
             } while (0)
@@ -1690,6 +1795,32 @@ static JVal *normalize_messages(const JVal *msgs) {
                         char *tp = trunc_mid(payload, NORM_TOOL_MAX);
                         free(payload); payload = tp;
                     }
+                    // flagged chat + failed edit-family call: inject a
+                    // re-read directive so the model stops editing stale state
+                    if (flagged && jbool(jget(bl, "is_error"), 0)) {
+                        const char *tcid0 = jstr(jget(bl, "tool_use_id"));
+                        const ToolRef *tr = tcid0 ? toolrefs_find(trefs, ntrefs, tcid0) : NULL;
+                        if (tr && is_edit_tool(tr->name)) {
+                            SB d; sb_init(&d);
+                            sb_puts(&d, "\n\n[proxy] this ");
+                            sb_puts(&d, tr->name);
+                            sb_puts(&d, " call failed");
+                            if (tr->path && *tr->path) {
+                                sb_puts(&d, " — call Read on ");
+                                sb_puts(&d, tr->path);
+                                sb_puts(&d, " immediately before editing");
+                            } else {
+                                sb_puts(&d, " — re-read the target file before editing");
+                            }
+                            sb_puts(&d, ". Do not write a multi-step summary; just re-read and retry the edit.");
+                            size_t pl = strlen(payload), dl = d.n;
+                            char *np = malloc(pl + dl + 1);
+                            memcpy(np, payload, pl);
+                            memcpy(np + pl, d.b, dl);
+                            np[pl + dl] = 0;
+                            sb_free(&d); free(payload); payload = np;
+                        }
+                    }
                     char *js = jescape(payload, strlen(payload));
                     SB qb; sb_init(&qb); sb_ch(&qb, '"'); sb_puts(&qb, js); sb_ch(&qb, '"');
                     free(js);
@@ -1709,6 +1840,7 @@ static JVal *normalize_messages(const JVal *msgs) {
             norm_push(out, role, "", NULL, NULL);
         }
     }
+    toolrefs_free(trefs, ntrefs);
     return out;
 }
 
@@ -2253,41 +2385,6 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     const JVal *msgs = jget(req, "messages");
     if (!msgs || msgs->t != J_ARR || !msgs->len) { jfree(req); json_err(c, 400, "messages is required"); return; }
 
-    // normalize
-    JVal *norm = normalize_messages(msgs);
-    // see-thinking magic: user typed see-thinking=1 (or variants) — strip it
-    // from the prompt so upstream never sees it, and flag thinking to be
-    // emitted as visible marked-up text instead of hidden thinking blocks.
-    int seeThink = 0, freshChat = 0;
-    {
-        static const char *mtoks[] = { "see-thinking=1", "see_thinking=1",
-                                       "see-thinking=true", "seethinking=1" };
-        static const char *ftoks[] = { "brainwash=1", "fresh=1",
-                                       "freshstart=1", "newchat=1" };
-        for (size_t i = 0; i < norm->len; i++) {
-            JVal *m = norm->items[i];
-            const JVal *ct = jget(m, "content");
-            if (!ct || ct->t != J_STR || !ct->str) continue;
-            int hit = 0;
-            for (size_t t = 0; t < sizeof mtoks / sizeof mtoks[0]; t++)
-                if (strstr(ct->str, mtoks[t])) { hit = 1; break; }
-            if (hit) {
-                seeThink = 1;
-                char *clean = strip_magic(ct->str, mtoks, sizeof mtoks / sizeof mtoks[0]);
-                jobj_set(m, "content", jstr_new(clean));
-                free(clean);
-                ct = jget(m, "content");
-                if (!ct || ct->t != J_STR || !ct->str) continue;
-            }
-            int fhit = 0;
-            for (size_t t = 0; t < sizeof ftoks / sizeof ftoks[0]; t++)
-                if (strstr(ct->str, ftoks[t])) { fhit = 1; freshChat = 1; break; }
-            if (!fhit) continue;
-            char *clean = strip_magic(ct->str, ftoks, sizeof ftoks / sizeof ftoks[0]);
-            jobj_set(m, "content", jstr_new(clean));
-            free(clean);
-        }
-    }
     // stable per-chat key for repetition-kill escalation: first message
     // content + metadata.user_id session id (new chat -> new key -> reset)
     unsigned long long ckey = 1469598103934665603ULL;
@@ -2306,6 +2403,44 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     const char *uid = md ? jstr(jget(md, "user_id")) : NULL;
     if (uid) ckey = fnv1a(uid, strlen(uid), ckey);
 
+    // flagged = this chat already ate a loop kill (or user forced brainwash)
+    // -> normalize injects re-read directives into failed edit tool results
+    int flagged = chat_kill_peek(ckey) > 0 ||
+                  msgs_contain(msgs, FRESH_TOKS, sizeof FRESH_TOKS / sizeof FRESH_TOKS[0]);
+
+    // normalize
+    JVal *norm = normalize_messages(msgs, flagged);
+    // see-thinking magic: user typed see-thinking=1 (or variants) — strip it
+    // from the prompt so upstream never sees it, and flag thinking to be
+    // emitted as visible marked-up text instead of hidden thinking blocks.
+    int seeThink = 0, freshChat = 0;
+    {
+        const char *const *mtoks = SEE_TOKS;
+        const char *const *ftoks = FRESH_TOKS;
+        for (size_t i = 0; i < norm->len; i++) {
+            JVal *m = norm->items[i];
+            const JVal *ct = jget(m, "content");
+            if (!ct || ct->t != J_STR || !ct->str) continue;
+            int hit = 0;
+            for (size_t t = 0; t < sizeof SEE_TOKS / sizeof SEE_TOKS[0]; t++)
+                if (strstr(ct->str, mtoks[t])) { hit = 1; break; }
+            if (hit) {
+                seeThink = 1;
+                char *clean = strip_magic(ct->str, mtoks, sizeof SEE_TOKS / sizeof SEE_TOKS[0]);
+                jobj_set(m, "content", jstr_new(clean));
+                free(clean);
+                ct = jget(m, "content");
+                if (!ct || ct->t != J_STR || !ct->str) continue;
+            }
+            int fhit = 0;
+            for (size_t t = 0; t < sizeof FRESH_TOKS / sizeof FRESH_TOKS[0]; t++)
+                if (strstr(ct->str, ftoks[t])) { fhit = 1; freshChat = 1; break; }
+            if (!fhit) continue;
+            char *clean = strip_magic(ct->str, ftoks, sizeof FRESH_TOKS / sizeof FRESH_TOKS[0]);
+            jobj_set(m, "content", jstr_new(clean));
+            free(clean);
+        }
+    }
     // brainwash looped history on chats that already ate a repetition kill;
     // brainwash=1/fresh=1 tokens force it and reset the kill counter
     int kc0 = freshChat ? 4 : chat_kill_peek(ckey);
