@@ -1232,11 +1232,43 @@ static char *trunc_mid(const char *s, size_t maxlen) {
     return sb_steal(&b);
 }
 
+// Collapse runs of identical paragraphs: models that fell into an echo loop
+// get their own repeated text back in history and imitate it forever. Keep
+// the first two consecutive copies, drop the rest.
+static char *dedupe_para(const char *s) {
+    if (!s || !*s) return strdup("");
+    SB out; sb_init(&out);
+    unsigned long long h1 = 0, h2 = 0;
+    int kept = 0;
+    const char *p = s;
+    while (*p) {
+        const char *e = strstr(p, "\n\n");
+        size_t ln = e ? (size_t)(e - p) : strlen(p);
+        size_t a = 0, b = ln;
+        while (a < b && (p[a] == ' ' || p[a] == '\t' || p[a] == '\n' || p[a] == '\r')) a++;
+        while (b > a && (p[b-1] == ' ' || p[b-1] == '\t' || p[b-1] == '\n' || p[b-1] == '\r')) b--;
+        unsigned long long h = b > a ? fnv1a(p + a, b - a, 1469598103934665603ULL) : 0;
+        int drop = b > a && kept >= 2 && h == h1 && h == h2;
+        if (!drop) {
+            if (out.n) sb_puts(&out, "\n\n");
+            sb_putn(&out, p, ln);
+            h2 = h1; h1 = h; kept++;
+        }
+        if (!e) break;
+        p = e + 2;
+    }
+    char *r = sb_steal(&out);
+    if (!*r) { free(r); r = strdup(s); }
+    return r;
+}
+
 static void norm_push(JVal *out, const char *role, const char *content,
                       JVal *calls, const char *tcid) {
     JVal *m = jobj_new();
     jobj_set(m, "role", jstr_new(role));
-    jobj_set(m, "content", jstr_new(content ? content : ""));
+    char *dd = dedupe_para(content);
+    jobj_set(m, "content", jstr_new(dd ? dd : ""));
+    free(dd);
     if (calls) jobj_set(m, "tool_calls", calls);
     if (tcid) jobj_set(m, "tool_call_id", jstr_new(tcid));
     jarr_push(out, m);
@@ -2166,9 +2198,11 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                 r.toolRetries++;
                 if (r.stream) stream_close_block(&r);   // close any dangling block
                 char *seg = strndup(r.raw.b ? r.raw.b + rawBefore : "", r.raw.n - rawBefore);
+                char *segd = dedupe_para(seg && *seg ? seg : "(no output)");
                 JVal *am = jobj_new();
                 jobj_set(am, "role", jstr_new("assistant"));
-                jobj_set(am, "content", jstr_new(seg && *seg ? seg : "(no output)"));
+                jobj_set(am, "content", jstr_new(segd));
+                free(segd);
                 jarr_push(norm, am);
                 SB fb; sb_init(&fb);
                 sb_puts(&fb, "Your previous response was rejected before reaching the user: ");
