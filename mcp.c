@@ -20,6 +20,7 @@
 #include "json.h"
 
 #define MCP_PORT_DEFAULT 8317
+static char g_mcp_host[128] = "127.0.0.1";
 
 typedef struct { char *b; size_t n, cap; } Buf;
 
@@ -52,8 +53,8 @@ static char *proxy_raw_call(int port, const char *model, const char *prompt,
     jobj_set(req, "messages", msgs);
     char *body = jdump(req); jfree(req);
 
-    char url[64];
-    snprintf(url, sizeof url, "http://127.0.0.1:%d/v1/messages", port);
+    char url[192];
+    snprintf(url, sizeof url, "http://%s:%d/v1/messages", g_mcp_host, port);
     Buf out = {0};
     CURL *h = curl_easy_init();
     if (!h) { free(body); snprintf(err, errlen, "curl init failed"); return NULL; }
@@ -201,6 +202,8 @@ static void handle_tools_call(JVal *msg, int port) {
 
 int cmd_mcp(int argc, char **argv) {
     int port = MCP_PORT_DEFAULT;
+    const char *mh = getenv("CTOK_MCP_HOST");
+    if (mh && *mh) snprintf(g_mcp_host, sizeof g_mcp_host, "%s", mh);
     for (int i = 0; i < argc; i++) {
         if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
     }
