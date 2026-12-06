@@ -328,10 +328,10 @@
                     "id": "gemini_api"
                 },
                 {
-                    "id": "gemini_web"
+                    "id": "devin"
                 },
                 {
-                    "id": "devin"
+                    "id": "gemini_web"
                 }
             ]
         },
@@ -351,10 +351,10 @@
                     "id": "gemini_api"
                 },
                 {
-                    "id": "gemini_web"
+                    "id": "devin"
                 },
                 {
-                    "id": "devin"
+                    "id": "gemini_web"
                 }
             ]
         },
@@ -374,10 +374,10 @@
                     "id": "gemini_api"
                 },
                 {
-                    "id": "gemini_web"
+                    "id": "devin"
                 },
                 {
-                    "id": "devin"
+                    "id": "gemini_web"
                 }
             ]
         },
@@ -397,10 +397,10 @@
                     "id": "gemini_api"
                 },
                 {
-                    "id": "gemini_web"
+                    "id": "devin"
                 },
                 {
-                    "id": "devin"
+                    "id": "gemini_web"
                 }
             ]
         },
@@ -428,12 +428,12 @@
                     "model": "claude-sonnet-4-5"
                 },
                 {
-                    "id": "gemini_web",
-                    "model": "gemini-auto"
-                },
-                {
                     "id": "devin",
                     "model": "swe-2-high"
+                },
+                {
+                    "id": "gemini_web",
+                    "model": "gemini-auto"
                 }
             ]
         },
@@ -461,12 +461,12 @@
                     "model": "claude-sonnet-4-5"
                 },
                 {
-                    "id": "gemini_web",
-                    "model": "gemini-auto"
-                },
-                {
                     "id": "devin",
                     "model": "swe-2-high"
+                },
+                {
+                    "id": "gemini_web",
+                    "model": "gemini-auto"
                 }
             ]
         },
@@ -494,12 +494,12 @@
                     "model": "claude-sonnet-4-5"
                 },
                 {
-                    "id": "gemini_web",
-                    "model": "gemini-auto"
-                },
-                {
                     "id": "devin",
                     "model": "swe-2-high"
+                },
+                {
+                    "id": "gemini_web",
+                    "model": "gemini-auto"
                 }
             ]
         }
