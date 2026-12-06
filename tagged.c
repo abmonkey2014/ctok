@@ -70,7 +70,7 @@ static char *json_repair_toolargs(const char *s, size_t n);
 static JVal *json_salvage_stray_quote(const char *s, size_t n) {
     if (n > 65536) return NULL;
     int tries = 0;
-    for (size_t i = 0; i < n && tries < 64; i++) {
+    for (size_t i = 0; i < n && tries < 512; i++) {
         if (s[i] != '"') continue;
         tries++;
         char *cand = malloc(n);
@@ -978,13 +978,11 @@ static void finish_tool_json(TaggedParser *p, int single, int (*cb)(const Tagged
     if (!ok) {
         char jerr2[128] = "";
         snprintf(jerr2, sizeof jerr2, "%s", jerr());
-        if (getenv("CTOK_DEBUG")) {
-            FILE *df = fopen("/tmp/ctok-toolraw.log", "a");
-            if (df) {
-                fprintf(df, "=== single=%d err=%s jerr1=%s jerr2=%s tl=%zu strlen=%zu\nRAW:[%s]\nTRIM:[%s]\n",
-                        single, err, jerr1, jerr2, tl, strlen(raw), raw, trim);
-                fclose(df);
-            }
+        FILE *df = fopen("/tmp/ctok-toolraw.log", "a");
+        if (df) {
+            fprintf(df, "=== single=%d err=%s jerr1=%s jerr2=%s tl=%zu strlen=%zu\nRAW:[%s]\nTRIM:[%s]\n",
+                    single, err, jerr1, jerr2, tl, strlen(raw), raw, trim);
+            fclose(df);
         }
         // never leak raw markup to the client — report the failure so the
         // proxy can reject the attempt and send it back to the model
