@@ -37,6 +37,12 @@ static int g_port;
 static char g_onlyProvider[32] = {0};
 static char g_pinModel[160] = {0};
 static char g_bind[64] = "127.0.0.1";
+// gemini-web fabrication guard: it has no tool calling, so every request
+// carrying tools that it serves comes back as text-only confabulation.
+// N strikes -> cool the provider down for an hour (auto-remove).
+static int g_gwFabStrikes;
+static time_t g_gwFabCd;
+static int g_gwFabLogged;
 
 void proxy_set_pool(JVal *pool) { g_pool = pool; }
 void proxy_save_pool(void) {
@@ -151,6 +157,7 @@ typedef struct {
     size_t repN;            // bytes in repBuf sliding window
     char repBuf[4100];      // last ~4KB of emitted text for loop detection
     char servedModel[160];  // real upstream model id that served the request
+    char provider[40];      // provider id that served the request
     int msgStarted;         // lazy message_start already emitted (stream)
     char prio[40];          // request "priority" provider id (tried first)
     int prioNoted;          // fallback notice already emitted
@@ -2266,6 +2273,15 @@ static int pick_account(const char *clientModel, const char *prio,
     }
     for (int i = 0; i < n; i++) {
         if (prio && *prio && !strcmp(ents[i].provider, prio)) continue;
+        // fabrication cooldown: gemini_web auto-removed while hot
+        if (!strcmp(ents[i].provider, "gemini_web") && g_gwFabCd &&
+            time(NULL) < g_gwFabCd) {
+            if (!g_gwFabLogged) {
+                g_gwFabLogged = 1;
+                fprintf(stderr, "[ctok] gemini_web in fabrication cooldown — skipped\n");
+            }
+            continue;
+        }
         const char *t[] = { ents[i].provider };
         if (try_pick_types(t, 1, mForPick, ents[i].model, 0,
                            cap, modelOut, thinkOut, thinkLevelOut, tlCap)) {
@@ -2625,6 +2641,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             continue;
         }
         attempts++;
+        if (usedProv[0]) snprintf(r.provider, sizeof r.provider, "%s", usedProv);
         r.acct = ca;
         // priority provider exhausted mid-rotation: tell the client once
         if (r.prio[0] && *usedProv && strcmp(usedProv, r.prio) && !r.prioNoted) {
@@ -3058,6 +3075,19 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             }
         } else {
             json_err(c, last429 ? 429 : 503, exhaustMsg[0] ? exhaustMsg : lastErr);
+        }
+    }
+
+    // gemini-web fabrication guard: a tool-carrying request it served with no
+    // tool_use emitted is confabulation — count strikes, cool it down at 3
+    if (r.hasTools && r.provider[0] && !strcmp(r.provider, "gemini_web") &&
+        !r.stopTool && !(r.gemCalls && r.gemCalls->len)) {
+        g_gwFabStrikes++;
+        if (g_gwFabStrikes >= 3 && (!g_gwFabCd || time(NULL) >= g_gwFabCd)) {
+            g_gwFabCd = time(NULL) + 3600;
+            g_gwFabLogged = 0;
+            fprintf(stderr, "[ctok] gemini_web fabricated %d tool responses — cooling down 1h\n",
+                    g_gwFabStrikes);
         }
     }
 
