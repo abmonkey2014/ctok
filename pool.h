@@ -53,6 +53,9 @@ int pool_upsert_oauth(JVal *pool, const char *token, const char *name, char *err
 // cred is either a bare accessToken or a "name=value; name=value" cookie header.
 int pool_upsert_chatgpt(JVal *pool, const char *cred, const char *email, const char *name,
                         char *err, size_t errlen);
+// cred is a "name=value; name=value" cookie header for gemini.google.com.
+int pool_upsert_gemini_web(JVal *pool, const char *cred, const char *email,
+                           const char *name, char *err, size_t errlen);
 
 // sessionKey extraction from addon sessions object is done in pool_import.
 

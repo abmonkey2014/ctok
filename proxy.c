@@ -37,6 +37,8 @@ static int g_port;
 static char g_onlyProvider[32] = {0};
 static char g_pinModel[160] = {0};
 static char g_bind[64] = "127.0.0.1";
+// CTOK_CLAUDE_MAX: cap how many claude pool accounts serve traffic (0 = all).
+static int g_claudeMax;
 // gemini-web fabrication guard: it has no tool calling, so every request
 // carrying tools that it serves comes back as text-only confabulation.
 // N strikes -> cool the provider down for an hour (auto-remove).
@@ -2059,6 +2061,24 @@ static int try_pick_types(const char *const *types, size_t ntypes, const char *c
     int start = g_rr;
     pthread_mutex_unlock(&g_mu);
 
+    // CTOK_CLAUDE_MAX: stable rank among non-expired claude accounts in pool
+    // order; accounts ranked >= cap are skipped for claude-type picks.
+    unsigned char crank_buf[512];
+    unsigned char *crank = NULL;
+    if (g_claudeMax > 0 && n <= sizeof crank_buf) {
+        crank = crank_buf;
+        memset(crank, 0, n);
+        int r = 0;
+        for (size_t i = 0; i < n; i++) {
+            JVal *aj2 = accs->items[i];
+            if (strcmp(acctj_type(aj2), "claude")) continue;
+            const char *st = jstr(jget(aj2, "status"));
+            if (st && !strcmp(st, "expired")) continue;
+            crank[i] = (unsigned char)(r < 255 ? r : 255);
+            r++;
+        }
+    }
+
     for (size_t k = 0; k < n; k++) {
         size_t idx = (size_t)((start + (int)k) % (int)n);
         JVal *aj = accs->items[idx];
@@ -2073,6 +2093,7 @@ static int try_pick_types(const char *const *types, size_t ntypes, const char *c
         if (!match) skip = 1;
         else if (acct_cd(ca) > now_ms()) skip = 1;
         else if (!acct_usable_locked(aj)) skip = 1;
+        else if (!strcmp(tp, "claude") && crank && crank[idx] >= g_claudeMax) skip = 1;
         acct_unlock(ca);
         if (skip) continue;
 
@@ -4012,6 +4033,8 @@ int proxy_serve(int port, char *err, size_t errlen) {
     if (pm && *pm) snprintf(g_pinModel, sizeof g_pinModel, "%s", pm);
     const char *bd = getenv("CTOK_BIND");
     if (bd && *bd) snprintf(g_bind, sizeof g_bind, "%s", bd);
+    const char *cm = getenv("CTOK_CLAUDE_MAX");
+    if (cm) g_claudeMax = atoi(cm);
     // init account wrappers count
     if (g_pool) {
         JVal *accs = pool_accounts(g_pool);

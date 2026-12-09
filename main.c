@@ -333,6 +333,34 @@ static int cmd_add_chatgpt(int argc, char **argv) {
     return 0;
 }
 
+static int cmd_add_gemini_web(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr,
+            "usage: ctok add-gemini-web <cookie-header> [--name <label>] [--email <addr>]\n"
+            "  cookie-header: 'a=b; c=d' from gemini.google.com (document.cookie + HttpOnly values)\n");
+        return 2;
+    }
+    const char *name = NULL, *email = NULL;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--name") && i + 1 < argc) name = argv[++i];
+        else if (!strcmp(argv[i], "--email") && i + 1 < argc) email = argv[++i];
+    }
+    JVal *p = load_pool_or_err();
+    if (!p) return 1;
+    char err[256] = {0};
+    if (pool_upsert_gemini_web(p, argv[1], email, name, err, sizeof err)) {
+        fprintf(stderr, "add-gemini-web failed: %s\n", err);
+        jfree(p);
+        return 1;
+    }
+    int rc = pool_save_current(p);
+    jfree(p);
+    if (rc) { fprintf(stderr, "failed to save pool\n"); return 1; }
+    restart_proxy();
+    printf("Added/updated Gemini web account; proxy restarted.\n");
+    return 0;
+}
+
 static int cmd_remove(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: ctok remove <index|id|email>\n"); return 2; }
     JVal *p = load_pool_or_err();
@@ -718,6 +746,7 @@ int main(int argc, char **argv) {
             "  ctok add-devin           add devin CLI backend to pool\n"
             "  ctok add-oauth <token>... add Claude consumer OAuth token(s) (last-resort fallback)\n"
             "  ctok add-chatgpt <cred>  add ChatGPT web session (cookie header or accessToken)\n"
+            "  ctok add-gemini-web <cookie-header>  add gemini.google.com web session\n"
             "  ctok remove <idx|id>     remove an account from pool\n"
             "  ctok refresh             reset account state + restart proxy\n"
             "  ctok list                list accounts\n"
@@ -738,6 +767,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "add-devin")) return cmd_add_acp("devin", argc - 1, argv + 1);
     if (!strcmp(cmd, "add-oauth")) return cmd_add_oauth(argc - 1, argv + 1);
     if (!strcmp(cmd, "add-chatgpt")) return cmd_add_chatgpt(argc - 1, argv + 1);
+    if (!strcmp(cmd, "add-gemini-web")) return cmd_add_gemini_web(argc - 1, argv + 1);
     if (!strcmp(cmd, "remove") || !strcmp(cmd, "rm")) return cmd_remove(argc - 1, argv + 1);
     if (!strcmp(cmd, "refresh")) return cmd_refresh(argc - 1, argv + 1);
     if (!strcmp(cmd, "list")) return cmd_list(argc - 1, argv + 1);
