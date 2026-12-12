@@ -736,6 +736,156 @@ static int cmd_status(int argc, char **argv) {
     return 0;
 }
 
+static int write_client_config(const char *relDir, const char *file, const char *body) {
+    const char *home = getenv("HOME");
+    if (!home) { fprintf(stderr, "HOME not set\n"); return 1; }
+    char dir[512], path[512], cmd[600];
+    if (relDir && *relDir) {
+        snprintf(dir, sizeof dir, "%s/%s", home, relDir);
+        snprintf(cmd, sizeof cmd, "mkdir -p '%s'", dir);
+        if (system(cmd) != 0) { fprintf(stderr, "failed to create %s\n", dir); return 1; }
+        snprintf(path, sizeof path, "%s/%s", dir, file);
+    } else {
+        snprintf(path, sizeof path, "%s/%s", home, file);
+    }
+    FILE *f = fopen(path, "w");
+    if (!f) { perror(path); return 1; }
+    fputs(body, f);
+    fclose(f);
+    printf("wrote %s\n", path);
+    return 0;
+}
+
+static int cmd_setup_opencode(int argc, char **argv) {
+    (void)argc; (void)argv;
+    int rc = write_client_config(".config/opencode", "opencode.json",
+        "{\n"
+        "  \"$schema\": \"https://opencode.ai/config.json\",\n"
+        "  \"provider\": {\n"
+        "    \"ctok\": {\n"
+        "      \"npm\": \"@ai-sdk/anthropic\",\n"
+        "      \"name\": \"ctok\",\n"
+        "      \"options\": {\n"
+        "        \"baseURL\": \"http://127.0.0.1:8317/v1\",\n"
+        "        \"apiKey\": \"ctok\"\n"
+        "      },\n"
+        "      \"models\": {\n"
+        "        \"claude-sonnet-4-6\": { \"name\": \"Claude Sonnet 4.6 (ctok)\" },\n"
+        "        \"claude-opus-4-6\": { \"name\": \"Claude Opus 4.6 (ctok)\" },\n"
+        "        \"gemini-2.5-pro\": { \"name\": \"Gemini 2.5 Pro (ctok)\" }\n"
+        "      }\n"
+        "    }\n"
+        "  },\n"
+        "  \"model\": \"ctok/claude-sonnet-4-6\"\n"
+        "}\n");
+    if (rc == 0) printf("run: opencode\n");
+    return rc;
+}
+
+static int cmd_setup_codex(int argc, char **argv) {
+    (void)argc; (void)argv;
+    int rc = write_client_config(".codex", "config.toml",
+        "model_provider = \"ctok\"\n"
+        "model = \"claude-sonnet-4-6\"\n\n"
+        "[model_providers.ctok]\n"
+        "name = \"ctok\"\n"
+        "base_url = \"http://127.0.0.1:8317/v1\"\n"
+        "env_key = \"CTOK_API_KEY\"\n");
+    if (rc == 0) printf("run: CTOK_API_KEY=ctok codex\n");
+    return rc;
+}
+
+static int cmd_setup_aider(int argc, char **argv) {
+    (void)argc; (void)argv;
+    int rc = write_client_config(NULL, ".aider.conf.yml",
+        "openai-api-base: http://127.0.0.1:8317/v1\n"
+        "openai-api-key: ctok\n"
+        "model: openai/claude-sonnet-4-6\n");
+    if (rc == 0) printf("run: aider\n");
+    return rc;
+}
+
+static int cmd_setup_continue(int argc, char **argv) {
+    (void)argc; (void)argv;
+    int rc = write_client_config(".continue", "config.yaml",
+        "name: ctok\n"
+        "version: 0.0.1\n"
+        "schema: v1\n"
+        "models:\n"
+        "  - name: Claude Sonnet 4.6 (ctok)\n"
+        "    provider: openai\n"
+        "    model: claude-sonnet-4-6\n"
+        "    apiBase: http://127.0.0.1:8317/v1\n"
+        "    apiKey: ctok\n");
+    if (rc == 0) printf("restart Continue to pick up ~/.continue/config.yaml\n");
+    return rc;
+}
+
+static int cmd_setup_goose(int argc, char **argv) {
+    (void)argc; (void)argv;
+    int rc = write_client_config(".config/goose", "config.yaml",
+        "GOOSE_PROVIDER: openai\n"
+        "GOOSE_MODEL: claude-sonnet-4-6\n"
+        "OPENAI_HOST: http://127.0.0.1:8317\n"
+        "OPENAI_API_KEY: ctok\n");
+    if (rc == 0) printf("run: goose session\n");
+    return rc;
+}
+
+static int cmd_setup_zed(int argc, char **argv) {
+    (void)argc; (void)argv;
+    int rc = write_client_config(".config/zed", "settings.json",
+        "{\n"
+        "  \"language_models\": {\n"
+        "    \"openai\": {\n"
+        "      \"api_url\": \"http://127.0.0.1:8317/v1\",\n"
+        "      \"available_models\": [\n"
+        "        { \"name\": \"claude-sonnet-4-6\", \"display_name\": \"Claude Sonnet 4.6 (ctok)\", \"max_tokens\": 200000 }\n"
+        "      ]\n"
+        "    }\n"
+        "  }\n"
+        "}\n");
+    if (rc == 0) printf("set OPENAI_API_KEY=ctok when launching Zed\n");
+    return rc;
+}
+
+static int cmd_setup_cline(int argc, char **argv) {
+    (void)argc; (void)argv;
+    printf("Add to VS Code settings.json (for Cline / Roo Code):\n"
+           "  \"cline.apiProvider\": \"openai\",\n"
+           "  \"cline.openAiBaseUrl\": \"http://127.0.0.1:8317/v1\",\n"
+           "  \"cline.openAiApiKey\": \"ctok\",\n"
+           "  \"cline.openAiModelId\": \"claude-sonnet-4-6\"\n");
+    return 0;
+}
+
+static int cmd_setup_llm(int argc, char **argv) {
+    (void)argc; (void)argv;
+    int rc = write_client_config(".config/io.datasette.llm", "extra-openai-models.yaml",
+        "- model_id: ctok-sonnet\n"
+        "  model_name: claude-sonnet-4-6\n"
+        "  api_base: http://127.0.0.1:8317/v1\n"
+        "  api_key_name: ctok\n");
+    if (rc == 0) printf("run: llm keys set ctok --value ctok && llm -m ctok-sonnet \"hello\"\n");
+    return rc;
+}
+
+static int cmd_setup_openwebui(int argc, char **argv) {
+    (void)argc; (void)argv;
+    printf("OPENAI_API_BASE_URL=\"http://host.docker.internal:8317/v1\"\n"
+           "OPENAI_API_KEY=\"ctok\"\n");
+    return 0;
+}
+
+static int cmd_setup_env(int argc, char **argv) {
+    (void)argc; (void)argv;
+    printf("export ANTHROPIC_BASE_URL=\"http://127.0.0.1:8317\"\n"
+           "export ANTHROPIC_API_KEY=\"ctok\"\n"
+           "export OPENAI_BASE_URL=\"http://127.0.0.1:8317/v1\"\n"
+           "export OPENAI_API_KEY=\"ctok\"\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
@@ -755,6 +905,16 @@ int main(int argc, char **argv) {
             "  ctok unlock|lock         key cache\n"
             "  ctok serve [--port N] [--daemon]\n"
             "  ctok setup               install claude wrapper + profile\n"
+            "  ctok setup-opencode      configure OpenCode (~/.config/opencode/opencode.json)\n"
+            "  ctok setup-codex         configure Codex CLI (~/.codex/config.toml)\n"
+            "  ctok setup-aider         configure Aider (~/.aider.conf.yml)\n"
+            "  ctok setup-continue      configure Continue (~/.continue/config.yaml)\n"
+            "  ctok setup-goose         configure Goose (~/.config/goose/config.yaml)\n"
+            "  ctok setup-zed           configure Zed (~/.config/zed/settings.json)\n"
+            "  ctok setup-cline         print VS Code settings for Cline / Roo Code\n"
+            "  ctok setup-llm           configure Datasette llm CLI\n"
+            "  ctok setup-openwebui     print env vars for Open WebUI\n"
+            "  ctok setup-env           print shell env vars for any Anthropic/OpenAI client\n"
             "  ctok uninstall           restore claude\n"
             "  ctok status\n");
         return 2;
@@ -777,6 +937,16 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "lock")) return cmd_lock(argc - 1, argv + 1);
     if (!strcmp(cmd, "serve")) return cmd_serve(argc, argv);
     if (!strcmp(cmd, "setup")) return cmd_setup(argc - 1, argv + 1);
+    if (!strcmp(cmd, "setup-opencode")) return cmd_setup_opencode(argc - 1, argv + 1);
+    if (!strcmp(cmd, "setup-codex")) return cmd_setup_codex(argc - 1, argv + 1);
+    if (!strcmp(cmd, "setup-aider")) return cmd_setup_aider(argc - 1, argv + 1);
+    if (!strcmp(cmd, "setup-continue")) return cmd_setup_continue(argc - 1, argv + 1);
+    if (!strcmp(cmd, "setup-goose")) return cmd_setup_goose(argc - 1, argv + 1);
+    if (!strcmp(cmd, "setup-zed")) return cmd_setup_zed(argc - 1, argv + 1);
+    if (!strcmp(cmd, "setup-cline")) return cmd_setup_cline(argc - 1, argv + 1);
+    if (!strcmp(cmd, "setup-llm")) return cmd_setup_llm(argc - 1, argv + 1);
+    if (!strcmp(cmd, "setup-openwebui")) return cmd_setup_openwebui(argc - 1, argv + 1);
+    if (!strcmp(cmd, "setup-env")) return cmd_setup_env(argc - 1, argv + 1);
     if (!strcmp(cmd, "uninstall")) return cmd_uninstall(argc - 1, argv + 1);
     if (!strcmp(cmd, "status")) return cmd_status(argc - 1, argv + 1);
     fprintf(stderr, "unknown command: %s\n", cmd);

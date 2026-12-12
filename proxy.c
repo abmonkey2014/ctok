@@ -2724,7 +2724,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                 if (r.stream) tailed = r.tp && tp_terminal_closed(r.tp);
                 else {
                     const char *seg = r.raw.b ? r.raw.b + rawBefore : "";
-                    tailed = strstr(seg, "</final_answer>") || strstr(seg, "</tool_calls>") || strstr(seg, "</tool_call>");
+                    tailed = strstr(seg, "</final_answer>") || strstr(seg, "</tool_call>");
                 }
             }
             lastTailed = tailed;
@@ -2779,7 +2779,8 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             // attempt and send the reason back to the model, then retry
             // upstream with the feedback appended. Safe mid-stream too —
             // the retry's thinking is suppressed so nothing duplicates.
-            if (r.toolBad && now_ms() < deadline) {
+            if (r.toolBad && (r.toolRetries < 3 || now_ms() < deadline)) {
+                if (now_ms() + 30000 > deadline) deadline = now_ms() + 30000;
                 r.toolRetries++;
                 if (r.stream) stream_close_block(&r);   // close any dangling block
                 char *seg = strndup(r.raw.b ? r.raw.b + rawBefore : "", r.raw.n - rawBefore);
@@ -2799,7 +2800,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                     sb_puts(&fb, ". CRITICAL: multi-line values MUST use a BARE key — write `content=`/`command=`/`prompt=` ALONE on its line with NOTHING after the =, then put the content on the following lines. Do NOT put any text after the = on the key line — that truncates the value and corrupts every line after it.");
                 }
                 if (r.toolRetries == 1) {
-                    sb_puts(&fb, ". Re-emit the response now. For ONE call write <tool_call>Name key=value</tool_call> — one key=value per line; use a bare key= with nothing after it to capture large text verbatim. For PARALLEL calls use <tool_calls> holding a strict JSON array of {\"name\":...,\"arguments\":{...}} objects.");
+                    sb_puts(&fb, ". Re-emit the response now. Write <tool_call>Name key=value</tool_call> — one key=value per line; use a bare key= with nothing after it to capture large text verbatim. For multiple calls, emit multiple <tool_call>...</tool_call> blocks.");
                 } else if (r.toolRetries == 2) {
                     sb_puts(&fb, ". SECOND FAILURE. You already burned one retry on a broken format. The only correct output is <tool_call>Name key=value</tool_call> — tool name, space, key=value pairs one per line. No JSON. No quotes around text. No XML tags. No markdown fences. Do not get creative.");
                 } else if (r.toolRetries <= 4) {

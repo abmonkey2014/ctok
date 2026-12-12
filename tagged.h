@@ -3,7 +3,7 @@
 //
 // Model contract:
 //   <think>...</think>
-//   <tool_calls>[{"name":"Read","arguments":{...}}]</tool_calls>
+//   <tool_call>Read file_path="foo.c"</tool_call>
 //   <final_answer>...</final_answer>
 #ifndef TAGGED_H
 #define TAGGED_H

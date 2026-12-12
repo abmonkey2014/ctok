@@ -29,10 +29,16 @@ Accounts are stored encrypted and rotated when one hits its limit.
 
 ```sh
 cd ~/.ctok
-make                              # produces ./ctok
-cp ctok ~/.claude-pool/bin/ctok   # deploy
+make                              # produces ./ctok + libctok_*.dylib
+make install                      # deploys to ~/.claude-pool/bin/
 ./ctok refresh                    # reset account state + restart proxy
 ```
+
+## GitHub & Releases
+
+Always keep GitHub (`origin`) updated after making changes:
+- Commit and push changes to GitHub (`git push`).
+- For versioned releases, run `./release.sh vX.Y.Z` to tag, show commits, and push — this triggers the GitHub Actions workflow (`.github/workflows/release.yml`) which verifies zero-warning compilation and builds `.zip` artifacts for Windows (`x64`, `arm64`, `x86`), Linux (`x64`, `arm64`, `x86`), and macOS (`arm64`, `x64`).
 
 Requires curl-impersonate: `brew install curl-impersonate` (headers in
 `/opt/homebrew/include`, lib `-lcurl-impersonate`).

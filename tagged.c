@@ -17,26 +17,25 @@ static void sb_ch(SB *s, char c) { sb_putn(s, &c, 1); }
 static char *sb_steal(SB *s) { if (!s->b) return strdup(""); char *r = s->b; s->b = NULL; s->n = s->cap = 0; return r; }
 static void sb_free(SB *s) { free(s->b); s->b = NULL; s->n = s->cap = 0; }
 
-// ---------- tagged protocol constants (verbatim from reference) ----------
+// ---------- tagged protocol constants ----------
 static const char *PROMPT_PARALLEL =
 "Respond using only these XML-like tags:\n"
 "\n"
 "<think>...</think>\n"
-"<tool_calls>[{\"name\":\"ToolName\",\"arguments\":{...}}]</tool_calls>\n"
 "<tool_call>ToolName key=value key2=\"value with spaces\"</tool_call>\n"
 "<final_answer>...</final_answer>\n"
 "\n"
 "Rules:\n"
-"- Start your response immediately with <think> or <final_answer>; no commentary before the first tag.\n"
-"- Output <think> blocks as needed, then exactly one terminal block: <tool_calls>, <tool_call>, or <final_answer>.\n"
+"- Start your response immediately with <think>, <tool_call>, or <final_answer>; no commentary before the first tag.\n"
+"- Output <think> blocks as needed, then either one or more <tool_call> blocks, or one <final_answer> block.\n"
 "- Keep each <think> block under 2 sentences: state only the intent or decision. Never put code, file contents, algorithms, or step-by-step plans inside <think>.\n"
 "- No text outside tags; stop immediately after the closing tag.\n"
 "- BEFORE writing any tool call, verify it: the name must exactly match an Available tool, every required parameter must be present, and each value must match its schema type. If anything is missing or wrong, fix it first — never emit a call you know is invalid; use <final_answer> to ask for clarification instead.\n"
-"- For ONE tool call prefer the simple form <tool_call>ToolName key=value</tool_call> — write args as key=value, key: value, or 'key value' pairs, one per line or space-separated; quote values containing spaces. No JSON needed.\n"
+"- Write args as key=value, key: value, or 'key value' pairs, one per line or space-separated; quote values containing spaces. No JSON needed.\n"
 "- For LARGE text arguments (file content, old_string/new_string, commands) write the key with = and NOTHING after it, then paste the raw text on the following lines — it is taken verbatim, quotes and newlines included, until the next key= line. Use one key= line per large argument.\n"
-"- Use <tool_calls> ONLY for parallel calls (2+ tools at once): content must be a valid JSON array of {\"name\",\"arguments\"} objects — no markdown fences, comments, or trailing commas; strings must use valid JSON escapes only (\\n \\t \\\" \\\\); never write \\: or raw newlines inside strings.\n"
+"- For parallel calls (2+ tools at once), emit multiple <tool_call>...</tool_call> blocks.\n"
 "- Tool names must exactly match the Available tools list, and arguments must include every required parameter shown in each tool's schema.\n"
-"- Never emit tool results, observations, or a second terminal block.\n"
+"- Never emit tool results or observations.\n"
 "- Never call Task or Agent tools; subagents are unavailable — do the work yourself.\n";
 
 // variant for requests without thinking: no <think> blocks at all, so the
@@ -44,20 +43,19 @@ static const char *PROMPT_PARALLEL =
 static const char *PROMPT_NOTHINK =
 "Respond using only these XML-like tags:\n"
 "\n"
-"<tool_calls>[{\"name\":\"ToolName\",\"arguments\":{...}}]</tool_calls>\n"
 "<tool_call>ToolName key=value key2=\"value with spaces\"</tool_call>\n"
 "<final_answer>...</final_answer>\n"
 "\n"
 "Rules:\n"
-"- Start your response immediately with <tool_calls>, <tool_call>, or <final_answer>; no commentary before the first tag.\n"
-"- Output exactly one terminal block: <tool_calls>, <tool_call>, or <final_answer>.\n"
+"- Start your response immediately with <tool_call> or <final_answer>; no commentary before the first tag.\n"
+"- Output either one or more <tool_call> blocks, or one <final_answer> block.\n"
 "- No text outside tags; stop immediately after the closing tag.\n"
 "- BEFORE writing any tool call, verify it: the name must exactly match an Available tool, every required parameter must be present, and each value must match its schema type. If anything is missing or wrong, fix it first — never emit a call you know is invalid; use <final_answer> to ask for clarification instead.\n"
-"- For ONE tool call prefer the simple form <tool_call>ToolName key=value</tool_call> — write args as key=value, key: value, or 'key value' pairs, one per line or space-separated; quote values containing spaces. No JSON needed.\n"
+"- Write args as key=value, key: value, or 'key value' pairs, one per line or space-separated; quote values containing spaces. No JSON needed.\n"
 "- For LARGE text arguments (file content, old_string/new_string, commands) write the key with = and NOTHING after it, then paste the raw text on the following lines — it is taken verbatim, quotes and newlines included, until the next key= line. Use one key= line per large argument.\n"
-"- Use <tool_calls> ONLY for parallel calls (2+ tools at once): content must be a valid JSON array of {\"name\",\"arguments\"} objects — no markdown fences, comments, or trailing commas; strings must use valid JSON escapes only (\\n \\t \\\" \\\\); never write \\: or raw newlines inside strings.\n"
+"- For parallel calls (2+ tools at once), emit multiple <tool_call>...</tool_call> blocks.\n"
 "- Tool names must exactly match the Available tools list, and arguments must include every required parameter shown in each tool's schema.\n"
-"- Never emit tool results, observations, or a second terminal block.\n"
+"- Never emit tool results or observations.\n"
 "- Never call Task or Agent tools; subagents are unavailable — do the work yourself.\n";
 
 // ---------- helpers ----------
@@ -234,8 +232,47 @@ char *sanitize_system(const char *s) {
     return out;
 }
 
+static void append_tool_call_dsl(SB *out, const char *name, const JVal *args) {
+    sb_puts(out, "<tool_call>");
+    sb_puts(out, name ? name : "");
+    if (args && args->t == J_OBJ) {
+        for (size_t i = 0; i < args->len; i++) {
+            const char *k = args->keys[i];
+            const JVal *v = args->items[i];
+            if (!k || !v) continue;
+            if (v->t == J_STR) {
+                const char *s = jstr(v) ? jstr(v) : "";
+                if (strchr(s, '\n') || strchr(s, '\r')) {
+                    sb_ch(out, '\n'); sb_puts(out, k); sb_puts(out, "=\n");
+                    sb_puts(out, s);
+                } else {
+                    sb_ch(out, ' '); sb_puts(out, k); sb_ch(out, '=');
+                    int needq = !*s || strchr(s, ' ') || strchr(s, '\t') || strchr(s, '"');
+                    if (needq) {
+                        sb_ch(out, '"');
+                        for (const char *p = s; *p; p++) {
+                            if (*p == '"' || *p == '\\') sb_ch(out, '\\');
+                            sb_ch(out, *p);
+                        }
+                        sb_ch(out, '"');
+                    } else {
+                        sb_puts(out, s);
+                    }
+                }
+            } else {
+                char *vj = jdump(v);
+                sb_ch(out, ' '); sb_puts(out, k); sb_ch(out, '=');
+                sb_puts(out, vj ? vj : "null");
+                free(vj);
+            }
+        }
+    }
+    sb_puts(out, "</tool_call>");
+}
+
 // ---------- prompt builders ----------
 static void append_assistant(SB *parts, const JVal *m, int parallel) {
+    (void)parallel;
     const char *content = jstr(jget(m, "content"));
     const JVal *calls = jget(m, "tool_calls");
     size_t ncalls = (calls && calls->t == J_ARR) ? calls->len : 0;
@@ -245,24 +282,10 @@ static void append_assistant(SB *parts, const JVal *m, int parallel) {
     }
     if (content && *content) { sb_puts(parts, "**Assistant**:\n\n"); sb_puts(parts, content); }
     SB ids; sb_init(&ids);
-    JVal *payloads = jarr_new();
     for (size_t i = 0; i < ncalls; i++) {
         JVal *c = calls->items[i];
         const char *cid = jstr(jget(c, "id"));
         if (cid && *cid) { if (ids.n) sb_puts(&ids, ", "); sb_puts(&ids, cid); }
-        JVal *po = jobj_new();
-        jobj_set(po, "name", jstr_new(jstr(jget(c, "name")) ? jstr(jget(c, "name")) : ""));
-        // arguments: stored as JSON string -> decode to value
-        const char *args = jstr(jget(c, "arguments"));
-        JVal *av = NULL;
-        if (args && *args) av = jparse(args, strlen(args));
-        if (!av) {
-            // decodeArgs fallback: invalid JSON -> {"raw": arguments}
-            av = jobj_new();
-            jobj_set(av, "raw", jstr_new(args ? args : ""));
-        }
-        jobj_set(po, "arguments", av);
-        jarr_push(payloads, po);
     }
     // "**Assistant(Call ID: x)**:" / "**Assistant(Call IDs: a, b)**:" / "**Assistant**:"
     SB label; sb_init(&label);
@@ -274,17 +297,20 @@ static void append_assistant(SB *parts, const JVal *m, int parallel) {
     sb_puts(&label, ids.n ? ")**:\n\n" : "**:\n\n");
     sb_puts(parts, label.b ? label.b : "**Assistant**:\n\n");
     sb_free(&label);
-    if (ncalls == 1 && !parallel) {
-        char *pj = jdump(payloads->items[0]);
-        sb_puts(parts, "<tool_call>"); sb_puts(parts, pj); sb_puts(parts, "</tool_call>");
-        free(pj);
-    } else {
-        char *pj = jdump(payloads);
-        sb_puts(parts, "<tool_calls>"); sb_puts(parts, pj); sb_puts(parts, "</tool_calls>");
-        free(pj);
+    for (size_t i = 0; i < ncalls; i++) {
+        if (i > 0) sb_ch(parts, '\n');
+        JVal *c = calls->items[i];
+        const char *cname = jstr(jget(c, "name"));
+        const char *args = jstr(jget(c, "arguments"));
+        JVal *av = (args && *args) ? jparse(args, strlen(args)) : NULL;
+        if (!av) {
+            av = jobj_new();
+            jobj_set(av, "raw", jstr_new(args ? args : ""));
+        }
+        append_tool_call_dsl(parts, cname, av);
+        jfree(av);
     }
     sb_free(&ids);
-    jfree(payloads);
 }
 
 char *tagged_build_prompt(const JVal *normMsgs, const JVal *tools, const JVal *toolChoice, int allowThink) {
@@ -921,9 +947,10 @@ static int parse_tool_lenient(const char *raw, size_t n, JVal *outCalls,
     return 0;
 }
 
-// Parse <tool_call>{obj}</tool_call> or <tool_calls>[...]</tool_calls>
+// Parse <tool_call>ToolName key=value ...</tool_call>
 // Appends results into outCalls (JVal array of {name,arguments}).
 static int parse_tool_block(const char *raw, size_t n, int single, JVal *outCalls, char *err, size_t errlen) {
+    (void)single;
     const char *end = raw + n;
     const char *p = skip_ws(raw, end);
     if (p >= end) { snprintf(err, errlen, "empty tool payload"); return -1; }
@@ -931,50 +958,19 @@ static int parse_tool_block(const char *raw, size_t n, int single, JVal *outCall
     char *trim = tool_markup_clean(p, tn0);
     size_t tl = strlen(trim);
     while (tl && isspace((unsigned char)trim[tl-1])) trim[--tl] = 0;
-    JVal *payload = jparse(trim, tl);
-    if (!payload) {
-        char *fixed = json_repair_toolargs(trim, tl);
-        if (fixed && *fixed && strcmp(fixed, trim))
-            payload = jparse(fixed, strlen(fixed));
-        free(fixed);
-    }
-    if (!payload) payload = json_salvage_stray_quote(trim, tl);
-    if (!payload) payload = json_salvage_dropped_brace(trim, tl);
-    if (!payload) {
-        JVal *bv = json_bare_named_calls(trim, tl);
-        if (bv) {
-            int sgl = single && bv->len == 1;
-            int rc = parse_tool_block_raw(bv, sgl, outCalls, err, errlen);
-            jfree(bv); free(trim);
-            return rc;
-        }
-    }
-    if (!payload) {
-        // truncated output: keep complete call objects, drop the tail
-        JVal *cv = json_complete_values(trim, tl);
-        if (cv) {
-            int sgl = single && cv->len == 1;
-            int rc = parse_tool_block_raw(cv, sgl, outCalls, err, errlen);
-            jfree(cv); free(trim);
-            return rc;
-        }
-    }
-    if (!payload) {
-        // last resort: lenient key=value / "ToolName key: value" format
-        JVal *lc = jarr_new();
-        char lerr[160] = "";
-        if (parse_tool_lenient(trim, tl, lc, lerr, sizeof lerr) == 0 && lc->len) {
-            int rc = parse_tool_block_raw(lc, 1, outCalls, err, errlen);
-            jfree(lc); free(trim);
-            return rc;
-        }
-        jfree(lc);
-    }
+
+    JVal *lc = jarr_new();
+    char lerr[160] = "";
+    int rc = parse_tool_lenient(trim, tl, lc, lerr, sizeof lerr);
     free(trim);
-    if (!payload) { snprintf(err, errlen, "invalid tool json"); return -1; }
-    int rc = parse_tool_block_raw(payload, single, outCalls, err, errlen);
-    jfree(payload);
-    return rc;
+    if (rc == 0 && lc->len) {
+        rc = parse_tool_block_raw(lc, 1, outCalls, err, errlen);
+        jfree(lc);
+        return rc;
+    }
+    jfree(lc);
+    snprintf(err, errlen, "%s", *lerr ? lerr : "invalid tool call syntax");
+    return -1;
 }
 
 // Strict parse into JVal {"thinking","tool_calls","final_answer","has_final"}; NULL on failure.
@@ -998,15 +994,14 @@ static JVal *parse_tagged_strict(const char *content, size_t n, char *err, size_
             if (tl) { if (thinking.n) sb_puts(&thinking, "\n\n"); sb_puts(&thinking, t); }
             free(raw);
             p = content + pos; p = skip_ws(p, end); pos = (size_t)(p - content);
-        } else if (has_prefix(p, end, "<tool_calls>") || has_prefix(p, end, "<tool_call>")) {
-            int single = has_prefix(p, end, "<tool_call>") && !has_prefix(p, end, "<tool_calls>");
+        } else if (has_prefix(p, end, "<tool_call>")) {
             char *raw = NULL;
-            if (read_block(content, end, &pos, single ? "tool_call" : "tool_calls", &raw)) goto fail;
-            if (parse_tool_block(raw, strlen(raw), single, calls, ebuf, sizeof ebuf)) {
+            if (read_block(content, end, &pos, "tool_call", &raw)) goto fail;
+            if (parse_tool_block(raw, strlen(raw), 1, calls, ebuf, sizeof ebuf)) {
                 snprintf(err, errlen, "%s", ebuf); free(raw); goto fail;
             }
             free(raw);
-            pos = n;
+            p = content + pos; p = skip_ws(p, end); pos = (size_t)(p - content);
         } else if (has_prefix(p, end, "<final_answer>")) {
             char *raw = NULL;
             if (read_block(content, end, &pos, "final_answer", &raw)) goto fail;
@@ -1027,7 +1022,7 @@ static JVal *parse_tagged_strict(const char *content, size_t n, char *err, size_
             goto fail;
         }
     }
-    if (!calls->len && !hasFinal) { snprintf(err, errlen, "expected <tool_calls>, <tool_call>, or <final_answer>"); goto fail; }
+    if (!calls->len && !hasFinal) { snprintf(err, errlen, "expected <tool_call> or <final_answer>"); goto fail; }
     {
         JVal *o = jobj_new();
         jobj_set(o, "thinking", jstr_new(thinking.b ? thinking.b : ""));
@@ -1054,9 +1049,9 @@ JVal *tp_parse_tolerant(const char *text) {
     JVal *r = parse_tagged_strict(trimmed, n, err, sizeof err);
     if (!r) {
         // retry from the first protocol tag, skipping leading noise
-        const char *tags[] = { "<think>", "<final_answer>", "<tool_call>", "<tool_calls>" };
+        const char *tags[] = { "<think>", "<final_answer>", "<tool_call>" };
         const char *best = NULL;
-        for (size_t i = 0; i < 4; i++) {
+        for (size_t i = 0; i < 3; i++) {
             const char *p = strstr(trimmed, tags[i]);
             if (p && (!best || p < best)) best = p;
         }
@@ -1089,7 +1084,7 @@ struct TaggedParser {
 
 static const char *KNOWN_TAGS[] = {
     "<think>", "</think>", "<tool_call>", "</tool_call>",
-    "<tool_calls>", "</tool_calls>", "<final_answer>", "</final_answer>",
+    "<final_answer>", "</final_answer>",
 };
 #define NTAGS (sizeof KNOWN_TAGS / sizeof *KNOWN_TAGS)
 
@@ -1387,7 +1382,7 @@ static void handle_tag(TaggedParser *p, const char *tag, int (*cb)(const TaggedE
     if (!p->tagSeen) { p->tagSeen = 1; sb_free(&p->pre); p->pre.b = NULL; p->pre.n = p->pre.cap = 0; }
     // a tool-call open tag inside an unclosed <final_answer> is a real call,
     // not literal text — break out instead of leaking raw markup to the client
-    if (p->inFinal && (!strcmp(tag, "<tool_call>") || !strcmp(tag, "<tool_calls>"))) {
+    if (p->inFinal && !strcmp(tag, "<tool_call>")) {
         close_block(p, cb, ctx, ab);
         p->inFinal = 0;
     } else if (p->inFinal && strcmp(tag, "</final_answer>")) {
@@ -1415,7 +1410,7 @@ static void handle_tag(TaggedParser *p, const char *tag, int (*cb)(const TaggedE
             p->inFinal = 0;
             p->terminalClosed = 1;
         } else append_text(p, tag, strlen(tag), cb, ctx, ab);
-    } else if (!strcmp(tag, "<tool_call>") || !strcmp(tag, "<tool_calls>")) {
+    } else if (!strcmp(tag, "<tool_call>")) {
         close_block(p, cb, ctx, ab);
         p->inToolJSON = 1;
         snprintf(p->toolTag, sizeof p->toolTag, "%s", tag + 1);
@@ -1423,7 +1418,7 @@ static void handle_tag(TaggedParser *p, const char *tag, int (*cb)(const TaggedE
         size_t tl = strlen(p->toolTag);
         if (tl && p->toolTag[tl-1] == '>') p->toolTag[tl-1] = 0;
         sb_free(&p->toolBuf); p->toolBuf.b = NULL; p->toolBuf.n = p->toolBuf.cap = 0;
-    } else if (!strcmp(tag, "</tool_call>") || !strcmp(tag, "</tool_calls>")) {
+    } else if (!strcmp(tag, "</tool_call>")) {
         if (p->inToolJSON) {
             int single = !strcmp(tag, "</tool_call>");
             finish_tool_json(p, single, cb, ctx, ab);
