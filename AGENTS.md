@@ -29,7 +29,7 @@ Accounts are stored encrypted and rotated when one hits its limit.
 
 ```sh
 cd ~/.ctok
-make                              # produces ./ctok + libctok_*.dylib
+make                              # produces ./ctok + src/libctok_*.dylib + libs/libctok_prov_*.dylib
 make install                      # deploys to ~/.claude-pool/bin/
 ./ctok refresh                    # reset account state + restart proxy
 ```
@@ -83,7 +83,16 @@ Claude Code ──ANTHROPIC_BASE_URL=127.0.0.1:8317──> ctok proxy
   (encrypt-then-MAC), CommonCrypto. Same format the addon exports.
 - **`pool.c/h`** — pool state (`pool.tok`), passphrase → derived key cache,
   account helpers (`acctj_*`)
-- **`claude.c/h`** — upstream client, one `ClaudeAcct` per account:
+- **`acct.c` + `acct_int.h`** — provider-agnostic `ClaudeAcct` wrapper
+  (account JSON node, mutex, status/cooldown accessors, cookie-jar seeding)
+  used for every account type regardless of translator
+- **`prov.c/h`** — provider dylib loader. Each translator builds its own
+  dylib under `libs/libctok_prov_<name>.<ext>` (`claude`, `gemini`
+  [api+web], `acp` [agy+devin], `oauth`, `chatgpt`, `openai`), dlopen'd at
+  runtime via `dlsym`. Missing dylib never crashes: calls fail with
+  `no translater found can't be used`, routing skips those accounts, and
+  `ctok list` tags them. `CTOK_PROV_DIR` overrides the search dir.
+- **`claude.c/h`** — claude.ai translator (provider dylib):
   curl-impersonate `chrome146` TLS fingerprint, cookie jar per account,
   per-account `anthropic-anonymous-id`/`device-id` (deterministic from email),
   warmup, `/api/account` (org/models/plan), conversation create/delete,

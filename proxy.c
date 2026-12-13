@@ -10,6 +10,7 @@
 #include "openai.h"
 #include "tagged.h"
 #include "order.h"
+#include "prov.h"
 #include "geminiweb.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -2106,6 +2107,7 @@ static int try_pick_types(const char *const *types, size_t ntypes, const char *c
         for (size_t i = 0; i < ntypes; i++)
             if (provider_match(types[i], tp, aj)) { match = 1; break; }
         if (!match) skip = 1;
+        else if (!ctok_prov_available(tp)) skip = 1;   // translator dylib not loaded
         else if (acct_cd(ca) > now_ms()) skip = 1;
         else if (!acct_usable_locked(aj)) skip = 1;
         else if (!strcmp(tp, "claude") && crank && crank[idx] >= g_claudeMax) skip = 1;

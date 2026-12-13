@@ -92,6 +92,17 @@ static int spawn_proc(const char *bin, char *const argv[], const char *cwd, AcpP
         close(in_p[0]); close(in_p[1]);
         close(out_p[0]); close(out_p[1]);
         close(err_p[0]); close(err_p[1]);
+        // don't let our own LLM-gateway env leak into the child CLI —
+        // an agy/devin backend calling back into ctok would loop forever
+        unsetenv("AGY_LLM_GATEWAY_URL");
+        unsetenv("AGY_LLM_GATEWAY_MODELS");
+        unsetenv("AGY_LLM_GATEWAY_EXTRA_MODELS");
+        unsetenv("AGY_LLM_GATEWAY_WIRE_PROTOCOL");
+        unsetenv("AGY_LLM_GATEWAY_PROXY_URL");
+        unsetenv("AGY_LLM_GATEWAY_CA_CERT");
+        unsetenv("AGY_LLM_GATEWAY_CLIENT_CERT");
+        unsetenv("AGY_LLM_GATEWAY_TIER_PRO");
+        unsetenv("AGY_LLM_GATEWAY_TIER_FLASH_LITE");
         if (cwd && *cwd) (void)chdir(cwd);
         execv(bin, argv);
         _exit(127);

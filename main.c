@@ -18,6 +18,7 @@ int cmd_mcp(int argc, char **argv);
 #include "openai.h"
 #include "proxy.h"
 #include "order.h"
+#include "prov.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -87,6 +88,7 @@ static void print_accounts(JVal *pool, int verbose) {
         printf("%2zu. [%-6s] %-28s %-10s %s", i + 1, tp,
                email && *email ? email : "(unknown)",
                status ? status : "?", name && *name ? name : "");
+        if (!ctok_prov_available(tp)) printf("  [no translater found can't be used]");
         if (cd > now) {
             long mins = (cd - now) / 60000;
             printf("  [cooldown %ldm]", mins);
