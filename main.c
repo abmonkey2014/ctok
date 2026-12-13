@@ -3,7 +3,7 @@
 //   ctok import <file.tok>   import addon-exported encrypted token bundle
 //   ctok list                show pooled accounts
 //   ctok unlock / lock       manage the cached pool key
-//   ctok serve [--port N] [--daemon]   run the local proxy
+//   ctok serve [--port N] [--daemon] [--fast]   run the local proxy
 //   ctok setup               create profile + claude wrapper, offer PATH replace
 //   ctok uninstall           restore original claude, remove wrapper
 //   ctok status              pool + proxy status
@@ -15,6 +15,7 @@ int cmd_mcp(int argc, char **argv);
 #include "gemini.h"
 #include "chatgpt.h"
 #include "acp.h"
+#include "openai.h"
 #include "proxy.h"
 #include "order.h"
 #include <stdio.h>
@@ -184,6 +185,7 @@ static int cmd_models(int argc, char **argv) {
     if (!strcmp(tp, "gemini")) rc = gemini_refresh_models(a, &inv, err, sizeof err);
     else if (!strcmp(tp, "chatgpt")) rc = chatgpt_refresh_models(a, err, sizeof err);
     else if (!strcmp(tp, "agy") || !strcmp(tp, "devin")) rc = acp_refresh_models(a, err, sizeof err);
+    else if (!strcmp(tp, "openai")) rc = openai_refresh_models(a, err, sizeof err);
     else { fprintf(stderr, "no model refresh for type %s\n", tp); jfree(p); return 1; }
     if (rc) { fprintf(stderr, "%s refresh failed: %s\n", id ? id : "?", err); jfree(p); return 1; }
     const JVal *ms = jget(a, "models");
@@ -223,7 +225,14 @@ static int cmd_routes(int argc, char **argv) {
         OrderEntry ents[16];
         int n = order_resolve(argv[i], ents, 16);
         printf("%s -> ", argv[i]);
-        if (!n) { printf("(no route)\n"); continue; }
+        if (!n) {
+            char pid[64] = {0};
+            const char *colon = strchr(argv[i], ':');
+            if (colon) snprintf(pid, sizeof pid, "%.*s", (int)(colon - argv[i]), argv[i]);
+            else snprintf(pid, sizeof pid, "%s", argv[i]);
+            if (openai_provider(pid)) { printf("%s\n", pid); continue; }
+            printf("(no route)\n"); continue;
+        }
         for (int j = 0; j < n; j++) {
             if (j) printf(" > ");
             printf("%s", ents[j].provider);
@@ -258,6 +267,51 @@ static int cmd_add_gemini(int argc, char **argv) {
     if (rc) { fprintf(stderr, "failed to save pool\n"); return 1; }
     restart_proxy();
     printf("Added/updated %d Gemini key(s); proxy restarted.\n", added);
+    return 0;
+}
+
+static int cmd_add_openai(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr, "usage: ctok add-openai <provider-id> [key] [--account-id ID] [--base-url URL] [--name NAME]\n");
+        return 2;
+    }
+    const char *pid = argv[1];
+    const OpenProvider *p = openai_provider(pid);
+    if (!p) {
+        fprintf(stderr, "unknown provider '%s'; run `ctok providers`\n", pid);
+        return 2;
+    }
+    const char *key = (argc > 2 && argv[2][0] != '-') ? argv[2] : NULL;
+    if (!key && p->authEnv) key = getenv(p->authEnv);
+    const char *aid = NULL, *bu = NULL, *name = NULL;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--account-id") && i + 1 < argc) aid = argv[++i];
+        else if (!strcmp(argv[i], "--base-url") && i + 1 < argc) bu = argv[++i];
+        else if (!strcmp(argv[i], "--name") && i + 1 < argc) name = argv[++i];
+    }
+    JVal *pool = load_pool_or_err();
+    if (!pool) return 1;
+    char err[256] = {0};
+    if (pool_upsert_openai(pool, pid, key ? key : "", aid, bu, name, err, sizeof err)) {
+        fprintf(stderr, "add-openai failed: %s\n", err);
+        jfree(pool);
+        return 1;
+    }
+    if (pool_save_current(pool)) { fprintf(stderr, "failed to save pool\n"); jfree(pool); return 1; }
+    jfree(pool);
+    restart_proxy();
+    printf("Added %s (models discovered); proxy restarted.\n", pid);
+    return 0;
+}
+
+static int cmd_providers(int argc, char **argv) {
+    (void)argc; (void)argv;
+    printf("%-22s %-3s %-24s %-8s %s\n", "id", "prio", "auth-env", "tools", "base-url");
+    for (int i = 0; i < openai_provider_count(); i++) {
+        const OpenProvider *p = openai_provider_at(i);
+        printf("%-22s %-3d %-24s %-8s %s\n", p->id, p->priority,
+               p->authEnv ? p->authEnv : "(none)", p->tools ? "yes" : "no", p->baseUrl);
+    }
     return 0;
 }
 
@@ -469,6 +523,7 @@ static int cmd_serve(int argc, char **argv) {
             port = atoi(argv[i]);
             if (port < 1 || port > 65535) { fprintf(stderr, "bad port: %s\n", argv[i]); return 2; }
         } else if (!strcmp(argv[i], "--daemon")) daemon = 1;
+        else if (!strcmp(argv[i], "--fast")) setenv("CTOK_FAST", "1", 1);
         else { fprintf(stderr, "unknown option: %s\n", argv[i]); return 2; }
     }
     if (port_healthy(port)) {
@@ -874,10 +929,12 @@ int main(int argc, char **argv) {
             "  ctok remove <idx|id>     remove an account from pool\n"
             "  ctok refresh             reset account state + restart proxy\n"
             "  ctok list                list accounts\n"
-            "  ctok models <idx|id>    refresh + list models for one account\n"
+             "  ctok providers          list OpenAI-compatible providers\n"
+             "  ctok add-openai <id> [key] [--account-id ID] [--base-url URL] [--name NAME]\n"
+             "  ctok models <idx|id>    refresh + list models for one account\n"
             "  ctok routes [model...]  show provider order from order.json\n"
             "  ctok unlock|lock         key cache\n"
-            "  ctok serve [--port N] [--daemon]\n"
+             "  ctok serve [--port N] [--daemon] [--fast]\n"
             "  ctok setup               install claude wrapper + profile\n"
             "  ctok setup-codex         configure Codex CLI (~/.codex/config.toml)\n"
             "  ctok setup-aider         configure Aider (~/.aider.conf.yml)\n"
@@ -901,6 +958,8 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "add-oauth")) return cmd_add_oauth(argc - 1, argv + 1);
     if (!strcmp(cmd, "add-chatgpt")) return cmd_add_chatgpt(argc - 1, argv + 1);
     if (!strcmp(cmd, "add-gemini-web")) return cmd_add_gemini_web(argc - 1, argv + 1);
+    if (!strcmp(cmd, "add-openai")) return cmd_add_openai(argc - 1, argv + 1);
+    if (!strcmp(cmd, "providers")) return cmd_providers(argc - 1, argv + 1);
     if (!strcmp(cmd, "remove") || !strcmp(cmd, "rm")) return cmd_remove(argc - 1, argv + 1);
     if (!strcmp(cmd, "refresh")) return cmd_refresh(argc - 1, argv + 1);
     if (!strcmp(cmd, "list")) return cmd_list(argc - 1, argv + 1);

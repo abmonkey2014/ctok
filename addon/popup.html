@@ -21,6 +21,13 @@
   <button id="b-oauth">Add OAuth</button>
 </div>
 
+<h2>OpenAI-compatible providers</h2>
+<div class="row"><label>Provider <select id="provider"></select></label></div>
+<div class="row" id="provider-url-row"><small id="provider-url"></small></div>
+<div class="row"><label>API key/token (or leave blank for anon/local) <input id="openai-key" placeholder="paste key; or auto-scan current tab"></label></div>
+<div class="row"><label>Cloudflare Account ID (Workers AI only) <input id="cf-account" placeholder="CF account id"></label></div>
+<div class="btns"><button id="b-capture">Capture current site</button> <button id="b-add-provider">Add provider</button></div>
+
 <h2>Accounts <span id="count"></span></h2>
 <ul id="list"></ul>
 
@@ -28,6 +35,7 @@
 <button id="b-export">Export .tok</button>
 <div id="msg"></div>
 <script src="ctk1.js"></script>
+<script src="providers.js"></script>
 <script src="popup.js"></script>
 </body>
 </html>

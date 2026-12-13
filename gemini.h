@@ -22,10 +22,14 @@ int gemini_refresh_models(JVal *acctJson, int *invalid_key, char *err, size_t er
 char *gemini_pick_model(const JVal *acctJson, const char *clientModel, int *wantThink,
                         char *thinkLevel, size_t tlCap);
 
-// Best-model selection for apiKey accounts: returns cached "bestModel" or probes the
-// top-ranked candidate models with a minimal generateContent request and caches the
-// winner in acctJson["bestModel"]. Returns malloc'd model id, or NULL (err set) —
-// caller should fall back to gemini_pick_model. Web-session accounts always get NULL.
+// Probe the top-ranked candidate models with a minimal generateContent request.
+// Read-only: safe to call on a snapshot of an account (background prewarm).
+// Returns malloc'd model id, or NULL (err set). Web sessions always get NULL.
+char *gemini_best_probe(const JVal *acctJson, char *err, size_t errlen);
+
+// Best-model selection for apiKey accounts: returns cached "bestModel" or probes
+// via gemini_best_probe and caches the winner in acctJson["bestModel"].
+// Caller should fall back to gemini_pick_model on NULL.
 char *gemini_best_model(JVal *acctJson, char *err, size_t errlen);
 
 // Run streaming completion against Gemini v1beta :streamGenerateContent?alt=sse.

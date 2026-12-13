@@ -11,6 +11,8 @@ Multi-provider account pool proxy and CLI for Claude Code.
 - Tagged `<tool_call>Name key=value</tool_call>` DSL with silent self-healing retries
 - Modular shared-library build (`libctok_core`, `libctok_tagged`, `libctok_providers`, `libctok_proxy`)
 - Built-in MCP stdio server (`ctok mcp`)
+- Requested models are honored when a pool provider can actually serve them; if none can, the normal fallback chain applies
+- Background model/best-model warming so requests don't pay refresh or probing latency; `CTOK_FAST` / `ctok serve --fast` for low-latency mode
 
 ## Build & Install (macOS / Linux)
 
@@ -24,7 +26,7 @@ Requires `curl-impersonate` (`brew install curl-impersonate` on macOS).
 ## CLI Usage
 
 ```sh
-ctok serve [--port 8317] [--daemon]
+ctok serve [--port 8317] [--daemon] [--fast]
 ctok status
 ctok list
 ctok refresh
@@ -39,6 +41,23 @@ ctok setup-llm             # Datasette llm CLI
 ctok setup-openwebui       # Open WebUI
 ctok setup-env             # Generic Anthropic/OpenAI env vars
 ```
+
+## Model requests & speed
+
+Clients can send any model id in `model` (including a provider prefix such as
+`gemini:gemini-2.5-flash`). ctok first tries only providers whose cached model
+catalogs list that exact model, then falls back to the normal `order.json`
+chain if no provider can serve it. The real upstream model is still reported in
+the response and `[ctok] served …` log.
+
+Cooldown waits are capped at 2 s so an exhausted pool returns an error quickly
+instead of holding the request for minutes. Use `CTOK_FAST=1` (or
+`ctok serve --fast`) to skip cooldown waits entirely, prewarm every 30 s, and
+abort stalled upstream streams (under 200 B/s for 30 s).
+
+`GET /v1/teapot` returns 418, unknown routes return a longer 404 message, and
+upstream transport failures return a longer 500 message. Normal requests are
+unaffected.
 
 ## Releases
 

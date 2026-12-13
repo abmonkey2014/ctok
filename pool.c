@@ -4,6 +4,7 @@
 #include "acp.h"
 #include "oauth.h"
 #include "chatgpt.h"
+#include "openai.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -215,6 +216,11 @@ int pool_import(const char *tokpath, const char *pass, char *err, size_t errlen)
             hasCred = (ak && *ak) || (gck && gck->t == J_ARR && gck->len > 0);
         }
         else if (!strcmp(tp, "oauth")) hasCred = jstr(jget(a, "token")) != NULL;
+        else if (!strcmp(tp, "openai")) {
+            const OpenProvider *op = openai_provider(jstr(jget(a, "providerId")));
+            hasCred = jstr(jget(a, "apiKey")) != NULL || (op && !op->authEnv) ||
+                      (op && op->authEnv && getenv(op->authEnv) != NULL);
+        }
         else hasCred = (cookies && cookies->t == J_ARR && cookies->len > 0) ||
                        jstr(jget(a, "accessToken")) != NULL;
         if (!hasCred) continue;
@@ -242,6 +248,15 @@ int pool_import(const char *tokpath, const char *pass, char *err, size_t errlen)
         if (otok) jobj_set(t, "token", jstr_new(otok));
         const char *cat = jstr(jget(a, "accessToken"));
         if (cat) jobj_set(t, "accessToken", jstr_new(cat));
+        // generic OpenAI-compatible provider fields
+        const char *pid = jstr(jget(a, "providerId"));
+        if (pid) jobj_set(t, "providerId", jstr_new(pid));
+        const char *bu = jstr(jget(a, "baseUrl"));
+        if (bu) jobj_set(t, "baseUrl", jstr_new(bu));
+        const char *aid = jstr(jget(a, "accountId"));
+        if (aid) jobj_set(t, "accountId", jstr_new(aid));
+        const char *dm = jstr(jget(a, "defaultModel"));
+        if (dm) jobj_set(t, "defaultModel", jstr_new(dm));
         // keep the full cookie set for the upstream jar
         if (cookies && cookies->t == J_ARR) {
             JVal *cp = jarr_new();
@@ -393,6 +408,43 @@ int pool_upsert_gemini(JVal *pool, const char *apiKey, const char *name, char *e
     jobj_set(t, "status", jstr_new("active"));
     int inv = 0;
     if (gemini_refresh_models(t, &inv, err, errlen)) {
+        if (!ex) jfree(t);
+        return -1;
+    }
+    if (!ex) jarr_push(accs, t);
+    return 0;
+}
+
+int pool_upsert_openai(JVal *pool, const char *providerId, const char *apiKey,
+                       const char *accountId, const char *baseUrlOverride,
+                       const char *name, char *err, size_t errlen) {
+    const OpenProvider *p = openai_provider(providerId);
+    if (!p) { snprintf(err, errlen, "unknown provider: %s", providerId ? providerId : ""); return -1; }
+    unsigned long h = 1469598103934665603UL;
+    for (const unsigned char *s = (const unsigned char *)(apiKey ? apiKey : providerId); *s; s++) {
+        h ^= *s; h *= 1099511628211UL;
+    }
+    char id[80], label[96];
+    snprintf(id, sizeof id, "%s-%08lx", providerId, (unsigned long)(h & 0xffffffffUL));
+    snprintf(label, sizeof label, "%s:%s", providerId, apiKey && *apiKey ? "key" : "anon");
+    JVal *accs = pool_accounts(pool);
+    JVal *ex = acct_by_id(pool, id);
+    JVal *t = ex ? ex : jobj_new();
+    jobj_set(t, "type", jstr_new("openai"));
+    jobj_set(t, "id", jstr_new(id));
+    jobj_set(t, "providerId", jstr_new(providerId));
+    jobj_set(t, "baseUrl", jstr_new(baseUrlOverride && *baseUrlOverride ? baseUrlOverride : p->baseUrl));
+    jobj_set(t, "apiKey", jstr_new(apiKey ? apiKey : ""));
+    if (accountId && *accountId) jobj_set(t, "accountId", jstr_new(accountId));
+    if (p->defaultModel) jobj_set(t, "defaultModel", jstr_new(p->defaultModel));
+    jobj_set(t, "email", jstr_new(label));
+    jobj_set(t, "name", jstr_new(name && *name ? name : providerId));
+    jobj_set(t, "plan", jstr_new("openai-compatible"));
+    jobj_set(t, "cd", jnum_new(0));
+    jobj_set(t, "cds", jnum_new(0));
+    jobj_set(t, "cdSrc", jstr_new(""));
+    jobj_set(t, "status", jstr_new("active"));
+    if (openai_refresh_models(t, err, errlen)) {
         if (!ex) jfree(t);
         return -1;
     }

@@ -38,7 +38,12 @@ int pool_is_unlocked(void);
 // helpers over pool JSON
 JVal *pool_accounts(JVal *pool);
 JVal *acct_by_id(JVal *pool, const char *id);
-const char *acctj_type(const JVal *acct);     // "claude" (default), "gemini", "agy", "devin", "chatgpt", "oauth"
+const char *acctj_type(const JVal *acct);     // "claude" (default), "gemini", "agy", "devin", "chatgpt", "oauth", "openai"
+
+// Add/update a generic OpenAI-compatible provider account.
+int pool_upsert_openai(JVal *pool, const char *providerId, const char *apiKey,
+                       const char *accountId, const char *baseUrlOverride,
+                       const char *name, char *err, size_t errlen);
 const char *acctj_session_key(JVal *acct);   // "sessionKey" field
 long acctj_cd(JVal *acct);                   // cooldown-until ms, 0 = ready
 int acctj_ready(JVal *acct);

@@ -23,7 +23,7 @@ OUT = src
 
 CORE_OBJS = $(OUT)/json.o $(OUT)/tok.o $(OUT)/order.o $(OUT)/order_json.o
 TAGGED_OBJS = $(OUT)/tagged.o
-PROV_OBJS = $(OUT)/pool.o $(OUT)/claude.o $(OUT)/gemini.o $(OUT)/geminiweb.o $(OUT)/acp.o $(OUT)/oauth.o $(OUT)/chatgpt.o
+PROV_OBJS = $(OUT)/pool.o $(OUT)/claude.o $(OUT)/gemini.o $(OUT)/geminiweb.o $(OUT)/acp.o $(OUT)/oauth.o $(OUT)/chatgpt.o $(OUT)/openai.o
 PROXY_OBJS = $(OUT)/proxy.o $(OUT)/mcp.o
 MAIN_OBJS = $(OUT)/main.o
 

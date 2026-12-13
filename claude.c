@@ -244,6 +244,10 @@ static long claude_req(ClaudeAcct *a, const char *method, const char *url,
     curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, method);
     curl_easy_setopt(h, CURLOPT_TIMEOUT, 300L);
     curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 30L);
+    if (getenv("CTOK_FAST")) {
+        curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 200L);
+        curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, 30L);
+    }
     curl_easy_setopt(h, CURLOPT_COOKIEFILE, a->jar);
     curl_easy_setopt(h, CURLOPT_COOKIEJAR, a->jar);
     curl_easy_setopt(h, CURLOPT_USERAGENT, UA);
@@ -322,6 +326,10 @@ static long claude_req_body(AcctNet n, const char *method, const char *url,
     curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, method);
     curl_easy_setopt(h, CURLOPT_TIMEOUT, 120L);
     curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 30L);
+    if (getenv("CTOK_FAST")) {
+        curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 200L);
+        curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, 30L);
+    }
     curl_easy_setopt(h, CURLOPT_COOKIEFILE, n.jar);
     curl_easy_setopt(h, CURLOPT_COOKIEJAR, n.jar);
     curl_easy_setopt(h, CURLOPT_USERAGENT, UA);

@@ -137,6 +137,10 @@ static long gw_call(const char *jar, const char *method, const char *url,
     curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, method);
     curl_easy_setopt(h, CURLOPT_TIMEOUT, method[0] == 'P' ? 300L : 60L);
     curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 30L);
+    if (getenv("CTOK_FAST")) {
+        curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 200L);
+        curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, 30L);
+    }
     curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 0L);   // /sorry redirects = bot check
     curl_easy_setopt(h, CURLOPT_ACCEPT_ENCODING, "");

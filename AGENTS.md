@@ -58,7 +58,7 @@ Requires curl-impersonate: `brew install curl-impersonate` (headers in
 | `ctok remove <idx\|id>` | Remove an account |
 | `ctok refresh` | Reset status/cooldowns/model cache on non-expired accounts, restart proxy |
 | `ctok unlock` / `lock` | Manage cached pool key (`.key`) |
-| `ctok serve [--port N] [--daemon]` | Run proxy (LaunchAgent runs this at login) |
+| `ctok serve [--port N] [--daemon] [--fast]` | Run proxy (LaunchAgent runs this at login); `--fast` sets `CTOK_FAST=1` |
 | `ctok setup` | Install claude wrapper + profile; offers to replace `claude` on PATH |
 | `ctok uninstall` | Restore real `claude` binary, remove wrapper |
 | `ctok status` | Pool + proxy health |
@@ -151,6 +151,20 @@ Claude Code ──ANTHROPIC_BASE_URL=127.0.0.1:8317──> ctok proxy
   field supported for cookie-less accounts) → `POST /backend-api/conversation`
   SSE → translated to synthetic Anthropic events. One 401 retry with a fresh
   token; conversations deleted async (PATCH `is_visible:false`).
+- **Requested-model routing**: explicit `model` values get a strict pass
+  (`pick_account` → `pool_has_model` → `acct_has_model` → `try_route_entries`
+  `strict=1`) that only considers providers whose cached catalogs list that id
+  (prefix/`-thinking`/date normalized), then the original fallback pass. Pin
+  mode (`CTOK_ONLY_PROVIDER`) keeps its old `auto` behavior.
+- **Speed / prewarm**: `prewarm_thread` refreshes stale catalogs (gemini 10 min,
+  agy/devin/chatgpt 6 h) and probes `gemini_best_probe` off the request path on
+  a JSON snapshot (throttled by `bestTriedAt`, 10 min), so requests don't pay
+  refresh/probe latency. Cooldown holds are capped at 2 s. `CTOK_FAST=1`
+  (or `ctok serve --fast`) skips cooldown holds, prewarms every 30 s, and adds
+  `CURLOPT_LOW_SPEED_LIMIT/TIME` (200 B/s, 30 s) to upstream handles.
+- **Joke responses** (always on, off hot path): `GET /v1/teapot` → 418, unknown
+  routes → longer 404 text, upstream transport failures → longer 500 text. No
+  crashes, floods, or obfuscated payloads.
 - **`order.c/h` + `order.json`** — data-driven model→provider routing.
   `order.json` is embedded into the binary at build time (Makefile generates
   `order_json.c`); edit it + `make` to change routing, no C changes needed.

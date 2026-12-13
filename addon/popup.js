@@ -207,9 +207,92 @@ async function doExport() {
   }
 }
 
+function providerById(id) {
+  return (typeof CTOK_PROVIDERS !== "undefined" ? CTOK_PROVIDERS : []).find(p => p.id === id) || null;
+}
+
+function initProviders() {
+  const sel = $("provider");
+  if (!sel || typeof CTOK_PROVIDERS === "undefined") return;
+  sel.innerHTML = "";
+  for (const p of CTOK_PROVIDERS) {
+    const opt = document.createElement("option");
+    opt.value = p.id;
+    opt.textContent = `${p.name} (${p.id})`;
+    sel.appendChild(opt);
+  }
+  const show = () => {
+    const p = providerById(sel.value);
+    const url = $("provider-url");
+    if (url) url.textContent = p ? `Base URL: ${p.baseUrl}` : "";
+  };
+  sel.onchange = show;
+  show();
+  currentHost().then(host => {
+    const match = (typeof CTOK_PROVIDERS !== "undefined" ? CTOK_PROVIDERS : []).find(p => (p.hosts || []).some(h => host === h || host.endsWith("." + h)));
+    if (match) { sel.value = match.id; show(); msg(`Detected ${match.name} for ${host}.`); }
+  }).catch(() => {});
+}
+
+async function detectProviderByHost(host) {
+  const list = (typeof CTOK_PROVIDERS !== "undefined" ? CTOK_PROVIDERS : []);
+  return list.find(p => (p.hosts || []).some(h => host === h || host.endsWith("." + h)));
+}
+
+async function captureProviderKey(p) {
+  const host = await currentHost();
+  const tab = await currentTab();
+  if (!tab) return [];
+  const hostMatch = (p.hosts || []).some(h => host === h || host.endsWith("." + h));
+  if (!hostMatch && (p.patterns || []).length === 0) return [];
+  try {
+    const res = await browser.tabs.sendMessage(tab.id, { type: "ctok:findKeys", patterns: p.patterns || [] });
+    return (res && res.keys) || [];
+  } catch (e) { return []; }
+}
+
+async function addOpenAIProvider(autoCapture) {
+  const sel = $("provider");
+  const p = providerById(sel ? sel.value : "");
+  if (!p) { msg("Select a provider."); return; }
+  let key = $("openai-key").value.trim();
+  if (!key && autoCapture) {
+    const keys = await captureProviderKey(p);
+    if (keys.length === 1) key = keys[0];
+    else if (keys.length > 1) { $("openai-key").value = keys[0]; msg(`Found ${keys.length} candidate keys; first filled in field — review then click Add provider.`); return; }
+  }
+  const host = await currentHost();
+  const hostMatch = (p.hosts || []).some(h => host === h || host.endsWith("." + h));
+  if (!key && p.env && !hostMatch) {
+    msg(`Paste an API key for ${p.name} (or open its site and click Capture current site).`);
+    return;
+  }
+  const st = await store.get();
+  const seed = key || `${p.id}|${host || "anon"}`;
+  const id = await shaId(p.id, seed);
+  const acct = {
+    id, type: "openai", providerId: p.id, baseUrl: p.baseUrl,
+    uuid: "", email: p.env ? `${p.id}:key` : `${p.id}:anon`,
+    name: $("label").value.trim() || p.name,
+    cd: 0, cds: 0, cdSrc: "", usage: null, nc: 0,
+  };
+  if (key) acct.apiKey = key;
+  const cf = $("cf-account").value.trim();
+  if (cf) acct.accountId = cf;
+  if (p.defaultModel) acct.defaultModel = p.defaultModel;
+  st.accounts = st.accounts.filter(a => a.id !== id);
+  st.accounts.push(acct);
+  await store.set(st);
+  msg(`${p.name} ${key ? "key" : "account"} added (${id}).`);
+  render();
+}
+
 $("b-claude").onclick = () => addClaude().catch(fail);
 $("b-chatgpt").onclick = () => addChatGPT().catch(fail);
 $("b-gemini").onclick = () => addGemini().catch(fail);
 $("b-oauth").onclick = () => addOAuth().catch(fail);
+$("b-capture").onclick = () => addOpenAIProvider(true).catch(fail);
+$("b-add-provider").onclick = () => addOpenAIProvider(false).catch(fail);
 $("b-export").onclick = () => doExport().catch(fail);
+initProviders();
 render();

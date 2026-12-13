@@ -114,6 +114,10 @@ static CURL *gemini_curl(const char *url) {
     curl_easy_setopt(h, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 30L);
     curl_easy_setopt(h, CURLOPT_TIMEOUT, 300L);
+    if (getenv("CTOK_FAST")) {
+        curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 200L);
+        curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, 30L);
+    }
     if (g_share) curl_easy_setopt(h, CURLOPT_SHARE, g_share);
     return h;
 }
@@ -418,11 +422,11 @@ static int probe_model(const char *key, const char *id) {
     return st == 200 ? 1 : 0;
 }
 
-char *gemini_best_model(JVal *acctJson, char *err, size_t errlen) {
+// Probe the top-ranked candidates without mutating acctJson. Safe to run on a
+// snapshot tree from the background prewarm thread.
+char *gemini_best_probe(const JVal *acctJson, char *err, size_t errlen) {
     if (err && errlen) err[0] = 0;
     if (geminiweb_is_web(acctJson)) return NULL;
-    const char *cached = jstr(jget(acctJson, "bestModel"));
-    if (cached && *cached) return strdup(cached);
     const char *key = jstr(jget(acctJson, "apiKey"));
     if (!key || !*key) { if (err && errlen) snprintf(err, errlen, "missing apiKey"); return NULL; }
     const JVal *models = jget(acctJson, "models");
@@ -451,11 +455,15 @@ char *gemini_best_model(JVal *acctJson, char *err, size_t errlen) {
     for (size_t i = 0; i < cn; i++) free(cands[i].id);
     free(cands);
 
-    if (!winner) {
-        if (err && errlen) snprintf(err, errlen, "no gemini model probe succeeded");
-        return NULL;
-    }
-    jobj_set(acctJson, "bestModel", jstr_new(winner));
+    if (!winner && err && errlen) snprintf(err, errlen, "no gemini model probe succeeded");
+    return winner;
+}
+
+char *gemini_best_model(JVal *acctJson, char *err, size_t errlen) {
+    const char *cached = jstr(jget(acctJson, "bestModel"));
+    if (cached && *cached) return strdup(cached);
+    char *winner = gemini_best_probe(acctJson, err, errlen);
+    if (winner) jobj_set(acctJson, "bestModel", jstr_new(winner));
     return winner;
 }
 

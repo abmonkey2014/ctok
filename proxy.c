@@ -7,6 +7,7 @@
 #include "acp.h"
 #include "oauth.h"
 #include "chatgpt.h"
+#include "openai.h"
 #include "tagged.h"
 #include "order.h"
 #include "geminiweb.h"
@@ -39,6 +40,15 @@ static char g_pinModel[160] = {0};
 static char g_bind[64] = "127.0.0.1";
 // CTOK_CLAUDE_MAX: cap how many claude pool accounts serve traffic (0 = all).
 static int g_claudeMax;
+// CTOK_FAST / --fast: prefer latency over patience (no cooldown hold, faster
+// prewarm, early abort for stalled upstreams).
+static int g_fast;
+// Jokey error/teapot responses, off the hot path.
+#define JOKE_404 "404 not found: used to exist, but an AI agent somehow got into this repo and broke something."
+#define JOKE_500 "Internal error: if you are seeing this, the TCP/IP stack may have died."
+#define JOKE_418 "uhhh i am bored in my c code thats why i am a teapot now"
+static const char *strip_provider_prefix(const char *m);
+static int acct_has_model(const JVal *aj, const char *want);
 // gemini-web fabrication guard: it has no tool calling, so every request
 // carrying tools that it serves comes back as text-only confabulation.
 // N strikes -> cool the provider down for an hour (auto-remove).
@@ -2046,11 +2056,16 @@ static int provider_match(const char *pid, const char *tp, JVal *aj) {
     }
     if (!strcmp(pid, "gemini_web"))
         return !strcmp(tp, "gemini") && geminiweb_is_web(aj);
+    if (openai_provider(pid)) {
+        if (strcmp(tp, "openai")) return 0;
+        const char *ap = jstr(jget(aj, "providerId"));
+        return ap && !strcmp(ap, pid);
+    }
     return !strcmp(tp, pid);
 }
 
 static int try_pick_types(const char *const *types, size_t ntypes, const char *clientModel,
-                          const char *modelOverride, int exactClaudeOpus,
+                          const char *modelOverride, int exactClaudeOpus, int strictModel,
                           ClaudeAcct **cap, char **modelOut,
                           int *thinkOut, char *thinkLevelOut, size_t tlCap) {
     if (!g_pool) return 0;
@@ -2094,6 +2109,11 @@ static int try_pick_types(const char *const *types, size_t ntypes, const char *c
         else if (acct_cd(ca) > now_ms()) skip = 1;
         else if (!acct_usable_locked(aj)) skip = 1;
         else if (!strcmp(tp, "claude") && crank && crank[idx] >= g_claudeMax) skip = 1;
+        // Explicit model request: only let providers that actually list it
+        // serve it. Providers that silently alias (chatgpt/oauth/claude)
+        // must not steal a request another provider can serve exactly.
+        else if (strictModel && clientModel && strcmp(clientModel, "auto") &&
+                 strcmp(clientModel, "pool") && !acct_has_model(aj, clientModel)) skip = 1;
         acct_unlock(ca);
         if (skip) continue;
 
@@ -2105,6 +2125,7 @@ static int try_pick_types(const char *const *types, size_t ntypes, const char *c
             else if (!strcmp(tp, "devin")) reqModel = "swe-2-high";
             else if (!strcmp(tp, "chatgpt")) reqModel = "gpt-5";
             else if (!strcmp(tp, "oauth")) reqModel = "claude-sonnet-4-5";
+            else if (!strcmp(tp, "openai")) reqModel = "auto";
             // order.json per-provider model override (auto/pool requests only)
             if (modelOverride && *modelOverride) reqModel = modelOverride;
         }
@@ -2222,6 +2243,30 @@ static int try_pick_types(const char *const *types, size_t ntypes, const char *c
             return 1;
         }
 
+        if (!strcmp(tp, "openai")) {
+            char err[256] = {0};
+            int needRef = 0;
+            acct_lock(ca);
+            const JVal *ms = jget(aj, "models");
+            long mat = jnum(jget(aj, "modelsAt"), 0);
+            if (!ms || ms->t != J_ARR || !ms->len || now_ms() - mat > 600000) needRef = 1;
+            int rc = needRef ? openai_refresh_models(aj, err, sizeof err) : 0;
+            char *m = rc == 0 ? openai_pick_model(aj, reqModel) : NULL;
+            acct_unlock(ca);
+            if (rc) {
+                fprintf(stderr, "[ctok] %s models refresh failed: %s\n", tp, err);
+                acct_set_status(ca, "error"); acct_set_cd(ca, now_ms() + 120000);
+                acct_lock(ca); jobj_set(aj, "cdSrc", jstr_new("error")); acct_unlock(ca);
+                proxy_save_pool();
+                continue;
+            }
+            if (!m) continue;
+            pthread_mutex_lock(&g_mu); g_rr = (int)((idx + 1) % n); pthread_mutex_unlock(&g_mu);
+            *cap = ca; *modelOut = m; *thinkOut = 0;
+            if (thinkLevelOut && tlCap) thinkLevelOut[0] = 0;
+            return 1;
+        }
+
         if (!strcmp(tp, "oauth")) {
             // last-resort provider: no warmup/models gate, straight to api.anthropic.com
             char *m = oauth_pick_model(reqModel);
@@ -2249,44 +2294,70 @@ static const char *strip_provider_prefix(const char *m) {
     return m;
 }
 
-// returns 1 if picked; fills ca/model/think/thinkLevel.
-// Routing is data-driven: order_resolve() maps the client model to an ordered
-// provider list from order.json; each entry is tried in priority order —
-// provider 1 is fully exhausted (all accounts cooldowns/pick failures) before
-// provider 2 is attempted. Per-entry "model" is the upstream model used only
-// for auto/pool requests.
-static int pick_account(const char *clientModel, const char *prio,
-                        ClaudeAcct **cap, char **modelOut,
-                        int *thinkOut, char *thinkLevelOut, size_t tlCap,
-                        char *usedProv, size_t upCap) {
-    if (!g_pool) return 0;
-    const char *m = (clientModel && *clientModel) ? clientModel : "claude-sonnet-4-5";
-
-    // single-provider pinning (gemini-cli port): skip order.json entirely
-    if (g_onlyProvider[0]) {
-        OrderEntry e; memset(&e, 0, sizeof e);
-        snprintf(e.provider, sizeof e.provider, "%s", g_onlyProvider);
-        snprintf(e.model, sizeof e.model, "%s", g_pinModel);
-        const char *t[] = { e.provider };
-        int ok = try_pick_types(t, 1, "auto", e.model, 0,
-                                cap, modelOut, thinkOut, thinkLevelOut, tlCap);
-        if (ok && usedProv) snprintf(usedProv, upCap, "%s", e.provider);
-        return ok;
+// Compare model ids ignoring a leading "<provider>:" route prefix, a trailing
+// "-thinking" marker and a trailing YYYYMMDD snapshot date. Catalogs store
+// bare ids ("claude-sonnet-4-5"), clients often send a dated/thinking variant.
+static void model_norm(const char *in, char *out, size_t cap) {
+    if (!in || !cap) { if (cap) out[0] = 0; return; }
+    in = strip_provider_prefix(in);
+    snprintf(out, cap, "%s", in);
+    size_t n = strlen(out);
+    if (n > 9 && out[n - 9] == '-') {
+        int digits = 1;
+        for (size_t i = n - 8; i < n; i++) if (out[i] < '0' || out[i] > '9') digits = 0;
+        if (digits) out[n - 9] = 0;
     }
+    n = strlen(out);
+    if (n > 9 && !strcmp(out + n - 9, "-thinking")) out[n - 9] = 0;
+}
 
-    OrderEntry ents[16];
-    int n = order_resolve(m, ents, 16);
-    if (!n) return 0;
-    const char *mForPick = strip_provider_prefix(m);
+// True when an account's cached catalog lists the requested model.
+static int acct_has_model(const JVal *aj, const char *want) {
+    if (!aj || !want || !*want) return 0;
+    const JVal *ms = jget(aj, "models");
+    if (!ms || ms->t != J_ARR) return 0;
+    char w[192];
+    model_norm(want, w, sizeof w);
+    if (!*w) return 0;
+    for (size_t i = 0; i < ms->len; i++) {
+        const char *id = jstr(jget(ms->items[i], "id"));
+        if (!id || !*id) continue;
+        char c[192];
+        model_norm(id, c, sizeof c);
+        if (!strcmp(w, c)) return 1;
+    }
+    return 0;
+}
 
-    // per-request priority: try that provider first (with its chain model
-    // override if present), then the normal resolved order minus the dupe
+// Is the requested model available anywhere in the pool right now?
+static int pool_has_model(const char *want) {
+    JVal *accs = g_pool ? pool_accounts(g_pool) : NULL;
+    if (!accs) return 0;
+    for (size_t i = 0; i < accs->len; i++) {
+        ClaudeAcct *ca = acct_for(i, accs->items[i]);
+        acct_lock(ca);
+        const char *st = jstr(jget(accs->items[i], "status"));
+        int bad = st && !strcmp(st, "expired");
+        int has = !bad && acct_has_model(accs->items[i], want);
+        acct_unlock(ca);
+        if (has) return 1;
+    }
+    return 0;
+}
+
+// Walk the resolved provider chain once. strict=1 skips providers whose
+// catalogs do not list the requested model; strict=0 is the original fallback.
+static int try_route_entries(const OrderEntry *ents, int n, const char *prio,
+                             const char *mForPick, int strict,
+                             ClaudeAcct **cap, char **modelOut,
+                             int *thinkOut, char *thinkLevelOut, size_t tlCap,
+                             char *usedProv, size_t upCap) {
     if (prio && *prio) {
         const char *pmodel = "";
         for (int i = 0; i < n; i++)
             if (!strcmp(ents[i].provider, prio)) { pmodel = ents[i].model; break; }
         const char *t[] = { prio };
-        if (try_pick_types(t, 1, mForPick, pmodel, 0,
+        if (try_pick_types(t, 1, mForPick, pmodel, 0, strict,
                            cap, modelOut, thinkOut, thinkLevelOut, tlCap)) {
             if (usedProv) snprintf(usedProv, upCap, "%s", prio);
             return 1;
@@ -2304,13 +2375,69 @@ static int pick_account(const char *clientModel, const char *prio,
             continue;
         }
         const char *t[] = { ents[i].provider };
-        if (try_pick_types(t, 1, mForPick, ents[i].model, 0,
+        if (try_pick_types(t, 1, mForPick, ents[i].model, 0, strict,
                            cap, modelOut, thinkOut, thinkLevelOut, tlCap)) {
             if (usedProv) snprintf(usedProv, upCap, "%s", ents[i].provider);
             return 1;
         }
     }
     return 0;
+}
+
+// returns 1 if picked; fills ca/model/think/thinkLevel.
+// Routing is data-driven: order_resolve() maps the client model to an ordered
+// provider list from order.json; each entry is tried in priority order —
+// provider 1 is fully exhausted (all accounts cooldowns/pick failures) before
+// provider 2 is attempted. Per-entry "model" is the upstream model used only
+// for auto/pool requests.
+//
+// Explicit model requests get two passes: first only providers whose cached
+// catalog lists that exact model (so a provider that would silently alias to
+// a different model can't win), then the original chain as a fallback when
+// nobody can serve the requested model right now.
+static int pick_account(const char *clientModel, const char *prio,
+                        ClaudeAcct **cap, char **modelOut,
+                        int *thinkOut, char *thinkLevelOut, size_t tlCap,
+                        char *usedProv, size_t upCap) {
+    if (!g_pool) return 0;
+    const char *m = (clientModel && *clientModel) ? clientModel : "claude-sonnet-4-5";
+
+    // single-provider pinning (gemini-cli port): skip order.json entirely
+    if (g_onlyProvider[0]) {
+        OrderEntry e; memset(&e, 0, sizeof e);
+        snprintf(e.provider, sizeof e.provider, "%s", g_onlyProvider);
+        snprintf(e.model, sizeof e.model, "%s", g_pinModel);
+        const char *t[] = { e.provider };
+        int ok = try_pick_types(t, 1, "auto", e.model, 0, 0,
+                                cap, modelOut, thinkOut, thinkLevelOut, tlCap);
+        if (ok && usedProv) snprintf(usedProv, upCap, "%s", e.provider);
+        return ok;
+    }
+
+    OrderEntry ents[16];
+    int n = order_resolve(m, ents, 16);
+    if (!n) {
+        // OpenAI-compatible providers are routed by "<id>:" or bare "<id>".
+        char pid[64] = {0};
+        const char *colon = strchr(m, ':');
+        if (colon) snprintf(pid, sizeof pid, "%.*s", (int)(colon - m), m);
+        else snprintf(pid, sizeof pid, "%s", m);
+        if (!openai_provider(pid)) return 0;
+        snprintf(ents[0].provider, sizeof ents[0].provider, "%s", pid);
+        ents[0].model[0] = 0;
+        n = 1;
+    }
+    const char *mForPick = strip_provider_prefix(m);
+    int explicit = strcmp(m, "auto") && strcmp(m, "pool");
+    int strict = explicit && pool_has_model(mForPick);
+    if (strict && getenv("CTOK_DEBUG"))
+        fprintf(stderr, "[ctok] model %s: strict provider match\n", mForPick);
+    if (strict && try_route_entries(ents, n, prio, mForPick, 1,
+                                    cap, modelOut, thinkOut, thinkLevelOut, tlCap,
+                                    usedProv, upCap)) return 1;
+    return try_route_entries(ents, n, prio, mForPick, 0,
+                             cap, modelOut, thinkOut, thinkLevelOut, tlCap,
+                             usedProv, upCap);
 }
 
 // earliest future cooldown among usable accounts; 0 if none
@@ -2382,7 +2509,8 @@ static void http_json(Client *c, long code, const char *json) {
     int hl = snprintf(hdr, sizeof hdr,
         "HTTP/1.1 %ld %s\r\ncontent-type: application/json\r\ncontent-length: %zu\r\nconnection: close\r\n\r\n",
         code, code == 200 ? "OK" : code == 400 ? "Bad Request" : code == 404 ? "Not Found" :
-        code == 429 ? "Too Many Requests" : code == 503 ? "Service Unavailable" : "Error",
+        code == 418 ? "I'm a teapot" : code == 429 ? "Too Many Requests" :
+        code == 503 ? "Service Unavailable" : "Error",
         strlen(json));
     csend(c, hdr, (size_t)hl);
     csend(c, json, strlen(json));
@@ -2459,6 +2587,8 @@ static int try_complete(Req *r, ClaudeAcct *ca, const char *model, int think,
         rc = chatgpt_complete(acct_json(ca), model, promptText, opts, &cb, err, errlen, &hs, &r->retryAfterMs);
     } else if (!strcmp(tp, "oauth")) {
         rc = oauth_complete(acct_json(ca), model, promptText, opts, &cb, err, errlen, &hs, &r->retryAfterMs, invalidKey);
+    } else if (!strcmp(tp, "openai")) {
+        rc = openai_complete(acct_json(ca), model, promptText, opts, &cb, err, errlen, &hs, &r->retryAfterMs, invalidKey);
     } else {
         rc = acct_complete(ca, model, think, promptText, opts, &cb, err, errlen, &hs);
     }
@@ -2657,7 +2787,11 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             long cd = earliest_cd_ms();
             long remain = deadline - now_ms();
             if (!cd || cd - now_ms() > remain) break;
+            // Don't hold a client for 30+ minutes waiting on a cooldown:
+            // return the exhaustion error (with ETA) so the caller retries.
+            if (g_fast) break;
             long wait = cd - now_ms();
+            if (wait > 2000) wait = 2000;
             for (long s = 0; s < wait; s += 500) usleep(500000);
             continue;
         }
@@ -3747,7 +3881,7 @@ static void handle_gemini(Client *c, const char *path, const char *body, size_t 
     }
 
     LB *up = gem_upstream(body, blen, model, wantStream);
-    if (!up) { json_err(c, 502, "upstream request failed"); return; }
+    if (!up) { json_err(c, 500, JOKE_500); return; }
 
     if (!wantStream) {
         // drain full body, translate JSON
@@ -3762,7 +3896,7 @@ static void handle_gemini(Client *c, const char *path, const char *body, size_t 
                     upn, up->buf ? up->buf : "");
         }
         lb_close(up); free(up);
-        if (!js) { json_err(c, 502, "bad upstream response"); return; }
+        if (!js) { json_err(c, 500, JOKE_500); return; }
         http_json(c, 200, js);
         free(js);
         return;
@@ -3978,7 +4112,9 @@ static void *conn_thread(void *arg) {
     sb_free(&hdr);
 
     // route
-    if (!strcmp(method, "GET") && !strncmp(path, "/health", 7)) {
+    if (!strcmp(method, "GET") && !strncmp(path, "/v1/teapot", 10)) {
+        http_json(&c, 418, "{\"error\":{\"type\":\"teapot\",\"message\":\"" JOKE_418 "\"}}");
+    } else if (!strcmp(method, "GET") && !strncmp(path, "/health", 7)) {
         http_json(&c, 200, "{\"ok\":true}");
     } else if (!strcmp(method, "GET") && !strncmp(path, "/v1/models", 10)) {
         handle_models(&c);
@@ -3992,7 +4128,7 @@ static void *conn_thread(void *arg) {
     } else if (!strcmp(method, "POST") && !strncmp(path, "/v1/messages", 12)) {
         handle_messages(&c, body ? body : "", blen);
     } else {
-        json_err(&c, 404, "not found");
+        json_err(&c, 404, JOKE_404);
     }
     free(body);
     close(fd);
@@ -4011,15 +4147,36 @@ static void *prewarm_thread(void *arg) {
             long now = now_ms();
             for (size_t i = 0; i < n; i++) {
                 ClaudeAcct *ca = acct_for(i, accs->items[i]);
+                JVal *aj = accs->items[i];
                 acct_lock(ca);
                 int skip = acct_cd(ca) > now;
-                if (!acct_usable_locked(accs->items[i])) skip = 1;
+                if (!acct_usable_locked(aj)) skip = 1;
                 char tp[24] = {0};
-                snprintf(tp, sizeof tp, "%s", acctj_type(accs->items[i]));
-                const JVal *ms = jget(accs->items[i], "models");
+                snprintf(tp, sizeof tp, "%s", acctj_type(aj));
+                const JVal *ms = jget(aj, "models");
                 int hasModels = ms && ms->t == J_ARR && ms->len > 0;
+                long mat = jnum(jget(aj, "modelsAt"), 0);
+                // Mirror the request-path freshness windows so a request never
+                // stalls on a stale catalog refresh.
+                int needRef = 0;
+                if (!strcmp(tp, "gemini") || !strcmp(tp, "openai"))
+                    needRef = !hasModels || now - mat > 600000;
+                else if (!strcmp(tp, "agy") || !strcmp(tp, "devin") || !strcmp(tp, "chatgpt"))
+                    needRef = !hasModels || now - mat > 6 * 3600000L;
+                // Probe gemini's best model in the background: a request would
+                // otherwise pay up to 8 sequential 1-token probes. Retry a
+                // failed probe at most every 10 minutes.
+                int wantBest = !needRef && !strcmp(tp, "gemini") &&
+                               !geminiweb_is_web(aj) && hasModels &&
+                               !jstr(jget(aj, "bestModel")) &&
+                               now - jnum(jget(aj, "bestTriedAt"), 0) > 600000;
+                JVal *snap = NULL;
+                if (wantBest) {
+                    char *dump = jdump(aj);
+                    if (dump) { snap = jparse(dump, strlen(dump)); free(dump); }
+                }
                 acct_unlock(ca);
-                if (skip) continue;
+                if (skip) { if (snap) jfree(snap); continue; }
                 char err[256] = {0};
                 if (!strcmp(tp, "claude")) {
                     if (acct_ready_upstream(ca, err, sizeof err)) {
@@ -4027,16 +4184,30 @@ static void *prewarm_thread(void *arg) {
                         acct_lock(ca); snprintf(em, sizeof em, "%s", acct_email(ca)); acct_unlock(ca);
                         fprintf(stderr, "[ctok] prewarm %s: %s\n", em, err);
                     }
-                } else if (!hasModels) {
+                } else if (needRef) {
                     acct_lock(ca);
                     int inv = 0;
-                    if (!strcmp(tp, "gemini")) gemini_refresh_models(accs->items[i], &inv, err, sizeof err);
-                    else if (!strcmp(tp, "agy") || !strcmp(tp, "devin")) acp_refresh_models(accs->items[i], err, sizeof err);
+                    if (!strcmp(tp, "gemini")) gemini_refresh_models(aj, &inv, err, sizeof err);
+                    else if (!strcmp(tp, "agy") || !strcmp(tp, "devin")) acp_refresh_models(aj, err, sizeof err);
+                    else if (!strcmp(tp, "chatgpt")) chatgpt_refresh_models(aj, err, sizeof err);
+                    else if (!strcmp(tp, "openai")) openai_refresh_models(aj, err, sizeof err);
                     acct_unlock(ca);
+                }
+                if (snap) {
+                    char berr[256] = {0};
+                    char *best = gemini_best_probe(snap, berr, sizeof berr);
+                    jfree(snap);
+                    acct_lock(ca);
+                    jobj_set(aj, "bestTriedAt", jnum_new((double)now_ms()));
+                    if (best) jobj_set(aj, "bestModel", jstr_new(best));
+                    acct_unlock(ca);
+                    if (best && getenv("CTOK_DEBUG"))
+                        fprintf(stderr, "[ctok] prewarm gemini best model: %s\n", best);
+                    free(best);
                 }
             }
         }
-        sleep(60);
+        sleep(g_fast ? 30 : 60);
     }
     return NULL;
 }
@@ -4051,6 +4222,7 @@ int proxy_serve(int port, char *err, size_t errlen) {
     if (bd && *bd) snprintf(g_bind, sizeof g_bind, "%s", bd);
     const char *cm = getenv("CTOK_CLAUDE_MAX");
     if (cm) g_claudeMax = atoi(cm);
+    g_fast = getenv("CTOK_FAST") ? 1 : 0;
     // init account wrappers count
     if (g_pool) {
         JVal *accs = pool_accounts(g_pool);
