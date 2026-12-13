@@ -254,45 +254,55 @@ int ctok_prov_available(const char *type) {
 
 // ---------- forwarding shims (same signatures as the provider headers) ----------
 int acct_ready_upstream(ClaudeAcct *a, char *err, size_t errlen) {
+    prov_ensure();
     if (!S_claude.ready) { snprintf(err, errlen, "%s", PROV_ERR); return -1; }
     return S_claude.ready(a, err, errlen);
 }
 char *acct_pick_model(ClaudeAcct *a, const char *clientModel, int *think) {
+    prov_ensure();
     return S_claude.pick ? S_claude.pick(a, clientModel, think) : NULL;
 }
 int acct_complete(ClaudeAcct *a, const char *model, int think, const char *promptText,
                   JVal *opts, ClaudeCB *cb, char *err, size_t errlen, long *http_status) {
+    prov_ensure();
     if (!S_claude.complete) { snprintf(err, errlen, "%s", PROV_ERR); return -1; }
     return S_claude.complete(a, model, think, promptText, opts, cb, err, errlen, http_status);
 }
 void acct_delete_conv(ClaudeAcct *a, const char *convId) {
+    prov_ensure();
     if (S_claude.del_conv) S_claude.del_conv(a, convId);
 }
 
 int gemini_refresh_models(JVal *acctJson, int *invalid_key, char *err, size_t errlen) {
+    prov_ensure();
     if (!S_gemini.refresh) { snprintf(err, errlen, "%s", PROV_ERR); return -1; }
     return S_gemini.refresh(acctJson, invalid_key, err, errlen);
 }
 char *gemini_pick_model(const JVal *acctJson, const char *clientModel, int *wantThink,
                         char *thinkLevel, size_t tlCap) {
+    prov_ensure();
     return S_gemini.pick ? S_gemini.pick(acctJson, clientModel, wantThink, thinkLevel, tlCap) : NULL;
 }
 char *gemini_best_probe(const JVal *acctJson, char *err, size_t errlen) {
+    prov_ensure();
     if (!S_gemini.best_probe) { snprintf(err, errlen, "%s", PROV_ERR); return NULL; }
     return S_gemini.best_probe(acctJson, err, errlen);
 }
 char *gemini_best_model(JVal *acctJson, char *err, size_t errlen) {
+    prov_ensure();
     if (!S_gemini.best_model) { snprintf(err, errlen, "%s", PROV_ERR); return NULL; }
     return S_gemini.best_model(acctJson, err, errlen);
 }
 int gemini_complete(const JVal *acctJson, const char *model, int wantThink, const char *thinkLevel,
                     const JVal *anthReq, const char *promptText, GeminiCB *cb, char *err, size_t errlen,
                     long *http_status, long *retryAfterMs, int *invalid_key) {
+    prov_ensure();
     if (!S_gemini.complete) { snprintf(err, errlen, "%s", PROV_ERR); return -1; }
     return S_gemini.complete(acctJson, model, wantThink, thinkLevel, anthReq, promptText, cb,
                              err, errlen, http_status, retryAfterMs, invalid_key);
 }
 void gemini_key_meta(const char *apiKey, char *idOut, size_t idCap, char *labelOut, size_t lblCap) {
+    prov_ensure();
     if (S_gemini.key_meta) { S_gemini.key_meta(apiKey, idOut, idCap, labelOut, lblCap); return; }
     unsigned long h = 1469598103934665603UL;
     for (const unsigned char *s = (const unsigned char *)(apiKey ? apiKey : ""); *s; s++) {
@@ -302,54 +312,66 @@ void gemini_key_meta(const char *apiKey, char *idOut, size_t idCap, char *labelO
     snprintf(labelOut, lblCap, "gemini:unavailable");
 }
 int geminiweb_is_web(const JVal *acctJson) {
+    prov_ensure();
     return S_gemini.web_is_web ? S_gemini.web_is_web(acctJson) : 0;
 }
 
 int acp_refresh_models(JVal *acctJson, char *err, size_t errlen) {
+    prov_ensure();
     if (!S_acp.refresh) { snprintf(err, errlen, "%s", PROV_ERR); return -1; }
     return S_acp.refresh(acctJson, err, errlen);
 }
 char *acp_pick_model(const JVal *acctJson, const char *clientModel, int *thinkOut) {
+    prov_ensure();
     return S_acp.pick ? S_acp.pick(acctJson, clientModel, thinkOut) : NULL;
 }
 int acp_complete(const JVal *acctJson, const char *model, int think, const char *promptText,
                  const JVal *tools, ClaudeCB *cb, char *err, size_t errlen, long *retryAfterMs) {
+    prov_ensure();
     if (!S_acp.complete) { snprintf(err, errlen, "%s", PROV_ERR); return -1; }
     return S_acp.complete(acctJson, model, think, promptText, tools, cb, err, errlen, retryAfterMs);
 }
 char *acp_resolve_bin(const JVal *acctJson) {
+    prov_ensure();
     return S_acp.resolve_bin ? S_acp.resolve_bin(acctJson) : NULL;
 }
 
 int oauth_refresh_models(JVal *acctJson, char *err, size_t errlen) {
+    prov_ensure();
     if (!S_oauth.refresh) { snprintf(err, errlen, "%s", PROV_ERR); return -1; }
     return S_oauth.refresh(acctJson, err, errlen);
 }
 char *oauth_pick_model(const char *clientModel) {
+    prov_ensure();
     return S_oauth.pick ? S_oauth.pick(clientModel) : NULL;
 }
 int oauth_complete(JVal *acctJson, const char *model, const char *promptText,
                    JVal *opts, ClaudeCB *cb, char *err, size_t errlen,
                    long *http_status, long *retryAfterMs, int *invalid_key) {
+    prov_ensure();
     if (!S_oauth.complete) { snprintf(err, errlen, "%s", PROV_ERR); return -1; }
     return S_oauth.complete(acctJson, model, promptText, opts, cb, err, errlen,
                             http_status, retryAfterMs, invalid_key);
 }
 
 int chatgpt_ensure_token(JVal *acctJson, char *err, size_t errlen) {
+    prov_ensure();
     if (!S_chatgpt.ensure_token) { snprintf(err, errlen, "%s", PROV_ERR); return -1; }
     return S_chatgpt.ensure_token(acctJson, err, errlen);
 }
 int chatgpt_refresh_models(JVal *acctJson, char *err, size_t errlen) {
+    prov_ensure();
     if (!S_chatgpt.refresh) { snprintf(err, errlen, "%s", PROV_ERR); return -1; }
     return S_chatgpt.refresh(acctJson, err, errlen);
 }
 char *chatgpt_pick_model(const JVal *acctJson, const char *clientModel, int *thinkOut) {
+    prov_ensure();
     return S_chatgpt.pick ? S_chatgpt.pick(acctJson, clientModel, thinkOut) : NULL;
 }
 int chatgpt_complete(JVal *acctJson, const char *model, const char *promptText,
                      JVal *opts, ClaudeCB *cb, char *err, size_t errlen,
                      long *http_status, long *retryAfterMs) {
+    prov_ensure();
     if (!S_chatgpt.complete) { snprintf(err, errlen, "%s", PROV_ERR); return -1; }
     return S_chatgpt.complete(acctJson, model, promptText, opts, cb, err, errlen,
                               http_status, retryAfterMs);
@@ -369,15 +391,18 @@ char *openai_base_url(const JVal *acctJson) {
     return S_openai.base_url ? S_openai.base_url(acctJson) : NULL;
 }
 int openai_refresh_models(JVal *acctJson, char *err, size_t errlen) {
+    prov_ensure();
     if (!S_openai.refresh) { snprintf(err, errlen, "%s", PROV_ERR); return -1; }
     return S_openai.refresh(acctJson, err, errlen);
 }
 char *openai_pick_model(const JVal *acctJson, const char *clientModel) {
+    prov_ensure();
     return S_openai.pick ? S_openai.pick(acctJson, clientModel) : NULL;
 }
 int openai_complete(const JVal *acctJson, const char *model, const char *promptText,
                     JVal *opts, ClaudeCB *cb, char *err, size_t errlen,
                     long *http_status, long *retryAfterMs, int *invalid_key) {
+    prov_ensure();
     if (!S_openai.complete) { snprintf(err, errlen, "%s", PROV_ERR); return -1; }
     return S_openai.complete(acctJson, model, promptText, opts, cb, err, errlen,
                              http_status, retryAfterMs, invalid_key);

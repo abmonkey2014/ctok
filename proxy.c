@@ -92,7 +92,7 @@ static int is_agent_tool(const char *n) {
 #define AGENT_REFUSAL "can't use sub-agents dumbass"
 
 // ---------- client IO ----------
-typedef struct { int fd; int dead; char prio[64]; } Client;
+typedef struct { int fd; int dead; char prio[64]; int shim; } Client;
 
 static int csend(Client *c, const char *p, size_t n) {
     while (n) {
@@ -176,6 +176,7 @@ typedef struct {
     char prio[40];          // request "priority" provider id (tried first)
     int prioNoted;          // fallback notice already emitted
     char prioNote[300];     // "priority X exhausted — fell back to Y" text
+    int shim;               // request came through the gemini loopback shim
 } Req;
 
 // ---------- upstream SSE event -> display text ----------
@@ -1923,6 +1924,21 @@ static int gem_emit_text(Req *r, const char *txt) {
     if (!txt || !*txt) return 0;
     sb_puts(&r->raw, txt);
     if (!r->stream) return 0;
+    // tool-carrying requests: run text through the tagged parser so
+    // <tool_call> DSL becomes real tool_use blocks (gemini-web can't emit
+    // native function calls; gemini-api may still answer with DSL text)
+    if (r->hasTools && r->tp) {
+        if (r->blockOpen && r->blockKind == 1) {
+            close_thinking_signature(r);
+            stream_close_block(r);
+        }
+        if (r->seeThinkBlk) {
+            emit_delta_text(r, "text_delta", "text", "\n*end thinking*\n");
+            r->seeThinkBlk = 0;
+            stream_close_block(r);
+        }
+        return tp_feed(r->tp, txt, strlen(txt), on_tagged, r);
+    }
     if (r->blockOpen && r->blockKind == 1) close_thinking_signature(r);
     if (r->seeThinkBlk) {
         emit_delta_text(r, "text_delta", "text", "\n*end thinking*\n");
@@ -2841,6 +2857,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     // SSE setup
     Req r; memset(&r, 0, sizeof r);
     r.c = c; r.stream = stream; r.hasTools = hasTools; r.model = model; r.req = req;
+    r.shim = c->shim;
     r.seeThink = seeThink;
     r.chatKey = ckey;
     if (prio) snprintf(r.prio, sizeof r.prio, "%s", prio);
@@ -2976,7 +2993,9 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             }
             // non-stream parses at response-build time — detect tool-call
             // failures now so they can be rejected and retried with feedback
-            if (!r.toolBad && !r.stream && hasTools && !r.usedNativeGemini) {
+            int gemHasNative = r.gemCalls && r.gemCalls->t == J_ARR && r.gemCalls->len;
+            if (!r.toolBad && !r.stream && hasTools &&
+                (!r.usedNativeGemini || !gemHasNative)) {
                 const char *seg = r.raw.b ? r.raw.b + rawBefore : "";
                 size_t sl = r.raw.n - rawBefore;
                 char *segc = strndup(seg, sl);
@@ -3183,7 +3202,8 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                 sprintf(rawTextBuf, "%s\n\n%s", r.prioNote, rawText);
                 rawText = rawTextBuf;
             }
-            if (r.usedNativeGemini) {
+            int gemHasNative = r.gemCalls && r.gemCalls->t == J_ARR && r.gemCalls->len;
+            if (r.usedNativeGemini && (!hasTools || gemHasNative)) {
                 if (r.gemThink.b && r.gemThink.n) {
                     char *thClean = utf8_clean_str(r.gemThink.b, r.gemThink.n);
                     if (thClean && *thClean) {
@@ -3224,6 +3244,28 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                 const char *tf = jstr(jget(parsed, "tool_fail"));
                 if (tf && !r.toolBadWhy[0])
                     snprintf(r.toolBadWhy, sizeof r.toolBadWhy, "%s", tf);
+                // gemini providers deliver thinking via parts, not <think> DSL
+                if (r.usedNativeGemini && r.gemThink.b && r.gemThink.n) {
+                    char *thClean = utf8_clean_str(r.gemThink.b, r.gemThink.n);
+                    if (thClean && *thClean) {
+                        JVal *b = jobj_new();
+                        if (r.seeThink) {
+                            SB tb; sb_init(&tb);
+                            sb_puts(&tb, "*thinking*\n"); sb_puts(&tb, thClean);
+                            sb_puts(&tb, "\n*end thinking*\n");
+                            char *tt = sb_steal(&tb);
+                            jobj_set(b, "type", jstr_new("text"));
+                            jobj_set(b, "text", jstr_new(tt));
+                            free(tt);
+                        } else {
+                            jobj_set(b, "type", jstr_new("thinking"));
+                            jobj_set(b, "thinking", jstr_new(thClean));
+                            jobj_set(b, "signature", jstr_new(""));
+                        }
+                        jarr_push(content, b);
+                    }
+                    free(thClean);
+                }
                 const char *th = jstr(jget(parsed, "thinking"));
                 if (th && *th) {
                     JVal *b = jobj_new();
@@ -3338,9 +3380,12 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     }
 
     // gemini-web fabrication guard: a tool-carrying request it served with no
-    // tool_use emitted is confabulation — count strikes, cool it down at 3
+    // tool_use emitted is confabulation — count strikes, cool it down at 3.
+    // Shim-originated requests (agy/gemini-cli via the gemini API shim) are
+    // exempt: they always carry their full toolset, so plain-text answers to
+    // simple prompts are normal, not fabrication.
     if (r.hasTools && r.provider[0] && !strcmp(r.provider, "gemini_web") &&
-        !r.stopTool && !(r.gemCalls && r.gemCalls->len)) {
+        !r.shim && !r.stopTool && !(r.gemCalls && r.gemCalls->len)) {
         g_gwFabStrikes++;
         if (g_gwFabStrikes >= 3 && (!g_gwFabCd || time(NULL) >= g_gwFabCd)) {
             g_gwFabCd = time(NULL) + 3600;
@@ -3526,6 +3571,7 @@ static int lb_open(LB *l, const char *method, const char *path,
     char hdr[1024];
     int hl = snprintf(hdr, sizeof hdr,
         "%s %s HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\n"
+        "x-ctok-shim: 1\r\n"
         "content-length: %zu\r\nconnection: close\r\n\r\n", method, path, rblen);
     if (send(fd, hdr, (size_t)hl, MSG_NOSIGNAL) != hl ||
         (rblen && send(fd, reqbody, rblen, MSG_NOSIGNAL) != (ssize_t)rblen)) {
@@ -4015,6 +4061,14 @@ static void handle_gemini(Client *c, const char *path, const char *body, size_t 
     memcpy(model, mp, ml); model[ml] = 0;
     int wantStream = strstr(path, ":streamGenerateContent") != NULL;
 
+    if (getenv("CTOK_DEBUG")) {
+        static int greqN = 0;
+        char gp[256];
+        snprintf(gp, sizeof gp, "/tmp/ctok-gemreq-%d.json", ++greqN);
+        FILE *gf = fopen(gp, "wb");
+        if (gf) { fwrite(body, 1, blen, gf); fclose(gf); }
+    }
+
     // non-alt=sse streamGenerateContent returns a JSON array of chunks —
     // gemini-cli always uses alt=sse; support sse only, error otherwise.
     if (wantStream && !strstr(path, "alt=sse") && strstr(path, "alt=")) {
@@ -4181,7 +4235,7 @@ static void gemini_models_serve(Client *c) {
 // ---------- HTTP server ----------
 static void *conn_thread(void *arg) {
     int fd = (int)(intptr_t)arg;
-    Client c = { fd, 0, {0} };
+    Client c = { .fd = fd };
     // read headers
     SB hdr; sb_init(&hdr);
     char tmp[8192];
@@ -4209,6 +4263,7 @@ static void *conn_thread(void *arg) {
         if (!eol || eol > hend) break;
         if (!strncasecmp(p, "content-length:", 15)) contentLength = atol(p + 15);
         if (!strncasecmp(p, "transfer-encoding:", 18) && strstr(p, "chunked")) chunked = 1;
+        if (!strncasecmp(p, "x-ctok-shim:", 13)) c.shim = 1;
         if (!strncasecmp(p, "x-ctok-priority:", 17)) {
             const char *v = p + 17;
             while (*v == ' ' || *v == '\t') v++;
@@ -4241,7 +4296,7 @@ static void *conn_thread(void *arg) {
                     "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n"
                     "content-length: %zu\r\nconnection: close\r\n\r\n%s",
                     sizeof taunt - 1, taunt);
-                Client tc = { fd, 0, {0} };
+                Client tc = { .fd = fd };
                 csend(&tc, rh, (size_t)rn);
                 close(fd);
                 return NULL;

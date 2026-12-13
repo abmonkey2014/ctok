@@ -558,6 +558,45 @@ static char *flatten_sys(const JVal *sys) {
 
 typedef struct { char id[96]; char name[96]; } ToolIdMap;
 
+// JSON-schema numeric keywords must be JSON numbers for the Gemini API —
+// agy/other clients sometimes emit them as strings ("maxItems":"8"), which
+// generativelanguage rejects with HTTP 400. Coerce numeric strings in place.
+static int schema_num_key(const char *k) {
+    static const char *keys[] = {
+        "maxItems", "minItems", "maxLength", "minLength",
+        "maximum", "minimum", "multipleOf",
+        "maxProperties", "minProperties",
+        "maxContains", "minContains",
+        "maxUniqueItems", "minUniqueItems",
+        "exclusiveMinimum", "exclusiveMaximum",
+    };
+    for (size_t i = 0; i < sizeof keys / sizeof *keys; i++)
+        if (!strcmp(k, keys[i])) return 1;
+    return 0;
+}
+
+static void schema_fix(JVal *v) {
+    if (!v) return;
+    if (v->t == J_ARR) {
+        for (size_t i = 0; i < v->len; i++) schema_fix(v->items[i]);
+        return;
+    }
+    if (v->t != J_OBJ) return;
+    for (size_t i = 0; i < v->klen; i++) {
+        JVal *val = v->vals[i];
+        if (val->t == J_STR && schema_num_key(v->keys[i]) && val->str) {
+            char *end = NULL;
+            double d = strtod(val->str, &end);
+            if (end && *end == 0 && end != val->str) {
+                jfree(val);
+                v->vals[i] = jnum_new(d);
+                val = v->vals[i];
+            }
+        }
+        schema_fix(val);
+    }
+}
+
 static const char *lookup_tool_name(const ToolIdMap *map, size_t n, const char *id) {
     if (!id) return "tool";
     for (size_t i = n; i > 0; i--) {
@@ -739,6 +778,7 @@ static char *build_gemini_body(const JVal *req, int wantThink, const char *think
             if (desc && *desc) jobj_set(fd, "description", jstr_new(desc));
             if (schema) {
                 JVal *sc = jclone(schema);
+                if (sc) schema_fix(sc);
                 jobj_set(fd, "parametersJsonSchema", sc ? sc : jobj_new());
             }
             jarr_push(fdecls, fd);
@@ -838,6 +878,14 @@ int gemini_complete(const JVal *acctJson, const char *model, int wantThink, cons
                                   anthReq, promptText, cb, err, errlen, http_status, retryAfterMs);
     const char *key = jstr(jget(acctJson, "apiKey"));
     if (!key || !*key) { snprintf(err, errlen, "missing gemini apiKey"); return -1; }
+
+    // catalog still lists ids Google has retired for generation
+    // (gemini-4-argon -> HTTP 404 "use gemini-4-carbon")
+    char modelbuf[128];
+    if (!strncmp(model, "gemini-4-argon", 14)) {
+        snprintf(modelbuf, sizeof modelbuf, "gemini-4-carbon");
+        model = modelbuf;
+    }
 
     char url[512];
     snprintf(url, sizeof url, GEMINI_BASE "/models/%s:streamGenerateContent?alt=sse&key=%s", model, key);

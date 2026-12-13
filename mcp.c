@@ -174,6 +174,13 @@ static void load_bridge_tools(const char *path) {
     else if (arr) jfree(arr);
 }
 
+// reload so a long-lived --http bridge picks up new client tool defs
+static void reload_bridge_tools(void) {
+    if (!g_toolbridge[0]) return;
+    if (g_bridge_tools) { jfree(g_bridge_tools); g_bridge_tools = NULL; }
+    load_bridge_tools(g_toolbridge);
+}
+
 // Anthropic tool {name,description,input_schema} -> MCP tool def
 static JVal *bridge_tool_def(JVal *t) {
     JVal *o = jobj_new();
@@ -330,6 +337,7 @@ static JVal *http_dispatch(JVal *msg, int port) {
         res = jobj_new();
         jobj_set(res, "roots", jarr_new());
     } else if (!strcmp(method, "tools/list")) {
+        reload_bridge_tools();
         res = jobj_new();
         JVal *arr = jarr_new();
         if (g_bridge_tools) {
@@ -555,6 +563,7 @@ int cmd_mcp(int argc, char **argv) {
         } else if (!strcmp(method, "ping")) {
             send_result((JVal *)id, jobj_new());
         } else if (!strcmp(method, "tools/list")) {
+            reload_bridge_tools();
             JVal *res = jobj_new();
             JVal *arr = jarr_new();
             if (g_bridge_tools) {
