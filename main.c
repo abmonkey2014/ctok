@@ -767,6 +767,33 @@ static int cmd_uninstall(int argc, char **argv) {
     return 0;
 }
 
+// ctok log [N] — print the last N request-log entries (default 20)
+static int cmd_log(int argc, char **argv) {
+    int n = argc > 1 ? atoi(argv[1]) : 20;
+    if (n < 1) n = 1;
+    char *path = pool_file("requests.log");
+    FILE *f = fopen(path, "r");
+    free(path);
+    if (!f) { fprintf(stderr, "no requests.log yet — the proxy writes it per /v1/messages call\n"); return 1; }
+    // entries start with a '[' timestamp line; ring-buffer the last 256 offsets
+    enum { MAXOFF = 256 };
+    long offs[MAXOFF]; int cnt = 0;
+    char line[2048];
+    while (fgets(line, sizeof line, f)) {
+        if (line[0] != '[') continue;
+        offs[cnt % MAXOFF] = ftell(f) - (long)strlen(line);
+        cnt++;
+    }
+    int have = cnt < MAXOFF ? cnt : MAXOFF;
+    int show = have < n ? have : n;
+    int firstIdx = cnt - show;              // index of first entry to show
+    long start = offs[firstIdx % MAXOFF];
+    fseek(f, start < 0 ? 0 : start, SEEK_SET);
+    while (fgets(line, sizeof line, f)) fputs(line, stdout);
+    fclose(f);
+    return 0;
+}
+
 static int cmd_status(int argc, char **argv) {
     (void)argc; (void)argv;
     printf("pool dir: %s\n", pool_home());
@@ -961,6 +988,7 @@ int main(int argc, char **argv) {
             "    ctok setup-env                   print shell env vars for Anthropic/OpenAI clients\n"
             "    ctok uninstall                   restore claude\n"
             "    ctok status                      show pool + proxy status\n"
+            "    ctok log [N]                     show last N proxied requests (default 20)\n"
             "    ctok mcp [--port N]              run MCP stdio server\n");
         return 2;
     }
@@ -995,6 +1023,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "setup-env")) return cmd_setup_env(argc - 1, argv + 1);
     if (!strcmp(cmd, "uninstall")) return cmd_uninstall(argc - 1, argv + 1);
     if (!strcmp(cmd, "status")) return cmd_status(argc - 1, argv + 1);
+    if (!strcmp(cmd, "log")) return cmd_log(argc - 1, argv + 1);
     fprintf(stderr, "unknown command: %s\n", cmd);
     return 2;
 }

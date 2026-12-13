@@ -2605,7 +2605,72 @@ static int try_complete(Req *r, ClaudeAcct *ca, const char *model, int think,
     return rc;
 }
 
+// ---------- request log (~/.claude-pool/requests.log) ----------
+// One block per /v1/messages request: header line with timestamp + outcome,
+// detail line with provider/account/tokens, and the user's ask snippet.
+static void reqlog_write(int cont, const char *fmt, ...) {
+    char *path = pool_file("requests.log");
+    FILE *f = fopen(path, "a");
+    free(path);
+    if (!f) return;
+    if (cont) {
+        fputs("    ", f);
+    } else {
+        time_t t = time(NULL); struct tm tmv; localtime_r(&t, &tmv);
+        char ts[32]; strftime(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", &tmv);
+        fprintf(f, "[%s] ", ts);
+    }
+    va_list ap; va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
+
+// last user message text, whitespace-collapsed, capped at cap chars
+static char *last_user_snippet(JVal *norm, size_t cap) {
+    if (!norm || norm->t != J_ARR) return strdup("");
+    SB sb; sb_init(&sb);
+    for (size_t i = norm->len; i-- > 0;) {
+        JVal *m = norm->items[i];
+        const char *role = jstr(jget(m, "role"));
+        if (!role || strcmp(role, "user")) continue;
+        const JVal *ct = jget(m, "content");
+        if (ct && ct->t == J_STR && ct->str) sb_puts(&sb, ct->str);
+        else if (ct && ct->t == J_ARR) {
+            for (size_t j = 0; j < ct->len; j++) {
+                const char *ty = jstr(jget(ct->items[j], "type"));
+                if (ty && !strcmp(ty, "text")) {
+                    const char *tx = jstr(jget(ct->items[j], "text"));
+                    if (tx) sb_puts(&sb, tx);
+                }
+            }
+        }
+        break;
+    }
+    // collapse all whitespace runs to single spaces
+    SB out; sb_init(&out);
+    int ws = 1;
+    for (size_t i = 0; i < sb.n; i++) {
+        unsigned char ch = (unsigned char)sb.b[i];
+        if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') { ws = 1; continue; }
+        if (ws && out.n) sb_ch(&out, ' ');
+        ws = 0;
+        sb_ch(&out, (char)ch);
+    }
+    char *s = sb_steal(&out);
+    sb_free(&sb);
+    if (!s) return strdup("");
+    size_t n = strlen(s);
+    if (n > cap) { s[cap] = 0; n = cap; }
+    while (n && (s[n-1] == ' ')) s[--n] = 0;
+    if (n == cap) { /* mark truncation */
+        SB t; sb_init(&t); sb_putn(&t, s, cap - 3); sb_puts(&t, "...");
+        free(s); s = sb_steal(&t);
+    }
+    return s;
+}
+
 static void handle_messages(Client *c, const char *body, size_t blen) {
+    long reqT0 = now_ms();
     JVal *req = jparse(body, blen);
     if (!req) { json_err(c, 400, "invalid JSON body"); return; }
     const char *model = jstr(jget(req, "model"));
@@ -3247,6 +3312,33 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             fprintf(stderr, "[ctok] gemini_web fabricated %d tool responses — cooling down 1h\n",
                     g_gwFabStrikes);
         }
+    }
+
+    // request log: one block per /v1/messages call
+    {
+        char em[256] = "-";
+        if (r.acct) {
+            acct_lock(r.acct);
+            const char *e = acct_email(r.acct);
+            if (e && *e) snprintf(em, sizeof em, "%s", e);
+            acct_unlock(r.acct);
+        }
+        const char *stat = done ? "ok" :
+            failedMidStream ? "partial" : last429 ? "rate-limited" : "failed";
+        const char *why = done ? "" :
+            (lastErr[0] ? lastErr : (exhaustMsg[0] ? exhaustMsg : "unknown error"));
+        reqlog_write(0, "%s  %ldms  %s  %s -> %s",
+                     stat, now_ms() - reqT0, stream ? "stream" : "json",
+                     model, r.servedModel[0] ? r.servedModel : "-");
+        reqlog_write(1, "via %s / %s   attempts=%d  tokens in=%ld out=%ld  stop=%s%s%s",
+                     r.provider[0] ? r.provider : "-", em, attempts,
+                     inTok, outTok, stop, why[0] ? "  err=" : "", why);
+        if (r.prioNote[0]) reqlog_write(1, "note: %s", r.prioNote);
+        if (r.toolBadWhy[0] && !done)
+            reqlog_write(1, "tool-reject: %s", r.toolBadWhy);
+        char *ask = last_user_snippet(norm, 160);
+        if (ask && *ask) reqlog_write(1, "ask: \"%s\"", ask);
+        free(ask);
     }
 
     if (r.tp) tp_free(r.tp);
