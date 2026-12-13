@@ -17,7 +17,7 @@ char *acp_pick_model(const JVal *acctJson, const char *clientModel, int *thinkOu
 // (identical to acct_complete so proxy.c's ev_display_text / tagged parser works unchanged).
 // Returns 0 on completed turn, -2 on rate-limit/quota, -3 on abort, -1 on other error.
 int acp_complete(const JVal *acctJson, const char *model, int think, const char *promptText,
-                 ClaudeCB *cb, char *err, size_t errlen, long *retryAfterMs);
+                 const JVal *tools, ClaudeCB *cb, char *err, size_t errlen, long *retryAfterMs);
 
 // Resolve binary path for "agy" or "devin" (checks acctJson["bin"], PATH, and known locations).
 char *acp_resolve_bin(const JVal *acctJson);

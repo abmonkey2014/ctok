@@ -28,7 +28,7 @@ LIBS_DIR = libs
 CORE_OBJS = $(OUT)/json.o $(OUT)/tok.o $(OUT)/order.o $(OUT)/order_json.o \
             $(OUT)/pool.o $(OUT)/acct.o $(OUT)/prov.o
 TAGGED_OBJS = $(OUT)/tagged.o
-PROXY_OBJS = $(OUT)/proxy.o $(OUT)/mcp.o
+PROXY_OBJS = $(OUT)/proxy.o $(OUT)/mcp.o $(OUT)/toolbridge.o
 MAIN_OBJS = $(OUT)/main.o
 
 # translator providers: each builds its own dylib under libs/, dlopen'd by prov.c

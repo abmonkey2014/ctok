@@ -2618,7 +2618,7 @@ static int try_complete(Req *r, ClaudeAcct *ca, const char *model, int think,
         return rc;
     }
     if (!strcmp(tp, "agy") || !strcmp(tp, "devin")) {
-        rc = acp_complete(acct_json(ca), model, think, promptText, &cb, err, errlen, &r->retryAfterMs);
+        rc = acp_complete(acct_json(ca), model, think, promptText, jget(r->req, "tools"), &cb, err, errlen, &r->retryAfterMs);
     } else if (!strcmp(tp, "chatgpt")) {
         rc = chatgpt_complete(acct_json(ca), model, promptText, opts, &cb, err, errlen, &hs, &r->retryAfterMs);
     } else if (!strcmp(tp, "aimode")) {

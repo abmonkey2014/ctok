@@ -62,7 +62,7 @@ Requires curl-impersonate: `brew install curl-impersonate` (headers in
 | `ctok setup` | Install claude wrapper + profile; offers to replace `claude` on PATH |
 | `ctok uninstall` | Restore real `claude` binary, remove wrapper |
 | `ctok status` | Pool + proxy health |
-| `ctok mcp [--port N]` | MCP stdio server. Exposes `subagent_inf` tool — forwards prompts through the proxy's `gemini-web:` route (raw text mode), effectively unlimited requests. tools/call runs on threads so parallel calls work; gemini-web upstream calls are mutex-serialized per process (single Google session). |
+| `ctok mcp [--port N] [--http] [--toolbridge f]` | MCP server. stdio mode exposes `subagent_inf` — forwards prompts through the proxy's `gemini-web:` route (raw text mode), effectively unlimited requests; tools/call runs on threads so parallel calls work. `--http` serves the same dispatch over a minimal HTTP/1.1 JSON-RPC endpoint (for agy's http-only MCP support; prints `ctok-mcp-http <port>` banner). `--toolbridge <file>` swaps `tools/list` to the client's Anthropic `tools` array (input_schema→inputSchema) and executes `tools/call` locally via `toolbridge.c` (Read/Write/Edit/MultiEdit/Bash/Glob/Grep/LS/WebFetch/TodoWrite). |
 
 ## Architecture
 
@@ -150,7 +150,15 @@ Claude Code ──ANTHROPIC_BASE_URL=127.0.0.1:8317──> ctok proxy
   `gemini-<normalized-display>` + `hash`/`mode` fields; unknown model →
   `gwDefId` fallback.
 - **`acp.c/h`** — agy/devin CLI ACP backends; emits Anthropic events into
-  `ClaudeCB` so proxy.c translation is unchanged
+  `ClaudeCB` so proxy.c translation is unchanged. For agy requests carrying
+  `tools`, acp_complete spawns `ctok mcp --http --toolbridge <tools.json>`
+  (ephemeral port, banner `ctok-mcp-http <port>` on stdout) and attaches it
+  as an `{"type":"http"}` mcpServer in `session/new` — agy only supports
+  http MCP (`mcpCapabilities:{http:true}`; stdio entries handshake but their
+  tools never reach the model). `session/request_permission` is allowed only
+  for tool names in the request's `tools` (bridged MCP calls); agy's own
+  built-in tools stay cancelled. The tagged-DSL path remains the fallback
+  when agy emits tool calls as text instead.
 - **`oauth.c/h`** — consumer OAuth tokens → `api.anthropic.com/v1/messages`
   with `anthropic-beta: oauth-2025-04-20`; native Anthropic SSE passes straight
   through `ClaudeCB`. Used as the last-resort provider when every other pool

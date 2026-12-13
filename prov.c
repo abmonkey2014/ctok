@@ -57,7 +57,7 @@ static struct {
 static struct {
     int (*refresh)(JVal *, char *, size_t);
     char *(*pick)(const JVal *, const char *, int *);
-    int (*complete)(const JVal *, const char *, int, const char *, ClaudeCB *, char *, size_t, long *);
+    int (*complete)(const JVal *, const char *, int, const char *, const JVal *, ClaudeCB *, char *, size_t, long *);
     char *(*resolve_bin)(const JVal *);
 } S_acp;
 
@@ -313,9 +313,9 @@ char *acp_pick_model(const JVal *acctJson, const char *clientModel, int *thinkOu
     return S_acp.pick ? S_acp.pick(acctJson, clientModel, thinkOut) : NULL;
 }
 int acp_complete(const JVal *acctJson, const char *model, int think, const char *promptText,
-                 ClaudeCB *cb, char *err, size_t errlen, long *retryAfterMs) {
+                 const JVal *tools, ClaudeCB *cb, char *err, size_t errlen, long *retryAfterMs) {
     if (!S_acp.complete) { snprintf(err, errlen, "%s", PROV_ERR); return -1; }
-    return S_acp.complete(acctJson, model, think, promptText, cb, err, errlen, retryAfterMs);
+    return S_acp.complete(acctJson, model, think, promptText, tools, cb, err, errlen, retryAfterMs);
 }
 char *acp_resolve_bin(const JVal *acctJson) {
     return S_acp.resolve_bin ? S_acp.resolve_bin(acctJson) : NULL;
