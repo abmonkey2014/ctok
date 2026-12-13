@@ -3283,9 +3283,9 @@ static void handle_count_tokens(Client *c, const char *body, size_t blen) {
 }
 
 // ---------- /v1/models ----------
-static void handle_models(Client *c) {
-    // union of models across ready accounts
-    JVal *data = jarr_new();
+// union of model ids across ready accounts, deduped, pool order
+static JVal *collect_model_ids(void) {
+    JVal *ids = jarr_new();
     JVal *seen = jarr_new();
     if (g_pool) {
         JVal *accs = pool_accounts(g_pool);
@@ -3306,17 +3306,29 @@ static void handle_models(Client *c) {
                     for (size_t s = 0; s < seen->len; s++) if (!strcmp(jstr(seen->items[s]), mid)) dup = 1;
                     if (dup) continue;
                     jarr_push(seen, jstr_new(mid));
-                    JVal *mo = jobj_new();
-                    jobj_set(mo, "id", jstr_new(mid));
-                    jobj_set(mo, "type", jstr_new("model"));
-                    jobj_set(mo, "display_name", jstr_new(mid));
-                    jobj_set(mo, "created_at", jstr_new("2025-01-01T00:00:00Z"));
-                    jarr_push(data, mo);
+                    jarr_push(ids, jstr_new(mid));
                 }
             }
             acct_unlock(ca);
         }
     }
+    jfree(seen);
+    return ids;
+}
+
+static void handle_models(Client *c) {
+    JVal *data = jarr_new();
+    JVal *ids = collect_model_ids();
+    for (size_t i = 0; i < ids->len; i++) {
+        const char *mid = jstr(ids->items[i]);
+        JVal *mo = jobj_new();
+        jobj_set(mo, "id", jstr_new(mid));
+        jobj_set(mo, "type", jstr_new("model"));
+        jobj_set(mo, "display_name", jstr_new(mid));
+        jobj_set(mo, "created_at", jstr_new("2025-01-01T00:00:00Z"));
+        jarr_push(data, mo);
+    }
+    jfree(ids);
     if (!data->len) {
         const char *defs[] = { "claude-sonnet-4-5", "claude-haiku-4-5" };
         for (int i = 0; i < 2; i++) {
@@ -3332,7 +3344,7 @@ static void handle_models(Client *c) {
     jobj_set(o, "data", data);
     jobj_set(o, "object", jstr_new("list"));
     jobj_set(o, "has_more", jbool_new(0));
-    char *js = jdump(o); jfree(o); jfree(seen);
+    char *js = jdump(o); jfree(o);
     http_json(c, 200, js);
     free(js);
 }
@@ -3968,20 +3980,70 @@ static void handle_gemini(Client *c, const char *path, const char *body, size_t 
     lb_close(up); free(up);
 }
 
-static void handle_gemini_models(Client *c) {
-    // minimal model listing so gemini-cli's SDK doesn't choke
-    const char *mv = g_pinModel[0] ? g_pinModel : "gemini-auto";
+// agy only grants 32 "custom gateway model" slots; extras are unselectable.
+// Rank ids so the models worth picking in agy's /model picker always fit.
+static int gemini_model_rank(const char *id) {
+    if (!strcmp(id, "gemini-auto")) return 0;
+    if (!strncmp(id, "gemini-4-", 9)) return 1;
+    if (!strncmp(id, "claude-opus", 11) || !strncmp(id, "claude-sonnet", 13) ||
+        !strncmp(id, "claude-haiku", 12) || !strncmp(id, "claude-fable", 12)) return 2;
+    if (!strncmp(id, "gemini-3", 8)) return 3;
+    if (!strncmp(id, "gemini-2.5", 10)) return 4;
+    if (!strncmp(id, "gemini-", 7)) return 5;
+    if (!strncmp(id, "claude-", 7)) return 6;
+    return 7;
+}
+
+static void gemini_models_serve(Client *c) {
+    // full pool union in Gemini format so gateway clients (agy) can pick any model
     JVal *o = jobj_new();
     JVal *ms = jarr_new();
-    JVal *m = jobj_new();
-    char nm[200]; snprintf(nm, sizeof nm, "models/%s", mv);
-    jobj_set(m, "name", jstr_new(nm));
-    jobj_set(m, "displayName", jstr_new(mv));
-    jobj_set(m, "supportedGenerationMethods", jarr_new());
-    JVal *sgm = jget_mut(m, "supportedGenerationMethods");
-    jarr_push(sgm, jstr_new("generateContent"));
-    jarr_push(sgm, jstr_new("streamGenerateContent"));
-    jarr_push(ms, m);
+    JVal *ids = g_pinModel[0] ? NULL : collect_model_ids();
+    if (ids && !ids->len) { jfree(ids); ids = NULL; }
+    if (!ids) {
+        const char *mv = g_pinModel[0] ? g_pinModel : "gemini-auto";
+        ids = jarr_new();
+        jarr_push(ids, jstr_new(mv));
+    } else {
+        // keep the auto-router alias visible even though it isn't a pool model id
+        int hasAuto = 0;
+        for (size_t i = 0; i < ids->len; i++)
+            if (!strcmp(jstr(ids->items[i]), "gemini-auto")) hasAuto = 1;
+        if (!hasAuto) {
+            JVal *na = jarr_new();
+            jarr_push(na, jstr_new("gemini-auto"));
+            for (size_t i = 0; i < ids->len; i++)
+                jarr_push(na, jstr_new(jstr(ids->items[i])));
+            jfree(ids); ids = na;
+        }
+        // stable-sort by rank, truncate to agy's 32 custom-model slots
+        for (size_t i = 1; i < ids->len; i++) {
+            JVal *v = ids->items[i];
+            int r = gemini_model_rank(jstr(v));
+            size_t j = i;
+            while (j > 0 && gemini_model_rank(jstr(ids->items[j - 1])) > r) {
+                ids->items[j] = ids->items[j - 1]; j--;
+            }
+            ids->items[j] = v;
+        }
+        if (ids->len > 32) {
+            for (size_t i = 32; i < ids->len; i++) jfree(ids->items[i]);
+            ids->len = 32;
+        }
+    }
+    for (size_t i = 0; i < ids->len; i++) {
+        const char *mv = jstr(ids->items[i]);
+        JVal *m = jobj_new();
+        char nm[200]; snprintf(nm, sizeof nm, "models/%s", mv);
+        jobj_set(m, "name", jstr_new(nm));
+        jobj_set(m, "displayName", jstr_new(mv));
+        JVal *sgm = jarr_new();
+        jarr_push(sgm, jstr_new("generateContent"));
+        jarr_push(sgm, jstr_new("streamGenerateContent"));
+        jobj_set(m, "supportedGenerationMethods", sgm);
+        jarr_push(ms, m);
+    }
+    jfree(ids);
     jobj_set(o, "models", ms);
     char *js = jdump(o); jfree(o);
     http_json(c, 200, js);
@@ -4010,6 +4072,7 @@ static void *conn_thread(void *arg) {
     // parse request line + headers
     char method[16] = {0}, path[512] = {0};
     sscanf(hdr.b, "%15s %511s", method, path);
+    if (getenv("CTOK_DEBUG")) fprintf(stderr, "[ctok] %s %s\n", method, path);
     long contentLength = 0;
     int chunked = 0;
     char *p = hdr.b;
@@ -4121,7 +4184,7 @@ static void *conn_thread(void *arg) {
     } else if (!strcmp(method, "GET") && !strncmp(path, "/v1/models", 10)) {
         handle_models(&c);
     } else if (!strcmp(method, "GET") && !strncmp(path, "/v1beta/models", 12)) {
-        handle_gemini_models(&c);
+        gemini_models_serve(&c);
     } else if (!strcmp(method, "POST") && !strncmp(path, "/v1beta/models/", 14) &&
                (strstr(path, ":generateContent") || strstr(path, ":streamGenerateContent"))) {
         handle_gemini(&c, path, body ? body : "", blen);
