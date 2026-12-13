@@ -49,16 +49,16 @@ $(OUT)/order_json.o: $(OUT)/order_json.c | $(OUT)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 
 $(CORE_LIB): $(CORE_OBJS)
-	$(CC) $(SHLIB_FLAGS) -o $@ $(CORE_OBJS) $(LDFLAGS)
+	$(CC) $(CFLAGS) $(SHLIB_FLAGS) -o $@ $(CORE_OBJS) $(LDFLAGS)
 
 $(TAGGED_LIB): $(TAGGED_OBJS) $(CORE_LIB)
-	$(CC) $(SHLIB_FLAGS) -o $@ $(TAGGED_OBJS) -L$(OUT) -lctok_core $(RPATH_FLAGS)
+	$(CC) $(CFLAGS) $(SHLIB_FLAGS) -o $@ $(TAGGED_OBJS) -L$(OUT) -lctok_core $(RPATH_FLAGS)
 
 $(PROV_LIB): $(PROV_OBJS) $(CORE_LIB)
-	$(CC) $(SHLIB_FLAGS) -o $@ $(PROV_OBJS) -L$(OUT) -lctok_core $(LDFLAGS) $(RPATH_FLAGS)
+	$(CC) $(CFLAGS) $(SHLIB_FLAGS) -o $@ $(PROV_OBJS) -L$(OUT) -lctok_core $(LDFLAGS) $(RPATH_FLAGS)
 
 $(PROXY_LIB): $(PROXY_OBJS) $(CORE_LIB) $(TAGGED_LIB) $(PROV_LIB)
-	$(CC) $(SHLIB_FLAGS) -o $@ $(PROXY_OBJS) -L$(OUT) -lctok_core -lctok_tagged -lctok_providers $(LDFLAGS) $(RPATH_FLAGS)
+	$(CC) $(CFLAGS) $(SHLIB_FLAGS) -o $@ $(PROXY_OBJS) -L$(OUT) -lctok_core -lctok_tagged -lctok_providers $(LDFLAGS) $(RPATH_FLAGS)
 
 ctok: $(MAIN_OBJS) $(LIBS)
 	$(CC) $(CFLAGS) -o $@ $(MAIN_OBJS) -L$(OUT) -lctok_core -lctok_tagged -lctok_providers -lctok_proxy $(LDFLAGS) $(RPATH_FLAGS)

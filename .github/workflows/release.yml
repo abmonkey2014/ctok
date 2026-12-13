@@ -40,9 +40,6 @@ jobs:
           - os: darwin
             arch: arm64
             runner: macos-latest
-          - os: darwin
-            arch: x64
-            runner: macos-latest
           - os: linux
             arch: x64
             runner: ubuntu-latest
@@ -94,7 +91,7 @@ jobs:
           make clean
           make CFLAGS="-O2 -Wall -Wextra -Werror -std=gnu11 -D_DARWIN_C_SOURCE -fPIC $ARCH_FLAG"
           mkdir -p dist
-          cp ctok libctok_*.dylib README.md CHANGELOG.txt dist/
+          cp ctok src/libctok_*.dylib README.md CHANGELOG.txt dist/
 
       - name: Build (Linux)
         if: matrix.os == 'linux'
@@ -131,7 +128,11 @@ jobs:
         shell: bash
         run: |
           ZIP_NAME="ctok-${{ steps.meta.outputs.version }}-${{ matrix.os }}-${{ matrix.arch }}.zip"
-          (cd dist && zip -r "../$ZIP_NAME" .)
+          if [[ "${{ matrix.os }}" == "windows" ]]; then
+            pwsh -NoProfile -Command "Compress-Archive -Path 'dist\\*' -DestinationPath '$ZIP_NAME'"
+          else
+            (cd dist && zip -r "../$ZIP_NAME" .)
+          fi
           echo "zip=$ZIP_NAME" >> "$GITHUB_ENV"
 
       - uses: actions/upload-artifact@v4
