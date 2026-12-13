@@ -2640,7 +2640,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     // only fail if nothing recovers within the deadline. Keep this short —
     // Claude Code times out and retries on its own long before 5 min.
     int attempts = 0, maxAttempts = 16;
-    long deadline = now_ms() + 20000;    // 20 s max hold
+    long deadline = now_ms() + 180000;   // 180 s max hold
     int last429 = 0;
     char lastErr[512] = "all accounts exhausted";
     int done = 0, failedMidStream = 0, lastTailed = 0;
@@ -3575,6 +3575,17 @@ typedef struct {
     int sawData;
 } GShim;
 
+static char *strip_final_tags(const char *s) {
+    if (!s) return strdup("");
+    SB out; sb_init(&out);
+    for (const char *p = s; *p; ) {
+        if (!strncmp(p, "<final_answer>", 14)) { p += 14; continue; }
+        if (!strncmp(p, "</final_answer>", 15)) { p += 15; continue; }
+        sb_ch(&out, *p++);
+    }
+    return sb_steal(&out);
+}
+
 static void gem_sse_event(GShim *gs, const char *evname, const char *data, size_t dlen) {
     (void)evname; (void)dlen;
     JVal *ev = jparse(data, strlen(data));
@@ -3601,18 +3612,22 @@ static void gem_sse_event(GShim *gs, const char *evname, const char *data, size_
         const JVal *d = jget(ev, "delta");
         const char *dt = jstr(jget(d, "type"));
         if (dt && !strcmp(dt, "text_delta")) {
-            const char *t = jstr(jget(d, "text"));
-            if (t && *t) {
-                if (gs->live) {
-                    JVal *p = jobj_new();
-                    jobj_set(p, "text", jstr_new(t));
-                    JVal *ps = jarr_new(); jarr_push(ps, p);
-                    gem_emit_chunk(gs->c, ps, NULL, 0, 0, gs->modelVer);
-                } else {
-                    JVal *p = jobj_new();
-                    jobj_set(p, "text", jstr_new(t));
-                    jarr_push(gs->parts, p);
+            const char *raw_t = jstr(jget(d, "text"));
+            if (raw_t && *raw_t) {
+                char *t = strip_final_tags(raw_t);
+                if (*t) {
+                    if (gs->live) {
+                        JVal *p = jobj_new();
+                        jobj_set(p, "text", jstr_new(t));
+                        JVal *ps = jarr_new(); jarr_push(ps, p);
+                        gem_emit_chunk(gs->c, ps, NULL, 0, 0, gs->modelVer);
+                    } else {
+                        JVal *p = jobj_new();
+                        jobj_set(p, "text", jstr_new(t));
+                        jarr_push(gs->parts, p);
+                    }
                 }
+                free(t);
             }
         } else if (dt && !strcmp(dt, "thinking_delta")) {
             const char *t = jstr(jget(d, "thinking"));

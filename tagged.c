@@ -618,7 +618,7 @@ static char *tool_markup_clean(const char *s, size_t n) {
         int isParam   = bound && nl == 9 && !strncasecmp(np, "parameter", 9);
         int isInvoke  = bound && nl == 6 && !strncasecmp(np, "invoke", 6);
         if (isArgWrap) {
-            // drop entirely (inline value wrapper)
+            sb_ch(&o, ' ');
         } else if (isParam && !close) {
             char nm[128];
             tag_param_name(np + nl, rem - nl, nm, sizeof nm);

@@ -756,32 +756,6 @@ static int write_client_config(const char *relDir, const char *file, const char 
     return 0;
 }
 
-static int cmd_setup_opencode(int argc, char **argv) {
-    (void)argc; (void)argv;
-    int rc = write_client_config(".config/opencode", "opencode.json",
-        "{\n"
-        "  \"$schema\": \"https://opencode.ai/config.json\",\n"
-        "  \"provider\": {\n"
-        "    \"ctok\": {\n"
-        "      \"npm\": \"@ai-sdk/anthropic\",\n"
-        "      \"name\": \"ctok\",\n"
-        "      \"options\": {\n"
-        "        \"baseURL\": \"http://127.0.0.1:8317/v1\",\n"
-        "        \"apiKey\": \"ctok\"\n"
-        "      },\n"
-        "      \"models\": {\n"
-        "        \"claude-sonnet-4-6\": { \"name\": \"Claude Sonnet 4.6 (ctok)\" },\n"
-        "        \"claude-opus-4-6\": { \"name\": \"Claude Opus 4.6 (ctok)\" },\n"
-        "        \"gemini-2.5-pro\": { \"name\": \"Gemini 2.5 Pro (ctok)\" }\n"
-        "      }\n"
-        "    }\n"
-        "  },\n"
-        "  \"model\": \"ctok/claude-sonnet-4-6\"\n"
-        "}\n");
-    if (rc == 0) printf("run: opencode\n");
-    return rc;
-}
-
 static int cmd_setup_codex(int argc, char **argv) {
     (void)argc; (void)argv;
     int rc = write_client_config(".codex", "config.toml",
@@ -905,7 +879,6 @@ int main(int argc, char **argv) {
             "  ctok unlock|lock         key cache\n"
             "  ctok serve [--port N] [--daemon]\n"
             "  ctok setup               install claude wrapper + profile\n"
-            "  ctok setup-opencode      configure OpenCode (~/.config/opencode/opencode.json)\n"
             "  ctok setup-codex         configure Codex CLI (~/.codex/config.toml)\n"
             "  ctok setup-aider         configure Aider (~/.aider.conf.yml)\n"
             "  ctok setup-continue      configure Continue (~/.continue/config.yaml)\n"
@@ -937,7 +910,6 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "lock")) return cmd_lock(argc - 1, argv + 1);
     if (!strcmp(cmd, "serve")) return cmd_serve(argc, argv);
     if (!strcmp(cmd, "setup")) return cmd_setup(argc - 1, argv + 1);
-    if (!strcmp(cmd, "setup-opencode")) return cmd_setup_opencode(argc - 1, argv + 1);
     if (!strcmp(cmd, "setup-codex")) return cmd_setup_codex(argc - 1, argv + 1);
     if (!strcmp(cmd, "setup-aider")) return cmd_setup_aider(argc - 1, argv + 1);
     if (!strcmp(cmd, "setup-continue")) return cmd_setup_continue(argc - 1, argv + 1);

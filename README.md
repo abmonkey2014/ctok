@@ -29,7 +29,6 @@ ctok status
 ctok list
 ctok refresh
 ctok setup                 # Claude Code
-ctok setup-opencode        # OpenCode
 ctok setup-codex           # Codex CLI
 ctok setup-aider           # Aider
 ctok setup-continue        # Continue

@@ -13,11 +13,11 @@
             "match": "prefix:gemini:",
             "providers": [
                 {
-                    "id": "gemini_api",
+                    "id": "gemini_web",
                     "model": ""
                 },
                 {
-                    "id": "gemini_web",
+                    "id": "gemini_api",
                     "model": ""
                 }
             ]
