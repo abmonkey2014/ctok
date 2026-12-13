@@ -8,6 +8,7 @@
 #include "oauth.h"
 #include "chatgpt.h"
 #include "openai.h"
+#include "aimode.h"
 #include "tagged.h"
 #include "order.h"
 #include "prov.h"
@@ -2042,6 +2043,10 @@ static int acct_usable_locked(JVal *aj) {
         const char *tk = jstr(jget(aj, "token"));
         return tk && *tk;
     }
+    if (!strcmp(tp, "aimode")) {
+        const JVal *ck = jget(aj, "cookies");
+        return ck && ck->t == J_ARR && ck->len > 0;
+    }
     return !strcmp(tp, "agy") || !strcmp(tp, "devin");
 }
 
@@ -2128,6 +2133,7 @@ static int try_pick_types(const char *const *types, size_t ntypes, const char *c
             else if (!strcmp(tp, "chatgpt")) reqModel = "gpt-5";
             else if (!strcmp(tp, "oauth")) reqModel = "claude-sonnet-4-5";
             else if (!strcmp(tp, "openai")) reqModel = "auto";
+            else if (!strcmp(tp, "aimode")) reqModel = "aimode-auto";
             // order.json per-provider model override (auto/pool requests only)
             if (modelOverride && *modelOverride) reqModel = modelOverride;
         }
@@ -2245,6 +2251,34 @@ static int try_pick_types(const char *const *types, size_t ntypes, const char *c
             return 1;
         }
 
+        if (!strcmp(tp, "aimode")) {
+            char err[256] = {0};
+            int needRef = 0;
+            acct_lock(ca);
+            const JVal *ms = jget(aj, "models");
+            long mat = jnum(jget(aj, "modelsAt"), 0);
+            if (!ms || ms->t != J_ARR || !ms->len || now_ms() - mat > 6 * 3600000L) needRef = 1;
+            int rc = needRef ? aimode_refresh_models(aj, err, sizeof err) : 0;
+            int think = 0;
+            char *m = rc == 0 ? aimode_pick_model(aj, reqModel, &think) : NULL;
+            acct_unlock(ca);
+            if (rc) {
+                fprintf(stderr, "[ctok] aimode account refresh failed: %s\n", err);
+                if (strstr(err, "account_session_invalid")) acct_set_status(ca, "expired");
+                else {
+                    acct_set_status(ca, "error"); acct_set_cd(ca, now_ms() + 120000);
+                    acct_lock(ca); jobj_set(aj, "cdSrc", jstr_new("error")); acct_unlock(ca);
+                }
+                proxy_save_pool();
+                continue;
+            }
+            if (!m) continue;
+            pthread_mutex_lock(&g_mu); g_rr = (int)((idx + 1) % n); pthread_mutex_unlock(&g_mu);
+            *cap = ca; *modelOut = m; *thinkOut = think;
+            if (thinkLevelOut && tlCap) thinkLevelOut[0] = 0;
+            return 1;
+        }
+
         if (!strcmp(tp, "openai")) {
             char err[256] = {0};
             int needRef = 0;
@@ -2287,7 +2321,7 @@ static int try_pick_types(const char *const *types, size_t ntypes, const char *c
 // stripped — "gemini-2.5-pro" etc. have no colon and pass through.
 static const char *strip_provider_prefix(const char *m) {
     static const char *names[] = {
-        "claude", "gemini", "gemini-web", "chatgpt", "oauth", "agy", "devin", NULL
+        "claude", "gemini", "gemini-web", "chatgpt", "oauth", "agy", "devin", "aimode", NULL
     };
     for (int i = 0; names[i]; i++) {
         size_t l = strlen(names[i]);
@@ -2587,6 +2621,8 @@ static int try_complete(Req *r, ClaudeAcct *ca, const char *model, int think,
         rc = acp_complete(acct_json(ca), model, think, promptText, &cb, err, errlen, &r->retryAfterMs);
     } else if (!strcmp(tp, "chatgpt")) {
         rc = chatgpt_complete(acct_json(ca), model, promptText, opts, &cb, err, errlen, &hs, &r->retryAfterMs);
+    } else if (!strcmp(tp, "aimode")) {
+        rc = aimode_complete(acct_json(ca), model, promptText, opts, &cb, err, errlen, &hs, &r->retryAfterMs);
     } else if (!strcmp(tp, "oauth")) {
         rc = oauth_complete(acct_json(ca), model, promptText, opts, &cb, err, errlen, &hs, &r->retryAfterMs, invalidKey);
     } else if (!strcmp(tp, "openai")) {
@@ -4318,7 +4354,7 @@ static void *prewarm_thread(void *arg) {
                 int needRef = 0;
                 if (!strcmp(tp, "gemini") || !strcmp(tp, "openai"))
                     needRef = !hasModels || now - mat > 600000;
-                else if (!strcmp(tp, "agy") || !strcmp(tp, "devin") || !strcmp(tp, "chatgpt"))
+                else if (!strcmp(tp, "agy") || !strcmp(tp, "devin") || !strcmp(tp, "chatgpt") || !strcmp(tp, "aimode"))
                     needRef = !hasModels || now - mat > 6 * 3600000L;
                 // Probe gemini's best model in the background: a request would
                 // otherwise pay up to 8 sequential 1-token probes. Retry a
@@ -4347,6 +4383,7 @@ static void *prewarm_thread(void *arg) {
                     if (!strcmp(tp, "gemini")) gemini_refresh_models(aj, &inv, err, sizeof err);
                     else if (!strcmp(tp, "agy") || !strcmp(tp, "devin")) acp_refresh_models(aj, err, sizeof err);
                     else if (!strcmp(tp, "chatgpt")) chatgpt_refresh_models(aj, err, sizeof err);
+                    else if (!strcmp(tp, "aimode")) aimode_refresh_models(aj, err, sizeof err);
                     else if (!strcmp(tp, "openai")) openai_refresh_models(aj, err, sizeof err);
                     acct_unlock(ca);
                 }

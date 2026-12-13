@@ -32,13 +32,14 @@ PROXY_OBJS = $(OUT)/proxy.o $(OUT)/mcp.o
 MAIN_OBJS = $(OUT)/main.o
 
 # translator providers: each builds its own dylib under libs/, dlopen'd by prov.c
-PROV_NAMES = claude gemini acp oauth chatgpt openai
+PROV_NAMES = claude gemini acp oauth chatgpt openai aimode
 PROV_OBJS_claude = $(OUT)/claude.o
 PROV_OBJS_gemini = $(OUT)/gemini.o $(OUT)/geminiweb.o
 PROV_OBJS_acp = $(OUT)/acp.o
 PROV_OBJS_oauth = $(OUT)/oauth.o
 PROV_OBJS_chatgpt = $(OUT)/chatgpt.o
 PROV_OBJS_openai = $(OUT)/openai.o
+PROV_OBJS_aimode = $(OUT)/aimode.o
 
 CORE_LIB = $(OUT)/libctok_core.$(SHLIB_EXT)
 TAGGED_LIB = $(OUT)/libctok_tagged.$(SHLIB_EXT)
@@ -47,7 +48,8 @@ PROV_LIBS = $(addprefix $(LIBS_DIR)/libctok_prov_,$(addsuffix .$(SHLIB_EXT),$(PR
 LIBS = $(CORE_LIB) $(TAGGED_LIB) $(PROXY_LIB)
 OBJS = $(CORE_OBJS) $(TAGGED_OBJS) $(PROXY_OBJS) $(MAIN_OBJS) \
        $(PROV_OBJS_claude) $(PROV_OBJS_gemini) $(PROV_OBJS_acp) \
-       $(PROV_OBJS_oauth) $(PROV_OBJS_chatgpt) $(PROV_OBJS_openai)
+       $(PROV_OBJS_oauth) $(PROV_OBJS_chatgpt) $(PROV_OBJS_openai) \
+       $(PROV_OBJS_aimode)
 
 .DEFAULT_GOAL := ctok
 
@@ -89,6 +91,9 @@ $(LIBS_DIR)/libctok_prov_chatgpt.$(SHLIB_EXT): $(PROV_OBJS_chatgpt) $(CORE_LIB) 
 
 $(LIBS_DIR)/libctok_prov_openai.$(SHLIB_EXT): $(PROV_OBJS_openai) $(CORE_LIB) | $(LIBS_DIR)
 	$(CC) $(CFLAGS) $(SHLIB_FLAGS) -o $@ $(PROV_OBJS_openai) -L$(OUT) -lctok_core $(LDFLAGS) $(PROV_RPATH)
+
+$(LIBS_DIR)/libctok_prov_aimode.$(SHLIB_EXT): $(PROV_OBJS_aimode) $(CORE_LIB) | $(LIBS_DIR)
+	$(CC) $(CFLAGS) $(SHLIB_FLAGS) -o $@ $(PROV_OBJS_aimode) -L$(OUT) -lctok_core $(LDFLAGS) $(PROV_RPATH)
 
 ctok: $(MAIN_OBJS) $(LIBS) $(PROV_LIBS)
 	$(CC) $(CFLAGS) -o $@ $(MAIN_OBJS) -L$(OUT) -lctok_core -lctok_tagged -lctok_proxy $(LDFLAGS) $(RPATH_FLAGS)

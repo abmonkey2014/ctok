@@ -32,6 +32,15 @@
             ]
         },
         {
+            "match": "prefix:aimode:",
+            "providers": [
+                {
+                    "id": "aimode",
+                    "model": ""
+                }
+            ]
+        },
+        {
             "match": "prefix:oauth:",
             "providers": [
                 {
@@ -103,6 +112,15 @@
             "providers": [
                 {
                     "id": "chatgpt",
+                    "model": ""
+                }
+            ]
+        },
+        {
+            "match": "exact:aimode",
+            "providers": [
+                {
+                    "id": "aimode",
                     "model": ""
                 }
             ]

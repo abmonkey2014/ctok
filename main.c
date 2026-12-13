@@ -14,6 +14,7 @@ int cmd_mcp(int argc, char **argv);
 #include "claude.h"
 #include "gemini.h"
 #include "chatgpt.h"
+#include "aimode.h"
 #include "acp.h"
 #include "openai.h"
 #include "proxy.h"
@@ -186,6 +187,7 @@ static int cmd_models(int argc, char **argv) {
     int inv = 0, rc = -1;
     if (!strcmp(tp, "gemini")) rc = gemini_refresh_models(a, &inv, err, sizeof err);
     else if (!strcmp(tp, "chatgpt")) rc = chatgpt_refresh_models(a, err, sizeof err);
+    else if (!strcmp(tp, "aimode")) rc = aimode_refresh_models(a, err, sizeof err);
     else if (!strcmp(tp, "agy") || !strcmp(tp, "devin")) rc = acp_refresh_models(a, err, sizeof err);
     else if (!strcmp(tp, "openai")) rc = openai_refresh_models(a, err, sizeof err);
     else { fprintf(stderr, "no model refresh for type %s\n", tp); jfree(p); return 1; }
@@ -414,6 +416,35 @@ static int cmd_add_gemini_web(int argc, char **argv) {
     if (rc) { fprintf(stderr, "failed to save pool\n"); return 1; }
     restart_proxy();
     printf("Added/updated Gemini web account; proxy restarted.\n");
+    return 0;
+}
+
+static int cmd_add_aimode(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr,
+            "usage: ctok add-aimode <cookie-header> [--name <label>] [--email <addr>]\n"
+            "  cookie-header: 'a=b; c=d' from google.com (document.cookie + HttpOnly values)\n"
+            "  routes as model 'aimode' / 'aimode:<anything>'\n");
+        return 2;
+    }
+    const char *name = NULL, *email = NULL;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--name") && i + 1 < argc) name = argv[++i];
+        else if (!strcmp(argv[i], "--email") && i + 1 < argc) email = argv[++i];
+    }
+    JVal *p = load_pool_or_err();
+    if (!p) return 1;
+    char err[256] = {0};
+    if (pool_upsert_aimode(p, argv[1], email, name, err, sizeof err)) {
+        fprintf(stderr, "add-aimode failed: %s\n", err);
+        jfree(p);
+        return 1;
+    }
+    int rc = pool_save_current(p);
+    jfree(p);
+    if (rc) { fprintf(stderr, "failed to save pool\n"); return 1; }
+    restart_proxy();
+    printf("Added/updated AI Mode account; proxy restarted.\n");
     return 0;
 }
 
@@ -767,31 +798,191 @@ static int cmd_uninstall(int argc, char **argv) {
     return 0;
 }
 
-// ctok log [N] — print the last N request-log entries (default 20)
+// ctok log [N] — pretty-print last N entries (default: only new), then follow live
+static int g_logColor;
+#define LC(code) do { if (g_logColor) printf("\033[%sm", code); } while (0)
+#define LR()   do { if (g_logColor) printf("\033[0m"); } while (0)
+
+// render one requests.log line in a friendlier layout; returns 1 if it was a
+// block header (caller may want a blank separator before it)
+static int log_line(const char *ln) {
+    // header: "[YYYY-MM-DD HH:MM:SS] STATUS  Nms  MODE  REQ -> SERVED"
+    if (ln[0] == '[' && strlen(ln) > 23 && ln[20] == ']' && ln[21] == ' ') {
+        const char *ts = ln + 1;                 // "YYYY-MM-DD HH:MM:SS"
+        const char *p = ln + 22;                 // status
+        const char *st = p;
+        while (*p && *p != ' ') p++;
+        char status[32]; size_t sl = (size_t)(p - st); if (sl >= sizeof status) sl = sizeof status - 1;
+        memcpy(status, st, sl); status[sl] = 0;
+        // skip spaces, read "Nms"
+        while (*p == ' ') p++;
+        const char *ms = p; while (*p && *p != ' ') p++;
+        char msbuf[24]; size_t ml = (size_t)(p - ms); if (ml >= sizeof msbuf) ml = sizeof msbuf - 1;
+        memcpy(msbuf, ms, ml); msbuf[ml] = 0;
+        while (*p == ' ') p++;
+        char mode[24];
+        {
+            const char *ms2 = p; while (*p && *p != ' ') p++;
+            size_t ml2 = (size_t)(p - ms2); if (ml2 >= sizeof mode) ml2 = sizeof mode - 1;
+            memcpy(mode, ms2, ml2); mode[ml2] = 0;
+        }
+        while (*p == ' ') p++;
+        // req -> served
+        const char *arrow = strstr(p, " -> ");
+        char req[160] = "-", served[160] = "-";
+        if (arrow) {
+            size_t rl = (size_t)(arrow - p); if (rl >= sizeof req) rl = sizeof req - 1;
+            memcpy(req, p, rl); req[rl] = 0;
+            snprintf(served, sizeof served, "%s", arrow + 4);
+            served[strcspn(served, "\r\n")] = 0;
+        }
+        // timing: "1268ms" -> "1.3s"
+        char tbuf[24];
+        long msnum = atol(msbuf);
+        if (msnum >= 1000) snprintf(tbuf, sizeof tbuf, "%.1fs", msnum / 1000.0);
+        else snprintf(tbuf, sizeof tbuf, "%ldms", msnum);
+        LC("1");                                  // bold time
+        printf("%.*s ", 8, ts + 11);              // HH:MM:SS
+        LR();
+        if (!strcmp(status, "ok")) LC("32");
+        else if (!strcmp(status, "partial") || !strcmp(status, "rate-limited")) LC("33");
+        else LC("31");
+        printf("%-11s", status);
+        LR();
+        LC("2");                                  // dim
+        printf("%-6s %-10s", tbuf, mode);
+        LR();
+        printf("%s", req);
+        if (strcmp(served, "-")) { LC("2"); printf(" → %s", served); LR(); }
+        putchar('\n');
+        return 1;
+    }
+    if (!strncmp(ln, "    via ", 8)) {
+        // "via PROVIDER / ACCT   attempts=N  tokens in=A out=B  stop=S[  err=E]"
+        char prov[64] = "-", acct[160] = "-", rest[512] = "";
+        const char *p = ln + 8;
+        // provider up to " / "
+        const char *sep = strstr(p, " / ");
+        if (sep) {
+            size_t l = (size_t)(sep - p); if (l >= sizeof prov) l = sizeof prov - 1;
+            memcpy(prov, p, l); prov[l] = 0;
+            const char *a = sep + 3;
+            while (*a == ' ') a++;
+            // account up to 3+ spaces before "attempts"
+            const char *at = strstr(a, "attempts=");
+            if (at) {
+                size_t al = (size_t)(at - a);
+                while (al && a[al-1] == ' ') al--;
+                if (al >= sizeof acct) al = sizeof acct - 1;
+                memcpy(acct, a, al); acct[al] = 0;
+            }
+            snprintf(rest, sizeof rest, "%s", at ? at : "");
+        }
+        LC("2");
+        printf("      %-11s %-22s ", prov, acct);
+        LR();
+        // compact the attempts/tokens/stop tail
+        int att = 0; long tin = 0, tout = 0; char stop[64] = "", err[384] = "";
+        sscanf(rest, "attempts=%d  tokens in=%ld out=%ld  stop=%63s", &att, &tin, &tout, stop);
+        const char *ep = strstr(rest, "err=");
+        if (ep) { snprintf(err, sizeof err, "%s", ep + 4); err[strcspn(err, "\r\n")] = 0; }
+        LC("2");
+        printf("%d try · %ld in / %ld out · %s", att, tin, tout, stop);
+        LR();
+        if (err[0]) { LC("31"); printf("  err=%s", err); LR(); }
+        putchar('\n');
+        return 0;
+    }
+    if (!strncmp(ln, "    note: ", 10) || !strncmp(ln, "    tool-reject: ", 17)) {
+        LC("2");
+        printf("      %s", ln + 4);
+        LR();
+        putchar('\n');
+        return 0;
+    }
+    if (!strncmp(ln, "    ask: \"", 10)) {
+        const char *q = ln + 10;
+        size_t ql = strlen(q);
+        if (ql && q[ql-1] == '\n') ql--;
+        if (ql && q[ql-1] == '"') ql--;
+        LC("36");                                  // cyan
+        printf("      › ");
+        LR();
+        printf("%.*s\n", (int)ql, q);
+        return 0;
+    }
+    // anything else: pass through dimmed
+    LC("2"); fputs(ln, stdout); LR();
+    return 0;
+}
+
 static int cmd_log(int argc, char **argv) {
-    int n = argc > 1 ? atoi(argv[1]) : 20;
-    if (n < 1) n = 1;
+    int n = argc > 1 ? atoi(argv[1]) : 0;   // 0 = only new entries
+    g_logColor = isatty(STDOUT_FILENO);
     char *path = pool_file("requests.log");
     FILE *f = fopen(path, "r");
     free(path);
     if (!f) { fprintf(stderr, "no requests.log yet — the proxy writes it per /v1/messages call\n"); return 1; }
-    // entries start with a '[' timestamp line; ring-buffer the last 256 offsets
-    enum { MAXOFF = 256 };
-    long offs[MAXOFF]; int cnt = 0;
-    char line[2048];
-    while (fgets(line, sizeof line, f)) {
-        if (line[0] != '[') continue;
-        offs[cnt % MAXOFF] = ftell(f) - (long)strlen(line);
-        cnt++;
+
+    // offsets of every block header for the optional "last N" replay
+    if (n > 0) {
+        enum { MAXOFF = 512 };
+        long *offs = malloc(MAXOFF * sizeof(long));
+        int cnt = 0;
+        char line[2048];
+        while (fgets(line, sizeof line, f)) {
+            if (line[0] != '[') continue;
+            if (cnt == MAXOFF) { memmove(offs, offs + 1, (MAXOFF - 1) * sizeof(long)); cnt--; }
+            offs[cnt++] = ftell(f) - (long)strlen(line);
+        }
+        int show = cnt < n ? cnt : n;
+        fseek(f, cnt > show ? offs[cnt - show] : 0, SEEK_SET);
+        // stream-render existing blocks
+        char buf[8192]; size_t rn;
+        while ((rn = fread(buf, 1, sizeof buf - 1, f)) > 0) {
+            buf[rn] = 0;
+            char *p = buf;
+            while (*p) {
+                char *e = strchr(p, '\n');
+                if (!e) break;
+                *e = 0;
+                log_line(p);
+                p = e + 1;
+            }
+        }
+        free(offs);
+    } else {
+        fseek(f, 0, SEEK_END);
     }
-    int have = cnt < MAXOFF ? cnt : MAXOFF;
-    int show = have < n ? have : n;
-    int firstIdx = cnt - show;              // index of first entry to show
-    long start = offs[firstIdx % MAXOFF];
-    fseek(f, start < 0 ? 0 : start, SEEK_SET);
-    while (fgets(line, sizeof line, f)) fputs(line, stdout);
-    fclose(f);
-    return 0;
+    long pos = ftell(f);
+    printf("\033[2m— live (ctrl-c to stop) —\033[0m\n");
+    fflush(stdout);
+
+    // follow: poll for appended bytes, render complete lines only
+    {
+        char line[8192]; size_t ln = 0;
+        for (;;) {
+            clearerr(f);
+            struct stat st;
+            if (fstat(fileno(f), &st) == 0 && st.st_size < pos) { // truncated/rotated
+                pos = 0; ln = 0; fseek(f, 0, SEEK_SET);
+            }
+            int c = fgetc(f);
+            if (c == EOF) {
+                if (ferror(f)) clearerr(f);
+                usleep(400 * 1000);
+                continue;
+            }
+            if (c == '\n') {
+                line[ln] = 0;
+                if (ln) log_line(line);
+                ln = 0;
+            } else if (ln < sizeof line - 1) {
+                line[ln++] = (char)c;
+            } else ln = 0;
+            pos++;
+        }
+    }
 }
 
 static int cmd_status(int argc, char **argv) {
@@ -965,6 +1156,7 @@ int main(int argc, char **argv) {
             "    ctok add-oauth <token>...        add Claude OAuth token(s) (last-resort fallback)\n"
             "    ctok add-chatgpt <cred>          add ChatGPT web session (cookie header or accessToken)\n"
             "    ctok add-gemini-web <cookie>     add gemini.google.com web session\n"
+            "    ctok add-aimode <cookie>         add google.com AI Mode web session\n"
             "    ctok add-openai <id> [key] [--account-id ID] [--base-url URL] [--name NAME]\n"
             "                                     add OpenAI-compatible provider account\n"
             "    ctok providers                   list OpenAI-compatible providers\n"
@@ -988,7 +1180,7 @@ int main(int argc, char **argv) {
             "    ctok setup-env                   print shell env vars for Anthropic/OpenAI clients\n"
             "    ctok uninstall                   restore claude\n"
             "    ctok status                      show pool + proxy status\n"
-            "    ctok log [N]                     show last N proxied requests (default 20)\n"
+            "    ctok log [N]                     live request feed (N = replay last N first)\n"
             "    ctok mcp [--port N]              run MCP stdio server\n");
         return 2;
     }
@@ -1001,6 +1193,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "add-oauth")) return cmd_add_oauth(argc - 1, argv + 1);
     if (!strcmp(cmd, "add-chatgpt")) return cmd_add_chatgpt(argc - 1, argv + 1);
     if (!strcmp(cmd, "add-gemini-web")) return cmd_add_gemini_web(argc - 1, argv + 1);
+    if (!strcmp(cmd, "add-aimode")) return cmd_add_aimode(argc - 1, argv + 1);
     if (!strcmp(cmd, "add-openai")) return cmd_add_openai(argc - 1, argv + 1);
     if (!strcmp(cmd, "providers")) return cmd_providers(argc - 1, argv + 1);
     if (!strcmp(cmd, "remove") || !strcmp(cmd, "rm")) return cmd_remove(argc - 1, argv + 1);

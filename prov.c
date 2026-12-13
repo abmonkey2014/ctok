@@ -11,6 +11,7 @@
 #include "oauth.h"
 #include "chatgpt.h"
 #include "openai.h"
+#include "aimode.h"
 #include "prov.h"
 #include <dlfcn.h>
 #include <pthread.h>
@@ -83,6 +84,12 @@ static struct {
     int (*complete)(const JVal *, const char *, const char *, JVal *, ClaudeCB *, char *, size_t, long *, long *, int *);
 } S_openai;
 
+static struct {
+    int (*refresh)(JVal *, char *, size_t);
+    char *(*pick)(const JVal *, const char *, int *);
+    int (*complete)(JVal *, const char *, const char *, JVal *, ClaudeCB *, char *, size_t, long *, long *);
+} S_aimode;
+
 static Bind binds_claude[] = {
     {"acct_ready_upstream", (void **)&S_claude.ready},
     {"acct_pick_model", (void **)&S_claude.pick},
@@ -124,6 +131,11 @@ static Bind binds_openai[] = {
     {"openai_pick_model", (void **)&S_openai.pick},
     {"openai_complete", (void **)&S_openai.complete},
 };
+static Bind binds_aimode[] = {
+    {"aimode_refresh_models", (void **)&S_aimode.refresh},
+    {"aimode_pick_model", (void **)&S_aimode.pick},
+    {"aimode_complete", (void **)&S_aimode.complete},
+};
 
 static Prov g_provs[] = {
     {"claude", "claude", 0, NULL, binds_claude, sizeof binds_claude / sizeof binds_claude[0]},
@@ -132,6 +144,7 @@ static Prov g_provs[] = {
     {"oauth", "oauth", 0, NULL, binds_oauth, sizeof binds_oauth / sizeof binds_oauth[0]},
     {"chatgpt", "chatgpt", 0, NULL, binds_chatgpt, sizeof binds_chatgpt / sizeof binds_chatgpt[0]},
     {"openai", "openai", 0, NULL, binds_openai, sizeof binds_openai / sizeof binds_openai[0]},
+    {"aimode", "aimode", 0, NULL, binds_aimode, sizeof binds_aimode / sizeof binds_aimode[0]},
 };
 #define NPROVS (sizeof g_provs / sizeof g_provs[0])
 
@@ -368,4 +381,22 @@ int openai_complete(const JVal *acctJson, const char *model, const char *promptT
     if (!S_openai.complete) { snprintf(err, errlen, "%s", PROV_ERR); return -1; }
     return S_openai.complete(acctJson, model, promptText, opts, cb, err, errlen,
                              http_status, retryAfterMs, invalid_key);
+}
+
+int aimode_refresh_models(JVal *acctJson, char *err, size_t errlen) {
+    prov_ensure();
+    if (!S_aimode.refresh) { snprintf(err, errlen, "%s", PROV_ERR); return -1; }
+    return S_aimode.refresh(acctJson, err, errlen);
+}
+char *aimode_pick_model(const JVal *acctJson, const char *clientModel, int *thinkOut) {
+    prov_ensure();
+    return S_aimode.pick ? S_aimode.pick(acctJson, clientModel, thinkOut) : NULL;
+}
+int aimode_complete(JVal *acctJson, const char *model, const char *promptText,
+                    JVal *opts, ClaudeCB *cb, char *err, size_t errlen,
+                    long *http_status, long *retryAfterMs) {
+    prov_ensure();
+    if (!S_aimode.complete) { snprintf(err, errlen, "%s", PROV_ERR); return -1; }
+    return S_aimode.complete(acctJson, model, promptText, opts, cb, err, errlen,
+                             http_status, retryAfterMs);
 }
