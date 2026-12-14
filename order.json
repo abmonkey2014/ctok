@@ -234,15 +234,15 @@
             "match": "prefix:gemini-4-hydrogen-",
             "providers": [
                 {
+                    "id": "gemini_api",
+                    "model": ""
+                },
+                {
                     "id": "aimode",
                     "model": ""
                 },
                 {
                     "id": "agy",
-                    "model": ""
-                },
-                {
-                    "id": "gemini_api",
                     "model": ""
                 },
                 {
