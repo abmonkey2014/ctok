@@ -61,7 +61,10 @@ char *openai_base_url(const JVal *acctJson) {
     const char *acc = acctJson ? jstr(jget(acctJson, "accountId")) : NULL;
     if (!acc || !*acc) acc = getenv("CF_ACCOUNT_ID");
     if (!src || !strstr(src, "${CF_ACCOUNT_ID}")) return strdup(src);
-    size_t cap = strlen(src) + (acc ? strlen(acc) : 16) + 32;
+    const char *val = acc && *acc ? acc : "ACCOUNT_ID";
+    size_t vl = strlen(val), nm = 0;
+    for (const char *p = src; (p = strstr(p, "${CF_ACCOUNT_ID}")); p += strlen("${CF_ACCOUNT_ID}")) nm++;
+    size_t cap = strlen(src) + 1 + nm * vl;
     char *out = malloc(cap);
     if (!out) return NULL;
     char *dst = out;
@@ -70,9 +73,7 @@ char *openai_base_url(const JVal *acctJson) {
     while (mark) {
         size_t l = (size_t)(mark - cur);
         memcpy(dst, cur, l); dst += l;
-        const char *val = acc && *acc ? acc : "ACCOUNT_ID";
-        size_t vl = strlen(val);
-        if (dst + vl < out + cap) { memcpy(dst, val, vl); dst += vl; }
+        memcpy(dst, val, vl); dst += vl;
         cur = mark + strlen("${CF_ACCOUNT_ID}");
         mark = strstr(cur, "${CF_ACCOUNT_ID}");
     }

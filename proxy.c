@@ -60,6 +60,18 @@ static int g_gwFabLogged;
 
 void proxy_set_pool(JVal *pool) { g_pool = pool; }
 void proxy_save_pool(void) {
+    // debounce: a failure storm flips status on every account in the pick
+    // loop — without this each flip pays a full pool jdump+encrypt+write.
+    // 1s still persists cooldowns long before they matter; a crash inside
+    // the window just retries an account once and re-cools it.
+    static pthread_mutex_t savemu = PTHREAD_MUTEX_INITIALIZER;
+    static long lastSave;
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+    long t = ts.tv_sec * 1000L + ts.tv_nsec / 1000000;
+    pthread_mutex_lock(&savemu);
+    if (t - lastSave < 1000) { pthread_mutex_unlock(&savemu); return; }
+    lastSave = t;
+    pthread_mutex_unlock(&savemu);
     // hold every account lock so jdump can't race a mutation
     pthread_mutex_lock(&g_mu);
     ClaudeAcct **snap = g_accts;
@@ -71,6 +83,12 @@ void proxy_save_pool(void) {
 }
 
 static long now_ms(void) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); return ts.tv_sec * 1000L + ts.tv_nsec / 1000000; }
+
+static int ctok_dbg(void) {
+    static int v = -1;
+    if (v < 0) v = getenv("CTOK_DEBUG") ? 1 : 0;
+    return v;
+}
 
 // ---------- tiny string buffer ----------
 typedef struct { char *b; size_t n, cap; } SB;
@@ -177,6 +195,7 @@ typedef struct {
     int prioNoted;          // fallback notice already emitted
     char prioNote[300];     // "priority X exhausted — fell back to Y" text
     int shim;               // request came through the gemini loopback shim
+    SB jw;                  // scratch for building SSE JSON frames
 } Req;
 
 // ---------- upstream SSE event -> display text ----------
@@ -312,64 +331,100 @@ static char *unq_json_string(const char *s, size_t n) {
 }
 
 // ---------- Anthropic SSE writer ----------
+// Events are built as raw JSON into r->jw (reused scratch — no per-delta
+// JVal tree, jdump, or jparse). Only string values that can contain
+// client/model data go through sb_jesc; structural literals are trusted.
 static void stream_message_start(Req *r);
 static void ensure_msg_start(Req *r);
 
-static void anth_ev(Client *c, const char *ev, JVal *obj) {
-    char *js = jdump(obj);
-    sse_ev(c, ev, js);
-    free(js);
+// append s[0..n) JSON-escaped (contents only, no quotes) to SB
+static void sb_jesc(SB *b, const char *s, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        switch (c) {
+        case '"': sb_puts(b, "\\\""); break;
+        case '\\': sb_puts(b, "\\\\"); break;
+        case '\b': sb_puts(b, "\\b"); break;
+        case '\f': sb_puts(b, "\\f"); break;
+        case '\n': sb_puts(b, "\\n"); break;
+        case '\r': sb_puts(b, "\\r"); break;
+        case '\t': sb_puts(b, "\\t"); break;
+        default:
+            if (c < 0x20) { char t[8]; snprintf(t, sizeof t, "\\u%04x", c); sb_puts(b, t); }
+            else sb_ch(b, (char)c);
+        }
+    }
+}
+
+static void jw_reset(Req *r) { r->jw.n = 0; if (r->jw.b) r->jw.b[0] = 0; }
+
+// send "event: <ev>\ndata: <json>\n\n" without a vsnprintf round-trip
+static void sse_frame(Client *c, const char *ev, const char *json, size_t n) {
+    csendf(c, "event: %s\ndata: ", ev);
+    csend(c, json, n);
+    csend(c, "\n\n", 2);
+}
+
+static void jw_idx(Req *r) {
+    char nb[24];
+    snprintf(nb, sizeof nb, "%d", r->blockIdx);
+    sb_puts(&r->jw, nb);
 }
 
 static void stream_open_block(Req *r, const char *type_json) {
     ensure_msg_start(r);
-    JVal *o = jobj_new();
-    jobj_set(o, "type", jstr_new("content_block_start"));
-    jobj_set(o, "index", jnum_new(r->blockIdx));
-    JVal *cb = jparse(type_json, strlen(type_json));
-    jobj_set(o, "content_block", cb ? cb : jobj_new());
-    anth_ev(r->c, "content_block_start", o);
-    jfree(o);
+    jw_reset(r);
+    sb_puts(&r->jw, "{\"type\":\"content_block_start\",\"index\":");
+    jw_idx(r);
+    sb_puts(&r->jw, ",\"content_block\":");
+    sb_puts(&r->jw, type_json);   // trusted internal literal
+    sb_ch(&r->jw, '}');
+    sse_frame(r->c, "content_block_start", r->jw.b, r->jw.n);
     r->blockOpen = 1;
 }
-static void stream_delta(Req *r, const char *delta_json) {
-    JVal *o = jobj_new();
-    jobj_set(o, "type", jstr_new("content_block_delta"));
-    jobj_set(o, "index", jnum_new(r->blockIdx));
-    JVal *d = jparse(delta_json, strlen(delta_json));
-    jobj_set(o, "delta", d ? d : jobj_new());
-    anth_ev(r->c, "content_block_delta", o);
-    jfree(o);
+
+// content_block_delta whose delta object is {"type":dtype,"<field>":"<text>"}
+// dtype/field are internal constants; text is escaped.
+static void stream_delta_field(Req *r, const char *dtype, const char *field,
+                               const char *text, size_t n) {
+    jw_reset(r);
+    sb_puts(&r->jw, "{\"type\":\"content_block_delta\",\"index\":");
+    jw_idx(r);
+    sb_puts(&r->jw, ",\"delta\":{\"type\":\"");
+    sb_puts(&r->jw, dtype);
+    sb_puts(&r->jw, "\",\"");
+    sb_puts(&r->jw, field);
+    sb_puts(&r->jw, "\":\"");
+    sb_jesc(&r->jw, text, n);
+    sb_puts(&r->jw, "\"}}");
+    sse_frame(r->c, "content_block_delta", r->jw.b, r->jw.n);
 }
+
 static void stream_close_block(Req *r) {
     if (!r->blockOpen) return;
-    JVal *o = jobj_new();
-    jobj_set(o, "type", jstr_new("content_block_stop"));
-    jobj_set(o, "index", jnum_new(r->blockIdx));
-    anth_ev(r->c, "content_block_stop", o);
-    jfree(o);
+    jw_reset(r);
+    sb_puts(&r->jw, "{\"type\":\"content_block_stop\",\"index\":");
+    jw_idx(r);
+    sb_ch(&r->jw, '}');
+    sse_frame(r->c, "content_block_stop", r->jw.b, r->jw.n);
     r->blockIdx++;
     r->blockOpen = 0;
 }
 
 static void stream_message_start(Req *r) {
-    JVal *o = jobj_new();
-    jobj_set(o, "type", jstr_new("message_start"));
-    JVal *m = jobj_new();
-    jobj_set(m, "id", jstr_new(r->msgId));
-    jobj_set(m, "type", jstr_new("message"));
-    jobj_set(m, "role", jstr_new("assistant"));
-    jobj_set(m, "model", jstr_new(r->servedModel[0] ? r->servedModel : r->model));
-    jobj_set(m, "content", jarr_new());
-    jobj_set(m, "stop_reason", jnull_new());
-    jobj_set(m, "stop_sequence", jnull_new());
-    JVal *u = jobj_new();
-    jobj_set(u, "input_tokens", jnum_new(r->inTok));
-    jobj_set(u, "output_tokens", jnum_new(1));
-    jobj_set(m, "usage", u);
-    jobj_set(o, "message", m);
-    anth_ev(r->c, "message_start", o);
-    jfree(o);
+    jw_reset(r);
+    sb_puts(&r->jw, "{\"type\":\"message_start\",\"message\":{\"id\":\"");
+    sb_jesc(&r->jw, r->msgId, strlen(r->msgId));
+    sb_puts(&r->jw, "\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"");
+    sb_jesc(&r->jw, r->servedModel[0] ? r->servedModel : r->model,
+            strlen(r->servedModel[0] ? r->servedModel : r->model));
+    sb_puts(&r->jw, "\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,"
+                   "\"usage\":{\"input_tokens\":");
+    char nb[32];
+    snprintf(nb, sizeof nb, "%ld", r->inTok);
+    sb_puts(&r->jw, nb);
+    sb_puts(&r->jw, ",\"output_tokens\":1}}}");
+    sse_frame(r->c, "message_start", r->jw.b, r->jw.n);
 }
 
 // message_start is emitted lazily so it can report the real upstream model
@@ -418,11 +473,7 @@ static void emit_delta_text(Req *r, const char *dtype, const char *field, const 
     if (rem) memmove(s, s + i, rem);
     r->utf.n = rem; r->utf.b[rem] = 0;
     if (!out.n) { sb_free(&out); return; }
-    JVal *d = jobj_new();
-    jobj_set(d, "type", jstr_new(dtype));
-    jobj_set(d, field, jstr_new(out.b));
-    char *js = jdump(d); jfree(d);
-    stream_delta(r, js); free(js);
+    stream_delta_field(r, dtype, field, out.b, out.n);
     sb_free(&out);
     r->emitted = 1;
 }
@@ -463,14 +514,13 @@ static char *utf8_clean_str(const char *s, size_t n) {
 static void stream_error(Req *r, const char *etype, const char *msg) {
     ensure_msg_start(r);
     stream_close_block(r);
-    JVal *o = jobj_new();
-    jobj_set(o, "type", jstr_new("error"));
-    JVal *e = jobj_new();
-    jobj_set(e, "type", jstr_new(etype));
-    jobj_set(e, "message", jstr_new(msg));
-    jobj_set(o, "error", e);
-    anth_ev(r->c, "error", o);
-    jfree(o);
+    jw_reset(r);
+    sb_puts(&r->jw, "{\"type\":\"error\",\"error\":{\"type\":\"");
+    sb_puts(&r->jw, etype);
+    sb_puts(&r->jw, "\",\"message\":\"");
+    sb_jesc(&r->jw, msg, strlen(msg));
+    sb_puts(&r->jw, "\"}}");
+    sse_frame(r->c, "error", r->jw.b, r->jw.n);
 }
 
 static void close_thinking_signature(Req *r);
@@ -478,32 +528,31 @@ static void close_thinking_signature(Req *r);
 static void stream_message_stop(Req *r, const char *stop, const char *stopSeq, long outTok) {
     ensure_msg_start(r);
     close_thinking_signature(r);
-    JVal *o = jobj_new();
-    jobj_set(o, "type", jstr_new("message_delta"));
-    JVal *d = jobj_new();
-    jobj_set(d, "stop_reason", jstr_new(stop));
-    jobj_set(d, "stop_sequence", stopSeq ? jstr_new(stopSeq) : jnull_new());
-    JVal *u = jobj_new();
-    jobj_set(u, "output_tokens", jnum_new(outTok));
-    jobj_set(o, "delta", d);
-    jobj_set(o, "usage", u);
-    anth_ev(r->c, "message_delta", o);
-    jfree(o);
-    JVal *s = jobj_new();
-    jobj_set(s, "type", jstr_new("message_stop"));
-    anth_ev(r->c, "message_stop", s);
-    jfree(s);
+    jw_reset(r);
+    sb_puts(&r->jw, "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"");
+    sb_jesc(&r->jw, stop, strlen(stop));
+    sb_puts(&r->jw, "\",\"stop_sequence\":");
+    if (stopSeq) {
+        sb_ch(&r->jw, '"');
+        sb_jesc(&r->jw, stopSeq, strlen(stopSeq));
+        sb_ch(&r->jw, '"');
+    } else sb_puts(&r->jw, "null");
+    sb_puts(&r->jw, "},\"usage\":{\"output_tokens\":");
+    char nb[32];
+    snprintf(nb, sizeof nb, "%ld", outTok);
+    sb_puts(&r->jw, nb);
+    sb_puts(&r->jw, "}}");
+    sse_frame(r->c, "message_delta", r->jw.b, r->jw.n);
+    sse_ev(r->c, "message_stop", "{}");
 }
 
 static void close_thinking_signature(Req *r) {
     r->seeThinkBlk = 0;
     if (r->blockKind == 1 && r->blockOpen) {
         // thinking blocks need a signature_delta to render correctly
-        JVal *d = jobj_new();
-        jobj_set(d, "type", jstr_new("signature_delta"));
-        jobj_set(d, "signature", jstr_new("Eo8BCkYIBRgCKkD9l1f3m2vN8pQrTsUxVwYzA0bC1dE2fG3hI4jK5lM6nO7pQ8rS9tU0vV1wX2yZ3aB4cD5eF6gH7iJ8kL9mN0oP1qR2sT3uV4wX5yZ6aB7"));
-        char *js = jdump(d); jfree(d);
-        stream_delta(r, js); free(js);
+        static const char SIG[] =
+            "Eo8BCkYIBRgCKkD9l1f3m2vN8pQrTsUxVwYzA0bC1dE2fG3hI4jK5lM6nO7pQ8rS9tU0vV1wX2yZ3aB4cD5eF6gH7iJ8kL9mN0oP1qR2sT3uV4wX5yZ6aB7";
+        stream_delta_field(r, "signature_delta", "signature", SIG, sizeof(SIG) - 1);
     }
     stream_close_block(r);
 }
@@ -511,29 +560,23 @@ static void close_thinking_signature(Req *r) {
 static void emit_tool_use_sse(Req *r, const char *tidOpt, const char *name, const char *argsJson) {
     ensure_msg_start(r);
     close_thinking_signature(r);
-    JVal *cbj = jobj_new();
-    jobj_set(cbj, "type", jstr_new("tool_use"));
     char tid[64];
     if (tidOpt && *tidOpt) snprintf(tid, sizeof tid, "%s", tidOpt);
     else snprintf(tid, sizeof tid, "toolu_%08lx%08lx", (unsigned long)arc4random(), (unsigned long)now_ms());
-    jobj_set(cbj, "id", jstr_new(tid));
-    jobj_set(cbj, "name", jstr_new(name ? name : ""));
-    jobj_set(cbj, "input", jobj_new());
-    char *js = jdump(cbj); jfree(cbj);
-    JVal *o = jobj_new();
-    jobj_set(o, "type", jstr_new("content_block_start"));
-    jobj_set(o, "index", jnum_new(r->blockIdx));
-    JVal *cb = jparse(js, strlen(js));
-    jobj_set(o, "content_block", cb ? cb : jobj_new());
-    anth_ev(r->c, "content_block_start", o);
-    jfree(o); free(js);
+    jw_reset(r);
+    sb_puts(&r->jw, "{\"type\":\"content_block_start\",\"index\":");
+    jw_idx(r);
+    sb_puts(&r->jw, ",\"content_block\":{\"type\":\"tool_use\",\"id\":\"");
+    sb_jesc(&r->jw, tid, strlen(tid));
+    sb_puts(&r->jw, "\",\"name\":\"");
+    sb_jesc(&r->jw, name ? name : "", name ? strlen(name) : 0);
+    sb_puts(&r->jw, "\",\"input\":{}}}");
+    sse_frame(r->c, "content_block_start", r->jw.b, r->jw.n);
     r->blockOpen = 2;
     r->blockKind = 0;
-    JVal *d = jobj_new();
-    jobj_set(d, "type", jstr_new("input_json_delta"));
-    jobj_set(d, "partial_json", jstr_new(argsJson ? argsJson : "{}"));
-    js = jdump(d); jfree(d);
-    stream_delta(r, js); free(js);
+    stream_delta_field(r, "input_json_delta", "partial_json",
+                       argsJson ? argsJson : "{}",
+                       argsJson ? strlen(argsJson) : 2);
     if (r->stream) r->emitted = 1;
     stream_close_block(r);
 }
@@ -1400,7 +1443,7 @@ static int on_tagged(const TaggedEvent *ev, void *ctx) {
     case TE_BLOCK_DELTA:
         if (r->suppThink || r->repDrop) break;
         if (ev->text && *ev->text) {
-            if (getenv("CTOK_DEBUG")) {
+            if (ctok_dbg()) {
                 FILE *df = fopen("/tmp/ctok-tagged.log", "a");
                 if (df) { fprintf(df, "[%d] %s\n", ev->block, ev->text); fclose(df); }
             }
@@ -1584,7 +1627,7 @@ static int upstream_on_event(void *vctx, JVal *ev) {
     Req *r = u->r;
     if (r->c->dead) return 1;
     char *txt = ev_display_text(r, ev);
-    if (getenv("CTOK_DEBUG") && txt) {
+    if (ctok_dbg() && txt) {
         FILE *df = fopen("/tmp/ctok-upstream.log", "a");
         if (df) { fwrite(txt, 1, strlen(txt), df); fputc('\n', df); fclose(df); }
     }
@@ -2482,7 +2525,7 @@ static int pick_account(const char *clientModel, const char *prio,
     const char *mForPick = strip_provider_prefix(m);
     int explicit = strcmp(m, "auto") && strcmp(m, "pool");
     int strict = explicit && pool_has_model(mForPick);
-    if (strict && getenv("CTOK_DEBUG"))
+    if (strict && ctok_dbg())
         fprintf(stderr, "[ctok] model %s: strict provider match\n", mForPick);
     if (strict && try_route_entries(ents, n, prio, mForPick, 1,
                                     cap, modelOut, thinkOut, thinkLevelOut, tlCap,
@@ -2863,7 +2906,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     if (prio) snprintf(r.prio, sizeof r.prio, "%s", prio);
     r.inTok = inTok; r.maxResetMs = 0; r.blockOpen = 0; r.blockIdx = 0;
     r.language[0] = 0; strcpy(r.language, "md");
-    sb_init(&r.raw); sb_init(&r.utf); sb_init(&r.pend); sb_init(&r.gemThink);
+    sb_init(&r.raw); sb_init(&r.utf); sb_init(&r.pend); sb_init(&r.gemThink); sb_init(&r.jw);
     const JVal *ss = jget(req, "stop_sequences");
     if (ss && ss->t == J_ARR) {
         for (size_t i = 0; i < ss->len && r.nstops < 8; i++) {
@@ -3423,7 +3466,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     }
 
     if (r.tp) tp_free(r.tp);
-    sb_free(&r.raw); sb_free(&r.utf); sb_free(&r.pend); sb_free(&r.gemThink);
+    sb_free(&r.raw); sb_free(&r.utf); sb_free(&r.pend); sb_free(&r.gemThink); sb_free(&r.jw);
     if (r.gemCalls) jfree(r.gemCalls);
     for (int i = 0; i < r.nstops; i++) free(r.stops[i]);
     free(r.stops);
@@ -4061,7 +4104,7 @@ static void handle_gemini(Client *c, const char *path, const char *body, size_t 
     memcpy(model, mp, ml); model[ml] = 0;
     int wantStream = strstr(path, ":streamGenerateContent") != NULL;
 
-    if (getenv("CTOK_DEBUG")) {
+    if (ctok_dbg()) {
         static int greqN = 0;
         char gp[256];
         snprintf(gp, sizeof gp, "/tmp/ctok-gemreq-%d.json", ++greqN);
@@ -4107,7 +4150,7 @@ static void handle_gemini(Client *c, const char *path, const char *body, size_t 
     // pending buffer for partial SSE events; seed with bytes already read
     // past the upstream response headers
     SB pend; sb_init(&pend);
-    if (getenv("CTOK_DEBUG")) fprintf(stderr, "[gs] seeded upn=%zu code=%ld\n", up->n, up->code);
+    if (ctok_dbg()) fprintf(stderr, "[gs] seeded upn=%zu code=%ld\n", up->n, up->code);
     if (up->n) { sb_putn(&pend, up->buf, up->n); up->n = 0; if (up->buf) up->buf[0] = 0; }
     for (;;) {
         // extract complete events (\n\n delimited)
@@ -4135,14 +4178,14 @@ static void handle_gemini(Client *c, const char *path, const char *body, size_t 
                 p = eol + 1;
             }
             if (data) {
-                if (getenv("CTOK_DEBUG")) fprintf(stderr, "[gs] ev=%s data=%.120s\n", evname, data);
+                if (ctok_dbg()) fprintf(stderr, "[gs] ev=%s data=%.120s\n", evname, data);
                 gem_sse_event(&gs, evname, data, dlen); free(data);
             }
             memmove(pend.b, sep + 2, pend.n - elen - 2 + 1);
             pend.n -= elen + 2;
         }
         int r = lb_fill(up);
-        if (getenv("CTOK_DEBUG")) fprintf(stderr, "[gs] fill r=%d upn=%zu pendn=%zu raw=%.80s\n", r, up->n, pend.n, up->buf ? up->buf : "");
+        if (ctok_dbg()) fprintf(stderr, "[gs] fill r=%d upn=%zu pendn=%zu raw=%.80s\n", r, up->n, pend.n, up->buf ? up->buf : "");
         if (up->n) { sb_putn(&pend, up->buf, up->n); up->n = 0; if (up->buf) up->buf[0] = 0; }
         if (r <= 0 || c->dead) break;
     }
@@ -4254,7 +4297,7 @@ static void *conn_thread(void *arg) {
     // parse request line + headers
     char method[16] = {0}, path[512] = {0};
     sscanf(hdr.b, "%15s %511s", method, path);
-    if (getenv("CTOK_DEBUG")) fprintf(stderr, "[ctok] %s %s\n", method, path);
+    if (ctok_dbg()) fprintf(stderr, "[ctok] %s %s\n", method, path);
     long contentLength = 0;
     int chunked = 0;
     char *p = hdr.b;
@@ -4450,7 +4493,7 @@ static void *prewarm_thread(void *arg) {
                     jobj_set(aj, "bestTriedAt", jnum_new((double)now_ms()));
                     if (best) jobj_set(aj, "bestModel", jstr_new(best));
                     acct_unlock(ca);
-                    if (best && getenv("CTOK_DEBUG"))
+                    if (best && ctok_dbg())
                         fprintf(stderr, "[ctok] prewarm gemini best model: %s\n", best);
                     free(best);
                 }

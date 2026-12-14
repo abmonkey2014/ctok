@@ -103,7 +103,8 @@ static int run_cmd(const char *cmd, const char *cwd, long timeout_ms, TB *out) {
     int st = 0;
     waitpid(pid, &st, 0);
     if (killed) tb_puts(out, "\n[command timed out and was killed]");
-    return 0;
+    if (WIFEXITED(st)) return WEXITSTATUS(st);
+    return 128;
 }
 
 static const char *def_cwd(void) {
@@ -169,10 +170,11 @@ static void t_read(JVal *a, TB *o) {
     char *line = NULL; size_t lcap = 0; ssize_t ln;
     long idx = 0, shown = 0;
     TB body = {0};
+    if (lim <= 0) lim = 2000;   // match Read's default page size
     while ((ln = getline(&line, &lcap, f)) > 0) {
         idx++;
         if (idx < off) continue;
-        if (lim > 0 && shown >= lim) break;
+        if (shown >= lim) break;
         tb_fmt(&body, "%5ld\t", idx);
         tb_putn(&body, line, (size_t)ln);
         shown++;
@@ -181,7 +183,7 @@ static void t_read(JVal *a, TB *o) {
     if (!body.n) tb_puts(o, "(empty or offset past end)");
     else {
         tb_puts(o, body.b);
-        if (lim > 0) tb_fmt(o, "\n(%ld lines shown)", shown);
+        tb_fmt(o, "\n(%ld lines shown)", shown);
     }
     tb_free(&body);
 }
@@ -207,8 +209,7 @@ static char *apply_edit(char *buf, size_t n, const char *old_s, const char *new_
     char *p = buf;
     long count = 0;
     while ((p = strstr(p, old_s)) != NULL) {
-        count++;
-        if (!replace_all) break;
+        if (++count > 1 && !replace_all) break;
         p += olen;
     }
     if (!count) { tb_puts(o, "error: old_string not found in file"); return NULL; }
@@ -243,7 +244,7 @@ static void t_edit(JVal *a, TB *o) {
     if (!buf) { tb_fmt(o, "error: cannot read %s", path); return; }
     size_t nl = 0;
     char *nb = apply_edit(buf, n, old_s, new_s, rall, &nl, o);
-    if (!nb) return;
+    if (!nb) { free(buf); return; }
     if (write_file_n(path, nb, nl)) tb_fmt(o, "error: write to %s failed", path);
     else tb_fmt(o, "Edited %s", path);
     free(nb);
@@ -284,9 +285,9 @@ static void t_bash(JVal *a, TB *o) {
     const char *cmd = jstr(jget(a, "command"));
     if (!cmd || !*cmd) { tb_puts(o, "error: command required"); return; }
     long tmo = jnumdef(a, "timeout", 0);
-    long ms;
-    if (tmo <= 0) ms = 120000;
-    else ms = tmo > 60000 ? tmo : tmo * 1000;   // small values are seconds
+    // Claude Code's Bash timeout is milliseconds (default 120s, max 600s)
+    long ms = tmo > 0 ? tmo : 120000;
+    if (ms < 1000) ms = 1000;
     if (ms > 600000) ms = 600000;
     TB r = {0};
     run_cmd(cmd, def_cwd(), ms, &r);
@@ -321,8 +322,12 @@ static void t_glob(JVal *a, TB *o) {
     TB cmd = {0};
     tb_puts(&cmd, "rg --files --no-ignore -g "); shq(&cmd, pat); tb_ch(&cmd, ' '); shq(&cmd, base);
     TB r = {0};
-    run_cmd(cmd.b ? cmd.b : "", NULL, 30000, &r);
+    int rc = run_cmd(cmd.b ? cmd.b : "", NULL, 30000, &r);
     tb_free(&cmd);
+    if (rc > 1) {   // rg missing/errored — stderr was merged into r
+        tb_free(&r);
+        r.b = NULL; r.n = r.cap = 0;
+    }
     if (r.n) {
         tb_putn(o, r.b, r.n);
         tb_free(&r);
@@ -367,8 +372,13 @@ static void t_grep(JVal *a, TB *o) {
     if (glob) { tb_puts(&cmd, " --include="); shq(&cmd, glob); }
     tb_ch(&cmd, ' '); shq(&cmd, pat); tb_ch(&cmd, ' '); shq(&cmd, path);
     TB r = {0};
-    run_cmd(cmd.b ? cmd.b : "", NULL, 60000, &r);
+    int rc = run_cmd(cmd.b ? cmd.b : "", NULL, 60000, &r);
     tb_free(&cmd);
+    if (rc > 1) {   // grep error (missing binary, bad pattern, ...)
+        tb_fmt(o, "error: %s", (r.b && *r.b) ? r.b : "grep failed");
+        tb_free(&r);
+        return;
+    }
     if (!r.n) tb_puts(o, "(no matches)");
     else {
         tb_putn(o, r.b, r.n);
@@ -379,11 +389,15 @@ static void t_grep(JVal *a, TB *o) {
 
 // ---------- WebFetch ----------
 typedef struct { char *b; size_t n, cap; } WB;
+#define WB_CAP (4 * 1024 * 1024)
 static size_t wb_wr(char *p, size_t s, size_t nm, void *ud) {
     WB *w = ud;
     size_t n = s * nm;
-    if (w->n + n + 1 > w->cap) { w->cap = (w->n + n + 1) * 2; w->b = realloc(w->b, w->cap); }
-    memcpy(w->b + w->n, p, n); w->n += n; w->b[w->n] = 0;
+    if (w->n < WB_CAP) {
+        size_t take = w->n + n + 1 > WB_CAP ? WB_CAP - w->n : n;
+        if (w->n + take + 1 > w->cap) { w->cap = (w->n + take + 1) * 2; w->b = realloc(w->b, w->cap); }
+        memcpy(w->b + w->n, p, take); w->n += take; w->b[w->n] = 0;
+    }
     return n;
 }
 

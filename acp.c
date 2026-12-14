@@ -761,10 +761,14 @@ int acp_complete(const JVal *acctJson, const char *model, int think, const char 
     if (isAgy && tools && tools->t == J_ARR && tools->len > 0) {
         char *tj = jdump(tools);
         if (tj) {
-            snprintf(toolsPath, sizeof toolsPath, "/tmp/ctok-tools-%ld.json", (long)getpid());
-            FILE *tf = fopen(toolsPath, "wb");
-            if (tf) { fwrite(tj, 1, strlen(tj), tf); fclose(tf); }
-            else toolsPath[0] = 0;
+            // unique per request — concurrent agy calls must not clobber
+            snprintf(toolsPath, sizeof toolsPath, "/tmp/ctok-tools-%ld-XXXXXX", (long)getpid());
+            int tfd = mkstemp(toolsPath);
+            if (tfd >= 0) {
+                FILE *tf = fdopen(tfd, "wb");
+                if (tf) { fwrite(tj, 1, strlen(tj), tf); fclose(tf); }
+                else { close(tfd); unlink(toolsPath); toolsPath[0] = 0; }
+            } else toolsPath[0] = 0;
             free(tj);
         }
         if (toolsPath[0]) {

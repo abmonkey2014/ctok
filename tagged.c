@@ -1477,7 +1477,21 @@ static void on_char(TaggedParser *p, char c, int (*cb)(const TaggedEvent *, void
 int tp_feed(TaggedParser *p, const char *chunk, size_t n,
             int (*cb)(const TaggedEvent *, void *), void *ctx) {
     int ab = 0;
-    for (size_t i = 0; i < n && !ab; i++) on_char(p, chunk[i], cb, ctx, &ab);
+    size_t i = 0;
+    while (i < n && !ab) {
+        if (p->terminalClosed) break;
+        if (!p->pendingTag) {
+            // fast path: everything up to the next '<' is literal text —
+            // emit it as one run instead of per-byte on_char calls
+            const char *lt = memchr(chunk + i, '<', n - i);
+            size_t run = lt ? (size_t)(lt - (chunk + i)) : n - i;
+            if (run) { emit_raw(p, chunk + i, run, cb, ctx, &ab); i += run; continue; }
+            on_char(p, '<', cb, ctx, &ab); i++;
+            continue;
+        }
+        on_char(p, chunk[i], cb, ctx, &ab);
+        i++;
+    }
     flush_text(p, cb, ctx, &ab);
     return ab;
 }

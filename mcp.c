@@ -425,17 +425,21 @@ static void *http_conn(void *arg) {
         ssize_t r = read(fd, buf + n, cap - n - 1);
         if (r <= 0) goto out;
         n += (size_t)r; buf[n] = 0;
-        hdr_end = (int)(strstr(buf, "\r\n\r\n") - buf);
-        if (hdr_end >= 0) break;
+        char *he = strstr(buf, "\r\n\r\n");
+        if (he) { hdr_end = (int)(he - buf); break; }
     }
     if (hdr_end < 0) goto out;
     long clen = 0;
     char *cl = strcasestr(buf, "content-length:");
     if (cl && cl < buf + hdr_end) clen = strtol(cl + 15, NULL, 10);
+    if (clen < 0 || clen > 32 * 1024 * 1024) goto out;
     size_t body_off = (size_t)hdr_end + 4;
     // grow buffer if needed for body
-    while (n < body_off + (size_t)clen && n + 1 < cap) {
-        if (n + 4096 > cap) { cap *= 2; buf = realloc(buf, cap); }
+    while (n < body_off + (size_t)clen) {
+        if (n + 4096 > cap) {
+            if (cap >= 40 * 1024 * 1024) goto out;
+            cap *= 2; buf = realloc(buf, cap);
+        }
         ssize_t r = read(fd, buf + n, cap - n - 1);
         if (r <= 0) break;
         n += (size_t)r;
