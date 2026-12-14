@@ -95,6 +95,18 @@
                 {
                     "id": "gemini_web",
                     "model": ""
+                },
+                {
+                    "id": "claude",
+                    "model": ""
+                },
+                {
+                    "id": "chatgpt",
+                    "model": ""
+                },
+                {
+                    "id": "oauth",
+                    "model": ""
                 }
             ]
         },
@@ -170,6 +182,18 @@
                 {
                     "id": "agy",
                     "model": ""
+                },
+                {
+                    "id": "claude",
+                    "model": ""
+                },
+                {
+                    "id": "chatgpt",
+                    "model": ""
+                },
+                {
+                    "id": "oauth",
+                    "model": ""
                 }
             ]
         },
@@ -190,6 +214,18 @@
                 },
                 {
                     "id": "agy",
+                    "model": ""
+                },
+                {
+                    "id": "claude",
+                    "model": ""
+                },
+                {
+                    "id": "chatgpt",
+                    "model": ""
+                },
+                {
+                    "id": "oauth",
                     "model": ""
                 }
             ]
@@ -212,6 +248,18 @@
                 {
                     "id": "gemini_web",
                     "model": ""
+                },
+                {
+                    "id": "claude",
+                    "model": ""
+                },
+                {
+                    "id": "chatgpt",
+                    "model": ""
+                },
+                {
+                    "id": "oauth",
+                    "model": ""
                 }
             ]
         },
@@ -225,6 +273,18 @@
                 {
                     "id": "gemini_web",
                     "model": ""
+                },
+                {
+                    "id": "claude",
+                    "model": ""
+                },
+                {
+                    "id": "chatgpt",
+                    "model": ""
+                },
+                {
+                    "id": "oauth",
+                    "model": ""
                 }
             ]
         },
@@ -237,6 +297,18 @@
                 },
                 {
                     "id": "gemini_web",
+                    "model": ""
+                },
+                {
+                    "id": "claude",
+                    "model": ""
+                },
+                {
+                    "id": "chatgpt",
+                    "model": ""
+                },
+                {
+                    "id": "oauth",
                     "model": ""
                 }
             ]

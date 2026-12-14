@@ -2493,7 +2493,7 @@ static int try_route_entries(const OrderEntry *ents, int n, const char *prio,
 static int pick_account(const char *clientModel, const char *prio,
                         ClaudeAcct **cap, char **modelOut,
                         int *thinkOut, char *thinkLevelOut, size_t tlCap,
-                        char *usedProv, size_t upCap) {
+                        char *usedProv, size_t upCap, int shim) {
     if (!g_pool) return 0;
     const char *m = (clientModel && *clientModel) ? clientModel : "claude-sonnet-4-5";
 
@@ -2511,6 +2511,29 @@ static int pick_account(const char *clientModel, const char *prio,
 
     OrderEntry ents[16];
     int n = order_resolve(m, ents, 16);
+    if (shim && n > 1) {
+        // Loopback shim clients (agy/gemini-cli) re-send their whole context
+        // every call and retry hard on empty output — put the fast native API
+        // first, demote web-scraping providers, and keep aimode last (its
+        // URL-length prompt cap would truncate large contexts).
+        OrderEntry re[16]; int m2 = 0;
+        for (int i = 0; i < n; i++)
+            if (!strcmp(ents[i].provider, "gemini_api")) re[m2++] = ents[i];
+        for (int i = 0; i < n; i++)
+            if (strcmp(ents[i].provider, "gemini_api") &&
+                strcmp(ents[i].provider, "gemini_web") &&
+                strcmp(ents[i].provider, "aimode") &&
+                strcmp(ents[i].provider, "agy") &&
+                strcmp(ents[i].provider, "devin")) re[m2++] = ents[i];
+        // slow/web-scraping and self-referential providers go last, in route order
+        for (int i = 0; i < n; i++)
+            if (!strcmp(ents[i].provider, "gemini_web") ||
+                !strcmp(ents[i].provider, "aimode") ||
+                !strcmp(ents[i].provider, "agy") ||
+                !strcmp(ents[i].provider, "devin")) re[m2++] = ents[i];
+        memcpy(ents, re, sizeof(OrderEntry) * m2);
+        n = m2;
+    }
     if (!n) {
         // OpenAI-compatible providers are routed by "<id>:" or bare "<id>".
         char pid[64] = {0};
@@ -2524,7 +2547,16 @@ static int pick_account(const char *clientModel, const char *prio,
     }
     const char *mForPick = strip_provider_prefix(m);
     int explicit = strcmp(m, "auto") && strcmp(m, "pool");
-    int strict = explicit && pool_has_model(mForPick);
+    if (ctok_dbg()) {
+        fprintf(stderr, "[ctok] pick %s shim=%d order:", m, shim);
+        for (int i = 0; i < n; i++) fprintf(stderr, " %s", ents[i].provider);
+        fprintf(stderr, "\n");
+    }
+    // shim clients (agy/gemini-cli) only need a working tool-capable model —
+    // the exact upstream id is invisible to them, so skip the strict
+    // catalog-match pass and let fast fallback providers (claude/chatgpt)
+    // serve when the gemini pools are exhausted.
+    int strict = explicit && pool_has_model(mForPick) && !shim;
     if (strict && ctok_dbg())
         fprintf(stderr, "[ctok] model %s: strict provider match\n", mForPick);
     if (strict && try_route_entries(ents, n, prio, mForPick, 1,
@@ -2946,7 +2978,8 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
         ClaudeAcct *ca = NULL; char *upModel = NULL; int think = 0; char thinkLevel[32] = {0};
         char usedProv[40] = {0};
         if (!pick_account(model, r.prio[0] ? r.prio : NULL, &ca, &upModel, &think,
-                          thinkLevel, sizeof thinkLevel, usedProv, sizeof usedProv)) {
+                          thinkLevel, sizeof thinkLevel, usedProv, sizeof usedProv,
+                          r.shim)) {
             long cd = earliest_cd_ms();
             long remain = deadline - now_ms();
             if (!cd || cd - now_ms() > remain) break;
@@ -4306,8 +4339,8 @@ static void *conn_thread(void *arg) {
         if (!eol || eol > hend) break;
         if (!strncasecmp(p, "content-length:", 15)) contentLength = atol(p + 15);
         if (!strncasecmp(p, "transfer-encoding:", 18) && strstr(p, "chunked")) chunked = 1;
-        if (!strncasecmp(p, "x-ctok-shim:", 13)) c.shim = 1;
-        if (!strncasecmp(p, "x-ctok-priority:", 17)) {
+        if (!strncasecmp(p, "x-ctok-shim:", 12)) c.shim = 1;
+        if (!strncasecmp(p, "x-ctok-priority:", 16)) {
             const char *v = p + 17;
             while (*v == ' ' || *v == '\t') v++;
             size_t vl = strcspn(v, "\r\n");
