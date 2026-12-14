@@ -513,6 +513,20 @@ static char *extract_answer(const char *html, size_t n) {
     size_t l = strlen(s);
     while (l && (s[l-1] == ' ' || s[l-1] == '\n')) s[--l] = 0;
     if (s != b) memmove(b, s, l + 1);
+    // drop leading UI chrome lines (share/file-count buttons etc.)
+    for (;;) {
+        char *nl = strchr(b, '\n');
+        size_t ll = nl ? (size_t)(nl - b) : strlen(b);
+        char line[64];
+        if (ll >= sizeof line) break;
+        memcpy(line, b, ll); line[ll] = 0;
+        int chrome = !strcmp(line, "Shared") || !strcmp(line, "Copy") ||
+                     !strcmp(line, "Listen") || !strcmp(line, "Share") ||
+                     (ll > 0 && line[ll-1] == 's' && strstr(line, " file"));
+        if (!chrome) break;
+        if (nl) memmove(b, nl + 1, strlen(nl + 1) + 1);
+        else { *b = 0; break; }
+    }
     if (!*b) { free(b); return NULL; }
     return b;
 }
@@ -597,7 +611,7 @@ int aimode_complete(JVal *acctJson, const char *model, const char *promptText,
 
     if (retryAfterMs) *retryAfterMs = r.retryMs;
     if (http_status) *http_status = st;
-    int rc;
+    int rc = 0;
     if (st == -1) rc = -1;
     else if (st == 429) { snprintf(err, errlen, "rate limited%s%s", err[0] ? ": " : "", err); rc = -2; }
     else if (st == 401 || st == 403) {
