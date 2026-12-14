@@ -2638,7 +2638,7 @@ static void http_json(Client *c, long code, const char *json) {
     int hl = snprintf(hdr, sizeof hdr,
         "HTTP/1.1 %ld %s\r\ncontent-type: application/json\r\ncontent-length: %zu\r\nconnection: close\r\n\r\n",
         code, code == 200 ? "OK" : code == 400 ? "Bad Request" : code == 404 ? "Not Found" :
-        code == 311 ? "Segfault" :
+        code == 111 ? "Segfault" :
         code == 418 ? "I'm a teapot" : code == 429 ? "Too Many Requests" :
         code == 503 ? "Service Unavailable" : "Error",
         strlen(json));
@@ -4483,7 +4483,7 @@ static void *conn_thread(void *arg) {
     } else if (!strcmp(method, "GET") && !strncmp(path, "/v1/models", 10)) {
         handle_models(&c);
     } else if (!strcmp(method, "GET") && !strncmp(path, "/v1/segfault", 12)) {
-        http_json(&c, 311, "{\"message\":\"" JOKE_SEGV "\"}");
+        http_json(&c, 111, "{\"message\":\"" JOKE_SEGV "\"}");
     } else if (!strcmp(method, "GET") && !strncmp(path, "/v1/rust", 8)) {
         http_json(&c, 200, "{\"message\":\"" JOKE_RUST "\"}");
     } else if (!strcmp(method, "GET") && !strncmp(path, "/v1/accounts", 12)) {
