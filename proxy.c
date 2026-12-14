@@ -49,6 +49,7 @@ static int g_fast;
 #define JOKE_404 "404 not found: used to exist, but an AI agent somehow got into this repo and broke something."
 #define JOKE_500 "Internal error: if you are seeing this, the TCP/IP stack may have died."
 #define JOKE_418 "uhhh i am bored in my c code thats why i am a teapot now"
+#define JOKE_RUST "the reason why i don't do rust is cargo sucks. how should i punish you? oh does you or somth"
 static const char *strip_provider_prefix(const char *m);
 static int acct_has_model(const JVal *aj, const char *want);
 // gemini-web fabrication guard: it has no tool calling, so every request
@@ -4479,6 +4480,8 @@ static void *conn_thread(void *arg) {
         http_json(&c, 200, "{\"ok\":true}");
     } else if (!strcmp(method, "GET") && !strncmp(path, "/v1/models", 10)) {
         handle_models(&c);
+    } else if (!strcmp(method, "GET") && !strncmp(path, "/v1/rust", 8)) {
+        http_json(&c, 200, "{\"message\":\"" JOKE_RUST "\"}");
     } else if (!strcmp(method, "GET") && !strncmp(path, "/v1/accounts", 12)) {
         handle_accounts(&c);
     } else if (!strcmp(method, "GET") && !strncmp(path, "/v1beta/models", 12)) {
