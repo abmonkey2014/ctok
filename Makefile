@@ -41,12 +41,13 @@ PROV_OBJS_chatgpt = $(OUT)/chatgpt.o
 PROV_OBJS_openai = $(OUT)/openai.o
 PROV_OBJS_aimode = $(OUT)/aimode.o
 
+HTTPSERV_LIB = $(OUT)/libctok_httpserv.$(SHLIB_EXT)
 CORE_LIB = $(OUT)/libctok_core.$(SHLIB_EXT)
 TAGGED_LIB = $(OUT)/libctok_tagged.$(SHLIB_EXT)
 PROXY_LIB = $(OUT)/libctok_proxy.$(SHLIB_EXT)
 PROV_LIBS = $(addprefix $(LIBS_DIR)/libctok_prov_,$(addsuffix .$(SHLIB_EXT),$(PROV_NAMES)))
 AITOOL_LIB = $(LIBS_DIR)/libctok_aitool.$(SHLIB_EXT)
-LIBS = $(CORE_LIB) $(TAGGED_LIB) $(PROXY_LIB)
+LIBS = $(HTTPSERV_LIB) $(CORE_LIB) $(TAGGED_LIB) $(PROXY_LIB)
 OBJS = $(CORE_OBJS) $(TAGGED_OBJS) $(PROXY_OBJS) $(MAIN_OBJS) \
        $(PROV_OBJS_claude) $(PROV_OBJS_gemini) $(PROV_OBJS_acp) \
        $(PROV_OBJS_oauth) $(PROV_OBJS_chatgpt) $(PROV_OBJS_openai) \
@@ -66,14 +67,18 @@ $(OUT)/order_json.c: order.json | $(OUT)
 $(OUT)/order_json.o: $(OUT)/order_json.c | $(OUT)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 
+# raw HTTP/1.1 server core — standalone, no ctok deps, rarely rebuilt
+$(HTTPSERV_LIB): $(OUT)/httpserv.o | $(OUT)
+	$(CC) $(CFLAGS) $(SHLIB_FLAGS) -o $@ $(OUT)/httpserv.o $(LDFLAGS) $(RPATH_FLAGS)
+
 $(CORE_LIB): $(CORE_OBJS)
 	$(CC) $(CFLAGS) $(SHLIB_FLAGS) -o $@ $(CORE_OBJS) $(LDFLAGS)
 
 $(TAGGED_LIB): $(TAGGED_OBJS) $(CORE_LIB)
 	$(CC) $(CFLAGS) $(SHLIB_FLAGS) -o $@ $(TAGGED_OBJS) -L$(OUT) -lctok_core $(RPATH_FLAGS)
 
-$(PROXY_LIB): $(PROXY_OBJS) $(CORE_LIB) $(TAGGED_LIB)
-	$(CC) $(CFLAGS) $(SHLIB_FLAGS) -o $@ $(PROXY_OBJS) -L$(OUT) -lctok_core -lctok_tagged $(LDFLAGS) $(RPATH_FLAGS)
+$(PROXY_LIB): $(PROXY_OBJS) $(CORE_LIB) $(TAGGED_LIB) $(HTTPSERV_LIB)
+	$(CC) $(CFLAGS) $(SHLIB_FLAGS) -o $@ $(PROXY_OBJS) -L$(OUT) -lctok_core -lctok_tagged -lctok_httpserv $(LDFLAGS) $(RPATH_FLAGS)
 
 $(LIBS_DIR)/libctok_prov_claude.$(SHLIB_EXT): $(PROV_OBJS_claude) $(CORE_LIB) | $(LIBS_DIR)
 	$(CC) $(CFLAGS) $(SHLIB_FLAGS) -o $@ $(PROV_OBJS_claude) -L$(OUT) -lctok_core $(LDFLAGS) $(PROV_RPATH)
@@ -101,7 +106,7 @@ $(AITOOL_LIB): $(OUT)/aitool.o $(CORE_LIB) | $(LIBS_DIR)
 	$(CC) $(CFLAGS) $(SHLIB_FLAGS) -o $@ $(OUT)/aitool.o -L$(OUT) -lctok_core $(LDFLAGS) $(PROV_RPATH)
 
 ctok: $(MAIN_OBJS) $(LIBS) $(PROV_LIBS)
-	$(CC) $(CFLAGS) -o $@ $(MAIN_OBJS) -L$(OUT) -lctok_core -lctok_tagged -lctok_proxy $(LDFLAGS) $(RPATH_FLAGS)
+	$(CC) $(CFLAGS) -o $@ $(MAIN_OBJS) -L$(OUT) -lctok_core -lctok_tagged -lctok_proxy -lctok_httpserv $(LDFLAGS) $(RPATH_FLAGS)
 
 $(OUT)/%.o: %.c | $(OUT)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@

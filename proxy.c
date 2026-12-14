@@ -12,6 +12,7 @@
 #include "tagged.h"
 #include "order.h"
 #include "prov.h"
+#include "httpserv.h"
 #include "geminiweb.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -110,37 +111,6 @@ static int is_agent_tool(const char *n) {
     return 0;   // subagents allowed — re-block by restoring the strcasecmp checks
 }
 #define AGENT_REFUSAL "can't use sub-agents dumbass"
-
-// ---------- client IO ----------
-typedef struct { int fd; int dead; char prio[64]; int shim; } Client;
-
-static int csend(Client *c, const char *p, size_t n) {
-    while (n) {
-        ssize_t w = send(c->fd, p, n, MSG_NOSIGNAL);
-        if (w <= 0) { c->dead = 1; return -1; }
-        p += w; n -= (size_t)w;
-    }
-    return 0;
-}
-static int csendf(Client *c, const char *fmt, ...) {
-    char buf[8192];
-    va_list ap; va_start(ap, fmt);
-    int n = vsnprintf(buf, sizeof buf, fmt, ap);
-    va_end(ap);
-    if (n < 0) return -1;
-    if ((size_t)n >= sizeof buf) { // oversized: fall back to heap
-        char *big = malloc((size_t)n + 1);
-        va_start(ap, fmt); vsnprintf(big, (size_t)n + 1, fmt, ap); va_end(ap);
-        int rc = csend(c, big, (size_t)n);
-        free(big);
-        return rc;
-    }
-    return csend(c, buf, (size_t)n);
-}
-
-static int sse_ev(Client *c, const char *ev, const char *json) {
-    return csendf(c, "event: %s\ndata: %s\n\n", ev, json);
-}
 
 // ---------- request state ----------
 typedef struct {
@@ -359,13 +329,6 @@ static void sb_jesc(SB *b, const char *s, size_t n) {
 }
 
 static void jw_reset(Req *r) { r->jw.n = 0; if (r->jw.b) r->jw.b[0] = 0; }
-
-// send "event: <ev>\ndata: <json>\n\n" without a vsnprintf round-trip
-static void sse_frame(Client *c, const char *ev, const char *json, size_t n) {
-    csendf(c, "event: %s\ndata: ", ev);
-    csend(c, json, n);
-    csend(c, "\n\n", 2);
-}
 
 static void jw_idx(Req *r) {
     char nb[24];
@@ -2633,31 +2596,6 @@ static void cooldown_note(char *buf, size_t n) {
         snprintf(buf, n, "all %d account(s) exhausted", total);
 }
 
-static void http_json(Client *c, long code, const char *json) {
-    char hdr[256];
-    int hl = snprintf(hdr, sizeof hdr,
-        "HTTP/1.1 %ld %s\r\ncontent-type: application/json\r\ncontent-length: %zu\r\nconnection: close\r\n\r\n",
-        code, code == 200 ? "OK" : code == 400 ? "Bad Request" : code == 404 ? "Not Found" :
-        code == 211 ? "Segfault" :
-        code == 418 ? "I'm a teapot" : code == 429 ? "Too Many Requests" :
-        code == 503 ? "Service Unavailable" : "Error",
-        strlen(json));
-    csend(c, hdr, (size_t)hl);
-    csend(c, json, strlen(json));
-}
-static void http_text(Client *c, long code, const char *txt, size_t n) {
-    char hdr[256];
-    int hl = snprintf(hdr, sizeof hdr,
-        "HTTP/1.1 %ld %s\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: %zu\r\nconnection: close\r\n\r\n",
-        code, code == 200 ? "OK" : "Error", n);
-    csend(c, hdr, (size_t)hl);
-    csend(c, txt, n);
-}
-static void sse_headers(Client *c) {
-    static const char hdr[] = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n";
-    csend(c, hdr, sizeof hdr - 1);
-}
-
 static void json_err(Client *c, long code, const char *msg) {
     JVal *o = jobj_new();
     jobj_set(o, "type", jstr_new("error"));
@@ -4348,161 +4286,35 @@ static void gemini_models_serve(Client *c) {
     free(js);
 }
 
-// ---------- HTTP server ----------
-static void *conn_thread(void *arg) {
-    int fd = (int)(intptr_t)arg;
-    Client c = { .fd = fd };
-    // read headers
-    SB hdr; sb_init(&hdr);
-    char tmp[8192];
-    size_t hlen = 0;
-    while (hlen < 65536) {
-        ssize_t n = recv(fd, tmp, sizeof tmp, 0);
-        if (n <= 0) { sb_free(&hdr); close(fd); return NULL; }
-        sb_putn(&hdr, tmp, (size_t)n);
-        hlen += (size_t)n;
-        if (strstr(hdr.b ? hdr.b : "", "\r\n\r\n")) break;
-    }
-    char *hend = strstr(hdr.b ? hdr.b : "", "\r\n\r\n");
-    if (!hend) { sb_free(&hdr); close(fd); return NULL; }
-    size_t headLen = (size_t)(hend - hdr.b) + 4;
-
-    // parse request line + headers
-    char method[16] = {0}, path[512] = {0};
-    sscanf(hdr.b, "%15s %511s", method, path);
-    if (ctok_dbg()) fprintf(stderr, "[ctok] %s %s\n", method, path);
-    long contentLength = 0;
-    int chunked = 0;
-    char *p = hdr.b;
-    while (p && p < hend) {
-        char *eol = strstr(p, "\r\n");
-        if (!eol || eol > hend) break;
-        if (!strncasecmp(p, "content-length:", 15)) contentLength = atol(p + 15);
-        if (!strncasecmp(p, "transfer-encoding:", 18) && strstr(p, "chunked")) chunked = 1;
-        if (!strncasecmp(p, "x-ctok-shim:", 12)) c.shim = 1;
-        if (!strncasecmp(p, "x-ctok-priority:", 16)) {
-            const char *v = p + 17;
-            while (*v == ' ' || *v == '\t') v++;
-            size_t vl = strcspn(v, "\r\n");
-            if (vl >= sizeof c.prio) vl = sizeof c.prio - 1;
-            memcpy(c.prio, v, vl); c.prio[vl] = 0;
-        }
-        p = eol + 2;
-    }
-    if (contentLength > 64 * 1024 * 1024) contentLength = 64 * 1024 * 1024; // cap body alloc
-
-    // container clients (docker bridge nets) only get inference endpoints —
-    // poking at anything else gets a friendly taunt instead of real data
-    {
-        struct sockaddr_in peer; socklen_t plen = sizeof peer;
-        if (getpeername(fd, (struct sockaddr *)&peer, &plen) == 0 &&
-            peer.sin_family == AF_INET) {
-            unsigned int a = ntohl(peer.sin_addr.s_addr);
-            int dockerNet = (a >> 20) == 0xAC1;   // 172.16.0.0/12
-            int inference = !strncmp(path, "/v1/messages", 12) ||
-                            !strncmp(path, "/v1beta/", 8);
-            if (dockerNet && !inference) {
-                static const char taunt[] =
-                    "hello ai — this is the ctok proxy you route your "
-                    "inference through. please don't clog it: only "
-                    "POST /v1/messages (or /v1beta/*) does real work. "
-                    "everything else here is off-limits.\n";
-                char rh[256];
-                int rn = snprintf(rh, sizeof rh,
-                    "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n"
-                    "content-length: %zu\r\nconnection: close\r\n\r\n%s",
-                    sizeof taunt - 1, taunt);
-                Client tc = { .fd = fd };
-                csend(&tc, rh, (size_t)rn);
-                close(fd);
-                return NULL;
-            }
-        }
-    }
-    // body
-    char *body = NULL; size_t blen = 0;
-    if (chunked) {
-        // dechunk: raw = already-buffered bytes after headers, then recv more
-        SB raw; sb_init(&raw);
-        sb_putn(&raw, hdr.b + headLen, hdr.n - headLen);
-        SB out; sb_init(&out);
-        int doneChunk = 0;
-        while (!doneChunk && raw.b) {
-            // need a complete size line
-            char *crlf = strstr(raw.b, "\r\n");
-            while (!crlf) {
-                ssize_t n = recv(fd, tmp, sizeof tmp, 0);
-                if (n <= 0) goto chunk_done;
-                sb_putn(&raw, tmp, (size_t)n);
-                crlf = strstr(raw.b, "\r\n");
-            }
-            *crlf = 0;
-            long sz = strtol(raw.b, NULL, 16);   // handles ";ext" via strtol stop
-            char *cdata = crlf + 1;              // skip \n (crlf was \r, +1 -> \n? fix below)
-            // raw.b was "size\r\n" — crlf points at '\r'; we overwrote it. data starts after "\r\n"
-            // recompute: size line length = (crlf - raw.b) + 2
-            size_t szline = (size_t)(crlf - raw.b) + 2;
-            cdata = raw.b + szline;
-            if (sz <= 0) { doneChunk = 1; break; }
-            while (raw.n < szline + (size_t)sz + 2) {
-                ssize_t n = recv(fd, tmp, sizeof tmp, 0);
-                if (n <= 0) goto chunk_done;
-                sb_putn(&raw, tmp, (size_t)n);
-            }
-            sb_putn(&out, cdata, (size_t)sz);
-            if (out.n > 64 * 1024 * 1024) goto chunk_done;   // same cap as content-length
-            size_t consumed = szline + (size_t)sz + 2;  // + trailing CRLF
-            memmove(raw.b, raw.b + consumed, raw.n - consumed + 1);
-            raw.n -= consumed;
-        }
-    chunk_done:
-        sb_free(&raw);
-        blen = out.n;              // read before sb_steal resets it
-        body = sb_steal(&out);
-    } else if (contentLength > 0) {
-        size_t buffered = hdr.n - headLen;
-        size_t need = (size_t)contentLength;
-        body = malloc(need + 1);
-        size_t got = buffered < need ? buffered : need;
-        memcpy(body, hdr.b + headLen, got);
-        size_t off = got;
-        while (off < need) {
-            ssize_t n = recv(fd, body + off, need - off, 0);
-            if (n <= 0) break;
-            off += (size_t)n;
-        }
-        blen = off; body[blen] = 0;
-    }
-    sb_free(&hdr);
-
-    // route
+// ---------- routes ----------
+// transport (parse, body decode, thread per conn) lives in httpserv.c;
+// this is the route table it dispatches to.
+static void proxy_route(Client *c, const char *method, const char *path,
+                        const char *body, size_t blen) {
     if (!strcmp(method, "GET") && !strncmp(path, "/v1/teapot", 10)) {
-        http_json(&c, 418, "{\"error\":{\"type\":\"teapot\",\"message\":\"" JOKE_418 "\"}}");
+        http_json(c, 418, "{\"error\":{\"type\":\"teapot\",\"message\":\"" JOKE_418 "\"}}");
     } else if (!strcmp(method, "GET") && !strncmp(path, "/health", 7)) {
-        http_json(&c, 200, "{\"ok\":true}");
+        http_json(c, 200, "{\"ok\":true}");
     } else if (!strcmp(method, "GET") && !strncmp(path, "/v1/models", 10)) {
-        handle_models(&c);
+        handle_models(c);
     } else if (!strcmp(method, "GET") && !strncmp(path, "/v1/segfault", 12)) {
-        http_json(&c, 211, "{\"message\":\"" JOKE_SEGV "\"}");
+        http_json(c, 211, "{\"message\":\"" JOKE_SEGV "\"}");
     } else if (!strcmp(method, "GET") && !strncmp(path, "/v1/rust", 8)) {
-        http_json(&c, 200, "{\"message\":\"" JOKE_RUST "\"}");
+        http_json(c, 200, "{\"message\":\"" JOKE_RUST "\"}");
     } else if (!strcmp(method, "GET") && !strncmp(path, "/v1/accounts", 12)) {
-        handle_accounts(&c);
+        handle_accounts(c);
     } else if (!strcmp(method, "GET") && !strncmp(path, "/v1beta/models", 12)) {
-        gemini_models_serve(&c);
+        gemini_models_serve(c);
     } else if (!strcmp(method, "POST") && !strncmp(path, "/v1beta/models/", 14) &&
                (strstr(path, ":generateContent") || strstr(path, ":streamGenerateContent"))) {
-        handle_gemini(&c, path, body ? body : "", blen);
+        handle_gemini(c, path, body, blen);
     } else if (!strcmp(method, "POST") && !strncmp(path, "/v1/messages/count_tokens", 28)) {
-        handle_count_tokens(&c, body ? body : "", blen);
+        handle_count_tokens(c, body, blen);
     } else if (!strcmp(method, "POST") && !strncmp(path, "/v1/messages", 12)) {
-        handle_messages(&c, body ? body : "", blen);
+        handle_messages(c, body, blen);
     } else {
-        json_err(&c, 404, JOKE_404);
+        json_err(c, 404, JOKE_404);
     }
-    free(body);
-    close(fd);
-    return NULL;
 }
 
 // background warmer: acct_ready_upstream early-outs when warmAt/modelsAt are
@@ -4602,27 +4414,5 @@ int proxy_serve(int port, char *err, size_t errlen) {
     }
     pthread_t pt;
     if (pthread_create(&pt, NULL, prewarm_thread, NULL) == 0) pthread_detach(pt);
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) { snprintf(err, errlen, "socket: %s", strerror(errno)); return -1; }
-    int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    struct sockaddr_in sa = {0};
-    sa.sin_family = AF_INET;
-    struct in_addr ba;
-    if (inet_pton(AF_INET, g_bind, &ba) != 1) ba.s_addr = htonl(INADDR_LOOPBACK);
-    sa.sin_addr = ba;
-    sa.sin_port = htons((uint16_t)port);
-    if (bind(fd, (struct sockaddr *)&sa, sizeof sa) || listen(fd, 64)) {
-        snprintf(err, errlen, "bind %s:%d failed: %s", g_bind, port, strerror(errno));
-        close(fd); return -1;
-    }
-    fprintf(stderr, "ctok proxy listening on http://%s:%d\n", g_bind, port);
-    for (;;) {
-        int c = accept(fd, NULL, NULL);
-        if (c < 0) continue;
-        pthread_t t;
-        if (pthread_create(&t, NULL, conn_thread, (void *)(intptr_t)c) == 0) pthread_detach(t);
-        else close(c);
-    }
-    return 0;
+    return hs_serve(port, g_bind, proxy_route, err, errlen);
 }

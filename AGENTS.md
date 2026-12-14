@@ -216,7 +216,15 @@ Claude Code ──ANTHROPIC_BASE_URL=127.0.0.1:8317──> ctok proxy
 - **`aitool.c`** — standalone chat client built as optional dylib
   `libs/libctok_aitool.*` (raw sockets HTTP/1.1 + SSE, JSON via libctok_core,
   exports `aitool_main`). `ctok aitool` dlopens it; missing dylib = clean error.
-- **`proxy.c/h`** — HTTP server + `/v1/messages` translation, rotation
+- **`httpserv.c/h`** — raw HTTP/1.1 server core as its own dylib
+  (`libctok_httpserv.*`, zero ctok deps — libc/pthread only): socket/
+  bind/listen/accept, one thread per conn, header+body parse
+  (content-length + chunked), `x-ctok-shim`/`x-ctok-priority` headers,
+  docker-net taunt, `Client` IO helpers (`csend`/`http_json`/`sse_*`),
+  and `hs_serve(port, bind, route_fn)` dispatch. proxy.c only supplies
+  the route table (`proxy_route`) — transport changes never force a
+  proxy rebuild.
+- **`proxy.c/h`** — `/v1/messages` translation, rotation
   (round-robin, skips cooldowns/expired), 429 → cooldown from
   `message_limit.resets_at` else 1h, error → 2min backoff (`cdSrc` field:
   `"429"` vs `"error"`), exhaustion message with first-cooldown ETA.
