@@ -34,6 +34,7 @@ int cmd_mcp(int argc, char **argv);
 #include <mach-o/dyld.h>
 #endif
 #include <time.h>
+#include <dlfcn.h>
 
 // path of the running executable (self for restart/deploy copies)
 static int self_path(char *buf, size_t n) {
@@ -985,6 +986,38 @@ static int cmd_log(int argc, char **argv) {
     }
 }
 
+// `ctok aitool` — optional chat client dylib (libs/libctok_aitool.*)
+static int cmd_aitool(int argc, char **argv) {
+#ifdef __APPLE__
+    const char *ext = "dylib";
+#else
+    const char *ext = "so";
+#endif
+    char self[4096];
+    const char *dir = "";
+    if (self_path(self, sizeof self)) {
+        char *sl = strrchr(self, '/');
+        if (sl) { *sl = 0; dir = self; }
+    }
+    char cands[4][4600];
+    snprintf(cands[0], sizeof cands[0], "%s/libs/libctok_aitool.%s", dir, ext);
+    snprintf(cands[1], sizeof cands[1], "libs/libctok_aitool.%s", ext);
+    snprintf(cands[2], sizeof cands[2], "%s/libctok_aitool.%s", dir, ext);
+    snprintf(cands[3], sizeof cands[3], "libctok_aitool.%s", ext);
+    void *h = NULL;
+    for (int i = 0; i < 4 && !h; i++)
+        if (access(cands[i], R_OK) == 0) h = dlopen(cands[i], RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        fprintf(stderr, "aitool dylib not found — run `make` in the ctok source dir first\n");
+        return 1;
+    }
+    int (*fn)(int, char **) = (int (*)(int, char **))dlsym(h, "aitool_main");
+    if (!fn) { fprintf(stderr, "aitool dylib missing aitool_main symbol\n"); dlclose(h); return 1; }
+    int rc = fn(argc, argv);
+    dlclose(h);
+    return rc;
+}
+
 static int cmd_status(int argc, char **argv) {
     (void)argc; (void)argv;
     printf("pool dir: %s\n", pool_home());
@@ -1181,7 +1214,9 @@ int main(int argc, char **argv) {
             "    ctok uninstall                   restore claude\n"
             "    ctok status                      show pool + proxy status\n"
             "    ctok log [N]                     live request feed (N = replay last N first)\n"
-            "    ctok mcp [--port N]              run MCP stdio server\n");
+            "    ctok mcp [--port N]              run MCP stdio server\n"
+            "    ctok aitool [--host H] [--port N] [--model M] [--prompt T]\n"
+            "                                   AI chat client for the proxy\n");
         return 2;
     }
     const char *cmd = argv[1];
@@ -1217,6 +1252,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "uninstall")) return cmd_uninstall(argc - 1, argv + 1);
     if (!strcmp(cmd, "status")) return cmd_status(argc - 1, argv + 1);
     if (!strcmp(cmd, "log")) return cmd_log(argc - 1, argv + 1);
+    if (!strcmp(cmd, "aitool")) return cmd_aitool(argc - 1, argv + 1);
     fprintf(stderr, "unknown command: %s\n", cmd);
     return 2;
 }

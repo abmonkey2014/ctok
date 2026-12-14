@@ -452,7 +452,8 @@ static const char *perm_decide(const JVal *msg, const JVal *allowTools) {
 // sessions attached.
 static JVal *wait_rpc_id(AcpProc *p, int targetId, int timeout_ms, ClaudeCB *cb,
                          int think, int *inThink, int *aborted, char *err, size_t errlen,
-                         const JVal *allowTools, const char *wantSid) {
+                         const JVal *allowTools, const char *wantSid,
+                         long promptSentMs, int *chunkNoted) {
     char *line = NULL;
     long deadline = now_ms() + timeout_ms;
     while (now_ms() < deadline) {
@@ -500,6 +501,10 @@ static JVal *wait_rpc_id(AcpProc *p, int targetId, int timeout_ms, ClaudeCB *cb,
                 } else if (!strcmp(su, "agent_message_chunk")) {
                     const char *txt = jstr(jget(jget(upd, "content"), "text"));
                     if (txt && *txt) {
+                        if (promptSentMs && chunkNoted && !*chunkNoted && getenv("CTOK_DEBUG")) {
+                            *chunkNoted = 1;
+                            fprintf(stderr, "[acp] first chunk +%ldms\n", now_ms() - promptSentMs);
+                        }
                         if (*inThink) {
                             *inThink = 0;
                             if (emit_anth_block_stop(cb)) {
@@ -561,7 +566,7 @@ static int refresh_agy_models(JVal *acctJson, const char *bin, char *err, size_t
     jobj_set(init, "params", ip);
     send_rpc(&p, init); jfree(init);
 
-    JVal *r1 = wait_rpc_id(&p, 1, 20000, NULL, 0, &inThink, &ab, err, errlen, NULL, NULL);
+    JVal *r1 = wait_rpc_id(&p, 1, 20000, NULL, 0, &inThink, &ab, err, errlen, NULL, NULL, 0, NULL);
     if (!r1) { close_proc(&p, 1); return -1; }
     jfree(r1);
 
@@ -573,7 +578,7 @@ static int refresh_agy_models(JVal *acctJson, const char *bin, char *err, size_t
     jobj_set(sn, "params", sp);
     send_rpc(&p, sn); jfree(sn);
 
-    JVal *r2 = wait_rpc_id(&p, 2, 20000, NULL, 0, &inThink, &ab, err, errlen, NULL, NULL);
+    JVal *r2 = wait_rpc_id(&p, 2, 20000, NULL, 0, &inThink, &ab, err, errlen, NULL, NULL, 0, NULL);
     if (!r2) { close_proc(&p, 1); return -1; }
     const JVal *res = jget(r2, "result");
     const char *sid = res ? jstr(jget(res, "sessionId")) : NULL;
@@ -867,6 +872,8 @@ int acp_complete(const JVal *acctJson, const char *model, int think, const char 
         }
     }
 
+    long tEntry = now_ms();
+    int adbg = getenv("CTOK_DEBUG") != NULL;
     // Reuse a warm spawned+initialized process when possible — fork/exec plus
     // the initialize handshake is the dominant fixed latency per request.
     // devin bakes --model into argv, so its pool key includes the model.
@@ -916,6 +923,13 @@ int acp_complete(const JVal *acctJson, const char *model, int think, const char 
         }
     }
 
+    int inThink = 0, aborted = 0, chunkNoted = 0;
+    char *sid = NULL;
+    int rc = -1;
+#define ACP_T(msg) do { if (adbg) fprintf(stderr, "[acp] %-14s +%ldms\n", msg, now_ms() - tEntry); } while (0)
+
+    ACP_T(we ? "warm proc" : "spawned");
+
     // tool names allowed through session/request_permission (bridged MCP
     // calls only — agy's own built-in tools stay cancelled)
     JVal *allowTools = NULL;
@@ -927,10 +941,7 @@ int acp_complete(const JVal *acctJson, const char *model, int think, const char 
         }
         if (!allowTools->len) { jfree(allowTools); allowTools = NULL; bridge = 0; }
     }
-
-    int inThink = 0, aborted = 0;
-    char *sid = NULL;
-    int rc = -1;
+    ACP_T("setup done");
 
     // 1. initialize (skipped on warm-reused processes)
     if (!skipInit) {
@@ -941,7 +952,7 @@ int acp_complete(const JVal *acctJson, const char *model, int think, const char 
         JVal *pr = jobj_new(); jobj_set(pr, "protocolVersion", jnum_new(1));
         jobj_set(req, "params", pr);
         send_rpc(pp, req); jfree(req);
-        JVal *r1 = wait_rpc_id(pp, 1, 30000, NULL, 0, &inThink, &aborted, err, errlen, NULL, NULL);
+        JVal *r1 = wait_rpc_id(pp, 1, 30000, NULL, 0, &inThink, &aborted, err, errlen, NULL, NULL, 0, NULL);
         if (!r1) goto cleanup;
         const JVal *e1 = jget(r1, "error");
         if (e1) {
@@ -954,6 +965,7 @@ int acp_complete(const JVal *acctJson, const char *model, int think, const char 
             if (we) pp = &we->p;
         }
     }
+    ACP_T("init done");
 
     // 2. session/new
     {
@@ -976,7 +988,7 @@ int acp_complete(const JVal *acctJson, const char *model, int think, const char 
         jobj_set(pr, "mcpServers", mcp);
         jobj_set(req, "params", pr);
         send_rpc(pp, req); jfree(req);
-        JVal *r2 = wait_rpc_id(pp, 2, 30000, NULL, 0, &inThink, &aborted, err, errlen, NULL, NULL);
+        JVal *r2 = wait_rpc_id(pp, 2, 30000, NULL, 0, &inThink, &aborted, err, errlen, NULL, NULL, 0, NULL);
         if (!r2) { procBad = 1; goto cleanup; }
         const JVal *e2 = jget(r2, "error");
         if (e2) {
@@ -989,6 +1001,7 @@ int acp_complete(const JVal *acctJson, const char *model, int think, const char 
         sid = strdup(s);
         jfree(r2);
     }
+    ACP_T("session/new");
 
     // 3. session/set_model (agy)
     if (isAgy && model && *model) {
@@ -1001,10 +1014,11 @@ int acp_complete(const JVal *acctJson, const char *model, int think, const char 
         jobj_set(pr, "modelId", jstr_new(model));
         jobj_set(req, "params", pr);
         send_rpc(pp, req); jfree(req);
-        JVal *r3 = wait_rpc_id(pp, 3, 20000, NULL, 0, &inThink, &aborted, err, errlen, NULL, NULL);
+        JVal *r3 = wait_rpc_id(pp, 3, 20000, NULL, 0, &inThink, &aborted, err, errlen, NULL, NULL, 0, NULL);
         if (!r3) { procBad = 1; goto cleanup; }
         jfree(r3);
     }
+    ACP_T("set_model");
 
     // 4. session/prompt
     {
@@ -1040,8 +1054,10 @@ int acp_complete(const JVal *acctJson, const char *model, int think, const char 
         jobj_set(req, "params", pr);
         send_rpc(pp, req); jfree(req);
         sb_free(&full);
+        long promptSent = now_ms();
+        ACP_T("prompt sent");
 
-        JVal *r4 = wait_rpc_id(pp, 4, 240000, cb, think, &inThink, &aborted, err, errlen, allowTools, sid);
+        JVal *r4 = wait_rpc_id(pp, 4, 240000, cb, think, &inThink, &aborted, err, errlen, allowTools, sid, promptSent, &chunkNoted);
         if (aborted) {
             if (r4) jfree(r4);
             rc = -3;

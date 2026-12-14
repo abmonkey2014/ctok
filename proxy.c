@@ -3598,6 +3598,43 @@ static void handle_models(Client *c) {
     free(js);
 }
 
+// ---------- /v1/accounts ----------
+// anonymized per-account usage for `ctok aitool /accounts`:
+// active accounts only, no identifying fields — just type, cooldown left,
+// and cached model count.
+static void handle_accounts(Client *c) {
+    JVal *arr = jarr_new();
+    if (g_pool) {
+        JVal *accs = pool_accounts(g_pool);
+        for (size_t i = 0; i < accs->len; i++) {
+            JVal *aj = accs->items[i];
+            ClaudeAcct *ca = acct_for(i, aj);
+            acct_lock(ca);
+            const char *st = acct_status(ca);
+            int skip = (st && (!strcmp(st, "expired") || strcmp(st, "active")));
+            if (!skip) {
+                JVal *x = jobj_new();
+                const char *tp = jstr(jget(aj, "type"));
+                long cd = acct_cd(ca);
+                long now = now_ms();
+                long left = cd > now ? (cd - now) / 1000 : 0;
+                const JVal *models = jget(acct_json(ca), "models");
+                long mc = models && models->t == J_ARR ? (long)models->len : 0;
+                jobj_set(x, "type", jstr_new(tp && *tp ? tp : "claude"));
+                jobj_set(x, "cooldown_s", jnum_new((double)left));
+                jobj_set(x, "models", jnum_new((double)mc));
+                jarr_push(arr, x);
+            }
+            acct_unlock(ca);
+        }
+    }
+    JVal *o = jobj_new();
+    jobj_set(o, "accounts", arr);
+    char *js = jdump(o); jfree(o);
+    http_json(c, 200, js);
+    free(js);
+}
+
 // ---------- Gemini API shim (/v1beta/models/...) ----------
 // Translates Gemini generateContent/streamGenerateContent requests into
 // Anthropic /v1/messages requests sent over loopback to this same proxy,
@@ -4442,6 +4479,8 @@ static void *conn_thread(void *arg) {
         http_json(&c, 200, "{\"ok\":true}");
     } else if (!strcmp(method, "GET") && !strncmp(path, "/v1/models", 10)) {
         handle_models(&c);
+    } else if (!strcmp(method, "GET") && !strncmp(path, "/v1/accounts", 12)) {
+        handle_accounts(&c);
     } else if (!strcmp(method, "GET") && !strncmp(path, "/v1beta/models", 12)) {
         gemini_models_serve(&c);
     } else if (!strcmp(method, "POST") && !strncmp(path, "/v1beta/models/", 14) &&
