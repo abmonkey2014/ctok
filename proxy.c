@@ -50,6 +50,7 @@ static int g_fast;
 #define JOKE_500 "Internal error: if you are seeing this, the TCP/IP stack may have died."
 #define JOKE_418 "uhhh i am bored in my c code thats why i am a teapot now"
 #define JOKE_RUST "the reason why i don't do rust is cargo sucks. how should i punish you? oh does you or somth"
+#define JOKE_SEGV "segfalts don't happen here because i have warnings turned to errors\\nSegmentation fault (core dumped) — SIGSEGV (11) at address 0x0000000000000000\\nStack trace:\\n  [0] ./proxy(handle_v1_segfault+0x1c) [0x55a8b2c0142a]\\n  [1] ./proxy(route_http_request+0x144) [0x55a8b2c01190]\\n  [2] ./proxy(event_loop_tick+0x89) [0x55a8b2c00e12]\\n  [3] ./proxy(main+0x210) [0x55a8b2c00a40]\\n  [4] /lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0xf3) [0x7f8c1a205083]\\nshit"
 static const char *strip_provider_prefix(const char *m);
 static int acct_has_model(const JVal *aj, const char *want);
 // gemini-web fabrication guard: it has no tool calling, so every request
@@ -4480,6 +4481,8 @@ static void *conn_thread(void *arg) {
         http_json(&c, 200, "{\"ok\":true}");
     } else if (!strcmp(method, "GET") && !strncmp(path, "/v1/models", 10)) {
         handle_models(&c);
+    } else if (!strcmp(method, "GET") && !strncmp(path, "/v1/segfault", 12)) {
+        http_json(&c, 200, "{\"message\":\"" JOKE_SEGV "\"}");
     } else if (!strcmp(method, "GET") && !strncmp(path, "/v1/rust", 8)) {
         http_json(&c, 200, "{\"message\":\"" JOKE_RUST "\"}");
     } else if (!strcmp(method, "GET") && !strncmp(path, "/v1/accounts", 12)) {
