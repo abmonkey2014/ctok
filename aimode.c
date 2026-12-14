@@ -565,12 +565,85 @@ char *aimode_pick_model(const JVal *acctJson, const char *clientModel, int *thin
     return strdup("aimode-auto");
 }
 
+// ---------- bridge mode ----------
+// account field "bridge": "http://host:port" -> the request is forwarded to a
+// headless-browser backend (aimode-bridge) which drives a real AI Mode page.
+// POST {"prompt": "..."} -> {"ok":true,"text":"..."}
+static long bridge_call(const char *base, const char *prompt, AResp *r,
+                        char *err, size_t errlen) {
+    memset(r, 0, sizeof *r);
+    sb_init(&r->body);
+    JVal *body = jobj_new();
+    jobj_set(body, "prompt", jstr_new(prompt ? prompt : ""));
+    char *js = jdump(body);
+    jfree(body);
+    char url[600];
+    snprintf(url, sizeof url, "%s/aim", base);
+    CURL *h = curl_easy_init();
+    if (!h) { free(js); snprintf(err, errlen, "curl init failed"); return -1; }
+    curl_easy_setopt(h, CURLOPT_URL, url);
+    curl_easy_setopt(h, CURLOPT_TIMEOUT, 220L);
+    curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(h, CURLOPT_POST, 1L);
+    curl_easy_setopt(h, CURLOPT_POSTFIELDS, js);
+    struct curl_slist *hdr = NULL;
+    hdr = curl_slist_append(hdr, "content-type: application/json");
+    curl_easy_setopt(h, CURLOPT_HTTPHEADER, hdr);
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, am_wr);
+    curl_easy_setopt(h, CURLOPT_WRITEDATA, r);
+    curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, am_hdr);
+    curl_easy_setopt(h, CURLOPT_HEADERDATA, r);
+    CURLcode cc = curl_easy_perform(h);
+    long realcode = 0;
+    curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &realcode);
+    if (realcode) r->status = realcode;
+    curl_slist_free_all(hdr);
+    curl_easy_cleanup(h);
+    free(js);
+    if (cc != CURLE_OK) { snprintf(err, errlen, "bridge request failed: %s", curl_easy_strerror(cc)); return -1; }
+    return r->status;
+}
+
 // ---------- completion ----------
 int aimode_complete(JVal *acctJson, const char *model, const char *promptText,
                     JVal *opts, ClaudeCB *cb, char *err, size_t errlen,
                     long *http_status, long *retryAfterMs) {
     (void)model; (void)opts;
     if (retryAfterMs) *retryAfterMs = 0;
+
+    // bridge mode: forward to a headless-browser backend, no google.com calls
+    const char *bridge = jstr(jget(acctJson, "bridge"));
+    if (bridge && *bridge) {
+        if (http_status) *http_status = 0;
+        AResp r;
+        long st = bridge_call(bridge, promptText ? promptText : "", &r, err, errlen);
+        if (http_status) *http_status = st;
+        if (st == -1) { sb_free(&r.body); return -1; }
+        JVal *j = r.body.b ? jparse(r.body.b, r.body.n) : NULL;
+        sb_free(&r.body);
+        int ok = j && jbool(jget(j, "ok"), 0);
+        const char *tj = j ? jstr(jget(j, "text")) : NULL;
+        char *text = tj ? strdup(tj) : NULL;
+        if (j) jfree(j);
+        if (!ok || !text || !*text) {
+            free(text);
+            if (!err[0]) snprintf(err, errlen, "aimode bridge: no answer (HTTP %ld)", st);
+            if (st == 429) return -2;
+            return -1;
+        }
+        for (size_t i = 0; i < strlen(text); ) {
+            size_t chunk = strlen(text) - i;
+            if (chunk > 2000) chunk = 2000;
+            char tmp[2001]; memcpy(tmp, text + i, chunk); tmp[chunk] = 0;
+            if (emit_text_delta(cb, tmp)) { free(text); return -3; }
+            i += chunk;
+        }
+        emit_block_stop(cb);
+        free(text);
+        return 0;
+    }
+
     const JVal *cookies = jget(acctJson, "cookies");
     if (!cookies || cookies->t != J_ARR || !cookies->len) {
         snprintf(err, errlen, "account_session_invalid: no cookies");
