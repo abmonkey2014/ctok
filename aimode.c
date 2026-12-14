@@ -292,9 +292,22 @@ static int aim_bootstrap(JVal *acctJson, int force, char *err, size_t errlen) {
     AResp r;
     long st = am_call(jar, url, NULL, &r, err, errlen);
     free(jar);
-    if (st == -1) { sb_free(&r.body); return -1; }
+    int haveCached = jstr(jget(acctJson, "aimEi")) && jstr(jget(acctJson, "aimSrtst")) &&
+                     jstr(jget(acctJson, "aimElrc")) && jstr(jget(acctJson, "aimXsrf"));
+    if (st == -1) {
+        sb_free(&r.body);
+        // transport failure — stale tokens may still work on folif
+        if (haveCached) { jobj_set(acctJson, "aimTokAt", jnum_new((double)now_ms())); return 0; }
+        return -1;
+    }
     if (st != 200) {
         sb_free(&r.body);
+        // /search can be SG_REL-challenged while /async/folif still accepts
+        // the previous page-load tokens — prefer them over failing outright
+        if (haveCached) {
+            jobj_set(acctJson, "aimTokAt", jnum_new((double)now_ms()));
+            return 0;
+        }
         if (st == 401 || st == 403) snprintf(err, errlen, "account_session_invalid: shell HTTP %ld", st);
         else snprintf(err, errlen, "shell HTTP %ld", st);
         return -1;
@@ -302,6 +315,10 @@ static int aim_bootstrap(JVal *acctJson, int force, char *err, size_t errlen) {
     AimTok t;
     if (!scrape_tokens(r.body.b ? r.body.b : "", r.body.n, &t)) {
         sb_free(&r.body);
+        if (haveCached) {
+            jobj_set(acctJson, "aimTokAt", jnum_new((double)now_ms()));
+            return 0;
+        }
         snprintf(err, errlen, "shell page missing aimode tokens (layout changed?)");
         return -1;
     }
@@ -511,6 +528,14 @@ int aimode_refresh_models(JVal *acctJson, char *err, size_t errlen) {
     jobj_set(mo, "thinking", jbool_new(0));
     jobj_set(mo, "ctx", jnum_new(0));
     jarr_push(out, mo);
+    // AI Mode's backend self-identifies as Gemini 4 Hydrogen — advertise the
+    // id so strict model routing can pick this provider for hydrogen requests
+    JVal *mh = jobj_new();
+    jobj_set(mh, "id", jstr_new("gemini-4-hydrogen"));
+    jobj_set(mh, "name", jstr_new("Gemini 4 Hydrogen (AI Mode)"));
+    jobj_set(mh, "thinking", jbool_new(0));
+    jobj_set(mh, "ctx", jnum_new(0));
+    jarr_push(out, mh);
     jobj_set(acctJson, "models", out);
     jobj_set(acctJson, "modelsAt", jnum_new((double)now_ms()));
     return 0;

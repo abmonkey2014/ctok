@@ -156,6 +156,10 @@
             "match": "exact:gemini-4-hydrogen",
             "providers": [
                 {
+                    "id": "aimode",
+                    "model": ""
+                },
+                {
                     "id": "gemini_api",
                     "model": ""
                 },
@@ -173,6 +177,10 @@
             "match": "exact:gemini-4-hydrogen-thinking",
             "providers": [
                 {
+                    "id": "aimode",
+                    "model": ""
+                },
+                {
                     "id": "gemini_api",
                     "model": ""
                 },
@@ -189,6 +197,10 @@
         {
             "match": "prefix:gemini-4-hydrogen-",
             "providers": [
+                {
+                    "id": "aimode",
+                    "model": ""
+                },
                 {
                     "id": "agy",
                     "model": ""
