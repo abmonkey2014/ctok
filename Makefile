@@ -68,6 +68,9 @@ $(OUT)/order_json.o: $(OUT)/order_json.c | $(OUT)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 
 # raw HTTP/1.1 server core — standalone, no ctok deps, rarely rebuilt
+$(OUT)/httpserv.o: httpserver/httpserv.c httpserver/httpserv.h | $(OUT)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
+
 $(HTTPSERV_LIB): $(OUT)/httpserv.o | $(OUT)
 	$(CC) $(CFLAGS) $(SHLIB_FLAGS) -o $@ $(OUT)/httpserv.o $(LDFLAGS) $(RPATH_FLAGS)
 

@@ -216,7 +216,7 @@ Claude Code ──ANTHROPIC_BASE_URL=127.0.0.1:8317──> ctok proxy
 - **`aitool.c`** — standalone chat client built as optional dylib
   `libs/libctok_aitool.*` (raw sockets HTTP/1.1 + SSE, JSON via libctok_core,
   exports `aitool_main`). `ctok aitool` dlopens it; missing dylib = clean error.
-- **`httpserv.c/h`** — raw HTTP/1.1 server core as its own dylib
+- **`httpserver/httpserv.c/h`** — raw HTTP/1.1 server core as its own dylib
   (`libctok_httpserv.*`, zero ctok deps — libc/pthread only): socket/
   bind/listen/accept, one thread per conn, header+body parse
   (content-length + chunked), `x-ctok-shim`/`x-ctok-priority` headers,

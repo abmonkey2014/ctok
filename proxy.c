@@ -12,7 +12,7 @@
 #include "tagged.h"
 #include "order.h"
 #include "prov.h"
-#include "httpserv.h"
+#include "httpserver/httpserv.h"
 #include "geminiweb.h"
 #include <stdio.h>
 #include <stdlib.h>
