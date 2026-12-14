@@ -319,17 +319,21 @@ static int chat_stream(Ait *a, const char *userText) {
     jobj_set(req, "model", jstr_new(a->model));
     jobj_set(req, "max_tokens", jnum_new(8192));
     jobj_set(req, "stream", jbool_new(1));
-    // clone history + append user msg
-    JVal *msgs = jarr_new();
-    if (a->history && a->history->t == J_ARR)
-        for (size_t i = 0; i < a->history->len; i++) jarr_push(msgs, a->history->items[i]);
     hist_push_user(a, userText);
-    // rebuild msgs including the just-pushed user message
-    jfree(msgs);
-    msgs = jarr_new();
+    // msgs borrows history item pointers (not a deep copy)
+    JVal *msgs = jarr_new();
     for (size_t i = 0; i < a->history->len; i++) jarr_push(msgs, a->history->items[i]);
     jobj_set(req, "messages", msgs);
-    char *body = jdump(req); jfree(req);
+    char *body = jdump(req);
+    // msgs shares item pointers with a->history — empty it before jfree(req)
+    // so history nodes aren't freed here (double-free on exit otherwise)
+    for (size_t i = 0; i < req->klen; i++)
+        if (!strcmp(req->keys[i], "messages")) {
+            free(req->vals[i]->items);
+            req->vals[i]->items = NULL; req->vals[i]->len = req->vals[i]->cap = 0;
+            break;
+        }
+    jfree(req);
     if (!body) return -1;
 
     long code = 0;
