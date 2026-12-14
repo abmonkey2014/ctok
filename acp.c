@@ -310,6 +310,88 @@ static void spawn_agy_clean(const char *bin, const char *sid) {
     else { free(a->bin); free(a->sid); free(a); }
 }
 
+// ---------- warm ACP process pool ----------
+// A spawned+initialized `agy acp` process is reused across requests: fork/exec
+// and the initialize handshake are the dominant fixed latency, while each
+// request still gets a fresh session/new (clean context). Processes idle >5min
+// or that hit an RPC/EOF error are killed instead of returned to the pool.
+#define WARM_MAX 8
+#define WARM_IDLE_MS (5L * 60 * 1000)
+typedef struct {
+    AcpProc p;
+    char *key;      // type|bin|model signature the proc was spawned for
+    int inUse;
+    long idleAt;
+} WarmEnt;
+static WarmEnt g_warm[WARM_MAX];
+static pthread_mutex_t g_warmMu = PTHREAD_MUTEX_INITIALIZER;
+
+static void warm_kill_at(int i) {
+    close_proc(&g_warm[i].p, 1);
+    free(g_warm[i].key);
+    memset(&g_warm[i], 0, sizeof g_warm[i]);
+    g_warm[i].p.pid = -1;
+    g_warm[i].p.in_fd = g_warm[i].p.out_fd = g_warm[i].p.err_fd = -1;
+}
+
+// Fetch an idle warm proc for key, or NULL. Reaps expired idle entries.
+static WarmEnt *warm_take(const char *key) {
+    pthread_mutex_lock(&g_warmMu);
+    long now = now_ms();
+    for (int i = 0; i < WARM_MAX; i++) {
+        if (g_warm[i].key && !g_warm[i].inUse && now - g_warm[i].idleAt > WARM_IDLE_MS)
+            warm_kill_at(i);
+    }
+    for (int i = 0; i < WARM_MAX; i++) {
+        if (g_warm[i].key && !g_warm[i].inUse && !strcmp(g_warm[i].key, key)) {
+            g_warm[i].inUse = 1;
+            WarmEnt *e = &g_warm[i];
+            pthread_mutex_unlock(&g_warmMu);
+            // discard stale stderr so the pipe can't back up the child
+            if (e->p.err_fd >= 0) {
+                char db[8192];
+                while (read(e->p.err_fd, db, sizeof db) > 0) {}
+            }
+            e->p.err_buf.n = 0;
+            if (e->p.err_buf.b) e->p.err_buf.b[0] = 0;
+            return e;
+        }
+    }
+    pthread_mutex_unlock(&g_warmMu);
+    return NULL;
+}
+
+// Return a pooled slot to idle, or kill it if the request left it unhealthy.
+static void warm_return(WarmEnt *e, int healthy) {
+    pthread_mutex_lock(&g_warmMu);
+    if (healthy && e->p.pid > 0 && e->p.out_fd >= 0) {
+        e->inUse = 0;
+        e->idleAt = now_ms();
+    } else {
+        warm_kill_at((int)(e - g_warm));
+    }
+    pthread_mutex_unlock(&g_warmMu);
+}
+
+// Register a freshly spawned+initialized proc for reuse. If the pool is full
+// the caller keeps ownership and kills it as before (returns NULL).
+static WarmEnt *warm_adopt(AcpProc *p, const char *key) {
+    pthread_mutex_lock(&g_warmMu);
+    for (int i = 0; i < WARM_MAX; i++) {
+        if (!g_warm[i].key) {
+            g_warm[i].p = *p;
+            g_warm[i].key = strdup(key);
+            g_warm[i].inUse = 1;
+            g_warm[i].idleAt = now_ms();
+            WarmEnt *e = &g_warm[i];
+            pthread_mutex_unlock(&g_warmMu);
+            return e;
+        }
+    }
+    pthread_mutex_unlock(&g_warmMu);
+    return NULL;
+}
+
 // Respond to session/request_permission. oid==NULL -> cancelled; otherwise
 // "selected" with that optionId (an allow_* option picked by the caller).
 static void respond_perm(AcpProc *p, const JVal *idVal, const char *oid) {
@@ -365,9 +447,12 @@ static const char *perm_decide(const JVal *msg, const JVal *allowTools) {
 }
 
 // Wait for response with id == targetId; optionally dispatch session/update chunks.
+// wantSid (when non-NULL) drops session/update and permission traffic belonging
+// to other sessions — matters on warm-reused processes that still have old
+// sessions attached.
 static JVal *wait_rpc_id(AcpProc *p, int targetId, int timeout_ms, ClaudeCB *cb,
                          int think, int *inThink, int *aborted, char *err, size_t errlen,
-                         const JVal *allowTools) {
+                         const JVal *allowTools, const char *wantSid) {
     char *line = NULL;
     long deadline = now_ms() + timeout_ms;
     while (now_ms() < deadline) {
@@ -382,17 +467,21 @@ static JVal *wait_rpc_id(AcpProc *p, int targetId, int timeout_ms, ClaudeCB *cb,
 
         const char *method = jstr(jget(msg, "method"));
         const JVal *idv = jget(msg, "id");
+        const JVal *params0 = jget(msg, "params");
+        const char *msid = params0 ? jstr(jget(params0, "sessionId")) : NULL;
+        int foreign = wantSid && msid && strcmp(msid, wantSid);
 
         // handle server->client permission requests: allow bridged MCP tool
         // calls, cancel everything else (built-in agy tools stay disabled)
         if (method && !strcmp(method, "session/request_permission") && idv) {
-            respond_perm(p, idv, perm_decide(msg, allowTools));
+            respond_perm(p, idv, foreign ? NULL : perm_decide(msg, allowTools));
             jfree(msg);
             continue;
         }
         // streaming updates
         if (cb && method && !strcmp(method, "session/update")) {
-            const JVal *params = jget(msg, "params");
+            if (foreign) { jfree(msg); continue; }
+            const JVal *params = params0;
             const JVal *upd = params ? jget(params, "update") : NULL;
             const char *su = upd ? jstr(jget(upd, "sessionUpdate")) : NULL;
             if (su) {
@@ -472,7 +561,7 @@ static int refresh_agy_models(JVal *acctJson, const char *bin, char *err, size_t
     jobj_set(init, "params", ip);
     send_rpc(&p, init); jfree(init);
 
-    JVal *r1 = wait_rpc_id(&p, 1, 20000, NULL, 0, &inThink, &ab, err, errlen, NULL);
+    JVal *r1 = wait_rpc_id(&p, 1, 20000, NULL, 0, &inThink, &ab, err, errlen, NULL, NULL);
     if (!r1) { close_proc(&p, 1); return -1; }
     jfree(r1);
 
@@ -484,7 +573,7 @@ static int refresh_agy_models(JVal *acctJson, const char *bin, char *err, size_t
     jobj_set(sn, "params", sp);
     send_rpc(&p, sn); jfree(sn);
 
-    JVal *r2 = wait_rpc_id(&p, 2, 20000, NULL, 0, &inThink, &ab, err, errlen, NULL);
+    JVal *r2 = wait_rpc_id(&p, 2, 20000, NULL, 0, &inThink, &ab, err, errlen, NULL, NULL);
     if (!r2) { close_proc(&p, 1); return -1; }
     const JVal *res = jget(r2, "result");
     const char *sid = res ? jstr(jget(res, "sessionId")) : NULL;
@@ -778,16 +867,29 @@ int acp_complete(const JVal *acctJson, const char *model, int think, const char 
         }
     }
 
+    // Reuse a warm spawned+initialized process when possible — fork/exec plus
+    // the initialize handshake is the dominant fixed latency per request.
+    // devin bakes --model into argv, so its pool key includes the model.
+    char wkey[1300];
+    snprintf(wkey, sizeof wkey, "%s|%s|%s", type, bin, isDevin && model ? model : "");
+    WarmEnt *we = warm_take(wkey);
     AcpProc p;
-    int sres;
-    if (isAgy) {
-        char *argv[] = { bin, "acp", "--stdio", "--include-default-customizations=false", NULL };
-        sres = spawn_proc(bin, argv, "/tmp", &p);
+    AcpProc *pp = &p;
+    int skipInit = 0, procBad = 0;
+    if (we) {
+        pp = &we->p;
+        skipInit = 1;
     } else {
-        char *argv[] = { bin, "acp", "--agent-type", "summarizer", "--model", (char *)model, NULL };
-        sres = spawn_proc(bin, argv, "/tmp", &p);
+        int sres;
+        if (isAgy) {
+            char *argv[] = { bin, "acp", "--stdio", "--include-default-customizations=false", NULL };
+            sres = spawn_proc(bin, argv, "/tmp", &p);
+        } else {
+            char *argv[] = { bin, "acp", "--agent-type", "summarizer", "--model", (char *)model, NULL };
+            sres = spawn_proc(bin, argv, "/tmp", &p);
+        }
+        if (sres) { free(bin); free(ctokBin); if (toolsPath[0]) unlink(toolsPath); snprintf(err, errlen, "failed to spawn %s acp", type); return -1; }
     }
-    if (sres) { free(bin); free(ctokBin); if (toolsPath[0]) unlink(toolsPath); snprintf(err, errlen, "failed to spawn %s acp", type); return -1; }
 
     // start the HTTP MCP bridge and learn its port from the banner line
     if (bridge) {
@@ -830,16 +932,16 @@ int acp_complete(const JVal *acctJson, const char *model, int think, const char 
     char *sid = NULL;
     int rc = -1;
 
-    // 1. initialize
-    {
+    // 1. initialize (skipped on warm-reused processes)
+    if (!skipInit) {
         JVal *req = jobj_new();
         jobj_set(req, "jsonrpc", jstr_new("2.0"));
         jobj_set(req, "id", jnum_new(1));
         jobj_set(req, "method", jstr_new("initialize"));
         JVal *pr = jobj_new(); jobj_set(pr, "protocolVersion", jnum_new(1));
         jobj_set(req, "params", pr);
-        send_rpc(&p, req); jfree(req);
-        JVal *r1 = wait_rpc_id(&p, 1, 30000, NULL, 0, &inThink, &aborted, err, errlen, NULL);
+        send_rpc(pp, req); jfree(req);
+        JVal *r1 = wait_rpc_id(pp, 1, 30000, NULL, 0, &inThink, &aborted, err, errlen, NULL, NULL);
         if (!r1) goto cleanup;
         const JVal *e1 = jget(r1, "error");
         if (e1) {
@@ -847,6 +949,10 @@ int acp_complete(const JVal *acctJson, const char *model, int think, const char 
             jfree(r1); goto cleanup;
         }
         jfree(r1);
+        if (!we) {
+            we = warm_adopt(pp, wkey);
+            if (we) pp = &we->p;
+        }
     }
 
     // 2. session/new
@@ -869,17 +975,17 @@ int acp_complete(const JVal *acctJson, const char *model, int think, const char 
         }
         jobj_set(pr, "mcpServers", mcp);
         jobj_set(req, "params", pr);
-        send_rpc(&p, req); jfree(req);
-        JVal *r2 = wait_rpc_id(&p, 2, 30000, NULL, 0, &inThink, &aborted, err, errlen, NULL);
-        if (!r2) goto cleanup;
+        send_rpc(pp, req); jfree(req);
+        JVal *r2 = wait_rpc_id(pp, 2, 30000, NULL, 0, &inThink, &aborted, err, errlen, NULL, NULL);
+        if (!r2) { procBad = 1; goto cleanup; }
         const JVal *e2 = jget(r2, "error");
         if (e2) {
             const char *em = jstr(jget(e2, "message"));
             snprintf(err, errlen, "%s", em ? em : "ACP session/new error");
-            jfree(r2); goto cleanup;
+            jfree(r2); procBad = 1; goto cleanup;
         }
         const char *s = jstr(jget(jget(r2, "result"), "sessionId"));
-        if (!s || !*s) { snprintf(err, errlen, "ACP session/new missing sessionId"); jfree(r2); goto cleanup; }
+        if (!s || !*s) { snprintf(err, errlen, "ACP session/new missing sessionId"); jfree(r2); procBad = 1; goto cleanup; }
         sid = strdup(s);
         jfree(r2);
     }
@@ -894,9 +1000,9 @@ int acp_complete(const JVal *acctJson, const char *model, int think, const char 
         jobj_set(pr, "sessionId", jstr_new(sid));
         jobj_set(pr, "modelId", jstr_new(model));
         jobj_set(req, "params", pr);
-        send_rpc(&p, req); jfree(req);
-        JVal *r3 = wait_rpc_id(&p, 3, 20000, NULL, 0, &inThink, &aborted, err, errlen, NULL);
-        if (!r3) goto cleanup;
+        send_rpc(pp, req); jfree(req);
+        JVal *r3 = wait_rpc_id(pp, 3, 20000, NULL, 0, &inThink, &aborted, err, errlen, NULL, NULL);
+        if (!r3) { procBad = 1; goto cleanup; }
         jfree(r3);
     }
 
@@ -932,16 +1038,18 @@ int acp_complete(const JVal *acctJson, const char *model, int think, const char 
         jarr_push(pa, pt);
         jobj_set(pr, "prompt", pa);
         jobj_set(req, "params", pr);
-        send_rpc(&p, req); jfree(req);
+        send_rpc(pp, req); jfree(req);
         sb_free(&full);
 
-        JVal *r4 = wait_rpc_id(&p, 4, 240000, cb, think, &inThink, &aborted, err, errlen, allowTools);
+        JVal *r4 = wait_rpc_id(pp, 4, 240000, cb, think, &inThink, &aborted, err, errlen, allowTools, sid);
         if (aborted) {
             if (r4) jfree(r4);
             rc = -3;
+            procBad = 1;   // prompt may still be streaming; don't reuse
             goto cleanup;
         }
         if (!r4) {
+            procBad = 1;
             if (is_rate_limit_msg(err)) {
                 if (retryAfterMs) *retryAfterMs = 60000L;
                 rc = -2;
@@ -975,7 +1083,8 @@ int acp_complete(const JVal *acctJson, const char *model, int think, const char 
 
 cleanup:
     close_proc(&mcpProc, 1);
-    close_proc(&p, 1);
+    if (we) warm_return(we, !procBad);
+    else close_proc(pp, 1);
     if (isAgy && sid) spawn_agy_clean(bin, sid);
     free(sid);
     free(bin);

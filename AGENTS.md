@@ -158,7 +158,12 @@ Claude Code ──ANTHROPIC_BASE_URL=127.0.0.1:8317──> ctok proxy
   tools never reach the model). `session/request_permission` is allowed only
   for tool names in the request's `tools` (bridged MCP calls); agy's own
   built-in tools stay cancelled. The tagged-DSL path remains the fallback
-  when agy emits tool calls as text instead.
+  when agy emits tool calls as text instead. Spawned+initialized ACP
+  processes are pooled (`g_warm`, max 8, 5min idle reap) keyed by
+  type|bin|model — each request still gets a fresh `session/new`, and
+  `wait_rpc_id` filters `session/update`/permission traffic by sessionId so
+  stale sessions on a reused process can't leak into a new response.
+  Transport/session failures mark the proc bad so it is killed, not pooled.
 - **`oauth.c/h`** — consumer OAuth tokens → `api.anthropic.com/v1/messages`
   with `anthropic-beta: oauth-2025-04-20`; native Anthropic SSE passes straight
   through `ClaudeCB`. Used as the last-resort provider when every other pool
