@@ -596,9 +596,6 @@ static int cmd_serve(int argc, char **argv) {
         _exit(127);
     }
     rename_argv(argc, argv);
-#ifdef CTOK_CALM
-    printf("lmao don't push this to prod if you do i will fucking strangle you and leave you in a burning building\n");
-#endif
     char err[256];
     int rc = proxy_serve(port, err, sizeof err);
     if (rc) fprintf(stderr, "proxy failed: %s\n", err);
