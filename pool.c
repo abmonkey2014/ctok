@@ -701,7 +701,8 @@ int pool_upsert_gemini_web(JVal *pool, const char *cred, const char *email,
 // google.com AI Mode (udm=50) web session: same cookie-header shape as
 // gemini_web but a distinct account type routed to the aimode provider.
 int pool_upsert_aimode(JVal *pool, const char *cred, const char *email,
-                       const char *name, char *err, size_t errlen) {
+                       const char *name, const char *bridge,
+                       char *err, size_t errlen) {
     if (!cred || !*cred) { snprintf(err, errlen, "empty credential"); return -1; }
     if (!strchr(cred, '=') || !strchr(cred, ';')) {
         snprintf(err, errlen, "expected 'name=value; name=value' cookie header");
@@ -717,6 +718,7 @@ int pool_upsert_aimode(JVal *pool, const char *cred, const char *email,
     jobj_set(t, "email", jstr_new((email && *email) ? email : "aimode"));
     jobj_set(t, "name", jstr_new((name && *name) ? name : "aimode"));
     jobj_set(t, "plan", jstr_new("aimode-web"));
+    if (bridge && *bridge) jobj_set(t, "bridge", jstr_new(bridge));
     jobj_set(t, "cd", jnum_new(0));
     jobj_set(t, "cdSrc", jstr_new(""));
     jobj_set(t, "status", jstr_new("active"));

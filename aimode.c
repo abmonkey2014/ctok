@@ -533,8 +533,12 @@ static char *extract_answer(const char *html, size_t n) {
 
 // ---------- models ----------
 int aimode_refresh_models(JVal *acctJson, char *err, size_t errlen) {
-    // bootstrap doubles as the session check + token warm
-    if (aim_bootstrap(acctJson, 0, err, errlen)) return -1;
+    // bootstrap doubles as the session check + token warm; bridge accounts
+    // have no google.com session so skip it entirely
+    const char *bridge = jstr(jget(acctJson, "bridge"));
+    if (!bridge || !*bridge) {
+        if (aim_bootstrap(acctJson, 0, err, errlen)) return -1;
+    }
     JVal *out = jarr_new();
     JVal *mo = jobj_new();
     jobj_set(mo, "id", jstr_new("aimode-auto"));

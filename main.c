@@ -435,15 +435,16 @@ static int cmd_add_aimode(int argc, char **argv) {
             "  routes as model 'aimode' / 'aimode:<anything>'\n");
         return 2;
     }
-    const char *name = NULL, *email = NULL;
+    const char *name = NULL, *email = NULL, *bridge = NULL;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--name") && i + 1 < argc) name = argv[++i];
         else if (!strcmp(argv[i], "--email") && i + 1 < argc) email = argv[++i];
+        else if (!strcmp(argv[i], "--bridge") && i + 1 < argc) bridge = argv[++i];
     }
     JVal *p = load_pool_or_err();
     if (!p) return 1;
     char err[256] = {0};
-    if (pool_upsert_aimode(p, argv[1], email, name, err, sizeof err)) {
+    if (pool_upsert_aimode(p, argv[1], email, name, bridge, err, sizeof err)) {
         fprintf(stderr, "add-aimode failed: %s\n", err);
         jfree(p);
         return 1;
@@ -1344,7 +1345,7 @@ static int upsert_svc_legacy(JVal *pool, int which) {
     case 7: { // aimode
         char *c = read_secret("Paste google.com cookie header (blank to skip): ");
         if (!c) return 0;
-        rc = pool_upsert_aimode(pool, c, NULL, NULL, err, sizeof err);
+        rc = pool_upsert_aimode(pool, c, NULL, NULL, NULL, err, sizeof err);
         memset(c, 0, strlen(c)); free(c);
         break;
     }
