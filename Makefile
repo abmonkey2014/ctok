@@ -26,7 +26,7 @@ OUT = src
 LIBS_DIR = libs
 
 CORE_OBJS = $(OUT)/json.o $(OUT)/tok.o $(OUT)/order.o $(OUT)/order_json.o \
-            $(OUT)/pool.o $(OUT)/acct.o $(OUT)/prov.o
+            $(OUT)/pool.o $(OUT)/acct.o $(OUT)/prov.o $(OUT)/guard.o
 TAGGED_OBJS = $(OUT)/tagged.o
 PROXY_OBJS = $(OUT)/proxy.o $(OUT)/mcp.o $(OUT)/toolbridge.o
 MAIN_OBJS = $(OUT)/main.o
@@ -124,4 +124,10 @@ install: ctok $(PROV_LIBS) $(AITOOL_LIB)
 	cp ctok $(LIBS) $(HOME)/.claude-pool/bin/
 	cp $(PROV_LIBS) $(AITOOL_LIB) $(HOME)/.claude-pool/bin/libs/
 
-.PHONY: clean install
+# calm build: compiles out the guard protections (anti-debug, injector
+# scanner, self-integrity, __RESTRICT); pool key machine-binding stays on.
+# `make calm` cleans and rebuilds everything with -DCTOK_CALM.
+calm: CFLAGS += -DCTOK_CALM
+calm: clean ctok
+
+.PHONY: clean install calm

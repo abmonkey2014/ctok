@@ -8,6 +8,7 @@
 //   ctok uninstall           restore original claude, remove wrapper
 //   ctok status              pool + proxy status
 int cmd_mcp(int argc, char **argv);
+#include "guard.h"
 #include "json.h"
 #include "tok.h"
 #include "pool.h"
@@ -568,16 +569,36 @@ static int cmd_serve(int argc, char **argv) {
     if (!p) return 1;
     proxy_set_pool(p);
     if (daemon) {
+        // re-exec self without --daemon: fork() would drop the guard
+        // watchdog thread (pthread doesn't survive fork), so the daemon
+        // must start as a fresh process for guard_init to run cleanly
+        char self[4096], portbuf[16];
+        if (!self_path(self, sizeof self) || !self[0]) {
+            fprintf(stderr, "cannot locate own executable for --daemon\n");
+            jfree(p); return 1;
+        }
+        snprintf(portbuf, sizeof portbuf, "%d", port);
         pid_t pid = fork();
-        if (pid < 0) { perror("fork"); return 1; }
-        if (pid > 0) { printf("ctok proxy started (pid %d) on :%d\n", (int)pid, port); jfree(p); return 0; }
-        // child: detach
+        if (pid < 0) { perror("fork"); jfree(p); return 1; }
+        if (pid > 0) {
+            printf("ctok proxy started (pid %d) on :%d\n", (int)pid, port);
+            jfree(p); return 0;
+        }
         setsid();
         freopen("/dev/null", "r", stdin);
         freopen("/dev/null", "a", stdout);
         freopen("/dev/null", "a", stderr);
+        char *args[8]; int n = 0;
+        args[n++] = self; args[n++] = "serve"; args[n++] = "--port"; args[n++] = portbuf;
+        if (getenv("CTOK_FAST")) args[n++] = "--fast";
+        args[n] = NULL;
+        execv(self, args);
+        _exit(127);
     }
     rename_argv(argc, argv);
+#ifdef CTOK_CALM
+    printf("lmao don't push this to prod if you do i will fucking strangle you and leave you in a burning building\n");
+#endif
     char err[256];
     int rc = proxy_serve(port, err, sizeof err);
     if (rc) fprintf(stderr, "proxy failed: %s\n", err);
@@ -1169,6 +1190,7 @@ static int cmd_setup_env(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) {
+    guard_init();
     if (argc < 2) {
         fprintf(stderr,
             "\n"

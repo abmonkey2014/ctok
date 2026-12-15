@@ -30,6 +30,7 @@ Accounts are stored encrypted and rotated when one hits its limit.
 ```sh
 cd ~/.ctok
 make                              # produces ./ctok + src/libctok_*.dylib + libs/libctok_prov_*.dylib
+make calm                         # debug build: compiles out guard protections (-DCTOK_CALM)
 make install                      # deploys to ~/.claude-pool/bin/
 ./ctok refresh                    # reset account state + restart proxy
 ```
@@ -83,6 +84,15 @@ Claude Code ──ANTHROPIC_BASE_URL=127.0.0.1:8317──> ctok proxy
 - **`json.c/h`** — minimal JSON parser/serializer (JVal tree)
 - **`tok.c/h`** — CTK1 container: PBKDF2-SHA256 → AES-256-CBC + HMAC-SHA256
   (encrypt-then-MAC), CommonCrypto. Same format the addon exports.
+- **`guard.c/h`** — process hardening, `guard_init()` at top of `main()`:
+  PT_DENY_ATTACH/prctl dumpable-off, env-var stripping (DYLD_*/LD_*),
+  parent-exe check, P_TRACED/TracerPid watchdog, process scanner that
+  SIGKILLs debugger/injector cmdlines referencing our pid (lldb, frida,
+  dtrace, ghidra, proxies, etc — matched on exe name + pid token, never
+  argv text of the parent), dyld image audit (foreign dylib = instant
+  exit), self-integrity hash. `ctok serve --daemon` re-execs self so the
+  watchdog survives (fork drops threads). `make calm` builds with
+  `-DCTOK_CALM` to compile all of it out.
 - **`pool.c/h`** — pool state (`pool.tok`), passphrase → derived key cache,
   account helpers (`acctj_*`)
 - **`acct.c` + `acct_int.h`** — provider-agnostic `ClaudeAcct` wrapper

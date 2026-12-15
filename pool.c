@@ -1,4 +1,5 @@
 #include "pool.h"
+#include "guard.h"
 #include "tok.h"
 #include "gemini.h"
 #include "acp.h"
@@ -113,6 +114,30 @@ void pool_derive(const char *pass, const unsigned char *salt, unsigned char dk[6
     tok_derive(pass, salt, 16, dk);
 }
 
+// fold the machine id into the derived key so pool.tok only decrypts on
+// the machine that created it (machine-id isn't secret — it just binds)
+static void machine_fold(unsigned char dk[64]) {
+    char mid[128] = {0};
+    guard_machine_id(mid, sizeof mid - 1);
+    uint64_t s = 1469598103934665603ULL;
+    for (const unsigned char *p = (const unsigned char *)mid; *p; p++) {
+        s ^= *p; s *= 1099511628211ULL;
+    }
+    for (int i = 0; i < 64; i += 8) {
+        s += 0x9E3779B97F4A7C15ULL;
+        uint64_t z = s;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        z ^= z >> 31;
+        for (int j = 0; j < 8 && i + j < 64; j++) dk[i + j] ^= (unsigned char)(z >> (8 * j));
+    }
+}
+
+void pool_derive_bound(const char *pass, const unsigned char *salt, unsigned char dk[64]) {
+    pool_derive(pass, salt, dk);
+    machine_fold(dk);
+}
+
 // ---------- canonical pool payload ----------
 static long now_ms(void) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); return ts.tv_sec * 1000L + ts.tv_nsec / 1000000; }
 
@@ -161,11 +186,17 @@ int pool_import(const char *tokpath, const char *pass, char *err, size_t errlen)
     // load or create pool
     unsigned char salt[16];
     pool_ensure_salt(salt);
-    unsigned char dk[64];
-    pool_derive(pass, salt, dk);
+    unsigned char dk[64], dkU[64];
+    pool_derive_bound(pass, salt, dk);   // writes + key cache are machine-bound
+    pool_derive(pass, salt, dkU);        // legacy unbound fallback for old files
 
     char *pp = pool_file(POOL_TOK);
     JVal *pool = tok_read_dk(pp, dk, err, errlen);   // may not exist yet
+    if (!pool) {
+        char err2[256];
+        pool = tok_read_dk(pp, dkU, err2, sizeof err2);  // pre-binding pool.tok
+        if (!pool) snprintf(err, errlen, "%s", err2);
+    }
     if (!pool) {
         struct stat st;
         if (stat(pp, &st) == 0) {
@@ -361,14 +392,30 @@ int pool_unlock(const char *pass, char *err, size_t errlen) {
     if (n < 24 || memcmp(buf, "CTK1", 4)) { snprintf(err, errlen, "corrupt pool.tok"); free(buf); return -1; }
     uint32_t saltlen = (uint32_t)buf[8] | ((uint32_t)buf[9] << 8) | ((uint32_t)buf[10] << 16) | ((uint32_t)buf[11] << 24);
     if (saltlen > 4096 || 12 + saltlen > n) { snprintf(err, errlen, "corrupt pool.tok"); free(buf); return -1; }
-    unsigned char dk[64];
+    unsigned char dk[64], dkU[64];
     tok_derive(pass, buf + 12, saltlen, dk);
+    machine_fold(dk);
+    tok_derive(pass, buf + 12, saltlen, dkU);
     free(buf);
-    // verify by attempting load
+    // verify by attempting load — machine-bound first, legacy unbound second
     char *pp2 = pool_file(POOL_TOK);
     JVal *v = tok_read_dk(pp2, dk, err, errlen);
+    int legacy = 0;
+    if (!v) {
+        char err2[256];
+        v = tok_read_dk(pp2, dkU, err2, sizeof err2);
+        legacy = v != NULL;
+        if (!v) { free(pp2); return -1; }
+    }
     free(pp2);
-    if (!v) return -1;
+    // migrate a legacy unbound pool.tok to the machine-bound key
+    if (legacy) {
+        JVal *pv = tok_read_dk(pool_file(POOL_TOK), dkU, err, errlen);
+        if (pv) {
+            pool_save_dk(dk, pv, err, errlen);
+            jfree(pv);
+        }
+    }
     jfree(v);
     // cache dk
     char kb[128]; b64enc(dk, 64, kb);

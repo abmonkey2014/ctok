@@ -19,6 +19,7 @@ char *prompt_pass(const char *prompt);
 
 // Derive 64-byte key from passphrase+salt.
 void pool_derive(const char *pass, const unsigned char *salt, unsigned char dk[64]);
+void pool_derive_bound(const char *pass, const unsigned char *salt, unsigned char dk[64]);
 
 // Import an addon-exported .tok (pass = its password) into the pool.
 // Returns 0 ok; err filled on failure. Uses pass as the pool password too.
