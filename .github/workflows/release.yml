@@ -81,6 +81,14 @@ jobs:
           else
             git log -n 20 --oneline > CHANGELOG.txt
           fi
+          {
+            echo "ctok $VER"
+            echo "commit: $GITHUB_SHA"
+            echo "built:  $(date -u '+%Y-%m-%d %H:%M UTC')"
+            echo "platform: ${{ matrix.os }}-${{ matrix.arch }}"
+            echo ""
+            echo "this was from a automated tool"
+          } > BUILD_INFO.txt
 
       - name: Build (macOS)
         if: matrix.os == 'darwin'
@@ -91,7 +99,7 @@ jobs:
           make clean
           make CFLAGS="-O2 -Wall -Wextra -Werror -std=gnu11 -D_DARWIN_C_SOURCE -fPIC $ARCH_FLAG"
           mkdir -p dist
-          cp ctok src/libctok_*.dylib README.md CHANGELOG.txt dist/
+          cp ctok src/libctok_*.dylib README.md CHANGELOG.txt BUILD_INFO.txt dist/
 
       - name: Build (Linux)
         if: matrix.os == 'linux'
@@ -125,7 +133,7 @@ jobs:
           make CFLAGS="-O2 -Wall -Wextra -std=gnu11 -D_GNU_SOURCE -fPIC -Wno-format-truncation -Wno-unused-result $EXTRA" \
                CPPFLAGS="-Ideps/include -I." LDFLAGS="-Ldeps/lib -lcurl-impersonate -lssl -lcrypto -lpthread $EXTRA"
           mkdir -p dist
-          cp ctok src/libctok_*.so README.md CHANGELOG.txt dist/
+          cp ctok src/libctok_*.so README.md CHANGELOG.txt BUILD_INFO.txt dist/
           # bundle the impersonate lib so the zip is self-contained
           cp -L deps/lib/libcurl-impersonate.so.4.8.0 dist/libcurl-impersonate.so.4
 
@@ -134,7 +142,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item README.md, CHANGELOG.txt dist/
+          Copy-Item README.md, CHANGELOG.txt, BUILD_INFO.txt dist/
           if ("${{ matrix.arch }}" -eq "x64") { $cc = "x86_64-w64-mingw32-gcc" }
           elseif ("${{ matrix.arch }}" -eq "x86") { $cc = "i686-w64-mingw32-gcc" }
           else { $cc = "aarch64-w64-mingw32-gcc" }
