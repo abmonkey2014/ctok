@@ -152,6 +152,182 @@ static JVal *tool_def(void) {
     return t;
 }
 
+// ---------- desktop tools (X11/Xvfb + xdotool/scrot) ----------
+// Available when DISPLAY is set and xdotool exists — used by agents driving
+// a virtual XFCE desktop (Unity etc.). Screenshot returns an MCP image block
+// for vision models plus a file path text-only models can Read.
+
+static int desktop_available(void) {
+    const char *d = getenv("DISPLAY");
+    if (!d || !*d) return 0;
+    return system("command -v xdotool >/dev/null 2>&1 && (command -v scrot >/dev/null 2>&1 || command -v import >/dev/null 2>&1)") == 0;
+}
+
+static char *sh_capture(const char *cmd) {
+    FILE *f = popen(cmd, "r");
+    if (!f) return NULL;
+    Buf b = {0};
+    char tmp[4096]; size_t n;
+    while ((n = fread(tmp, 1, sizeof tmp, f)) > 0) buf_add(&b, tmp, n);
+    int rc = pclose(f);
+    if (rc != 0 && !b.n) { free(b.b); return NULL; }
+    return b.b ? b.b : strdup("");
+}
+
+static char *b64_encode(const unsigned char *in, size_t n) {
+    static const char *t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t outn = ((n + 2) / 3) * 4 + 1;
+    char *out = malloc(outn);
+    size_t o = 0;
+    for (size_t i = 0; i < n; i += 3) {
+        unsigned v = in[i] << 16 | (i + 1 < n ? in[i+1] << 8 : 0) | (i + 2 < n ? in[i+2] : 0);
+        out[o++] = t[(v >> 18) & 63]; out[o++] = t[(v >> 12) & 63];
+        out[o++] = i + 1 < n ? t[(v >> 6) & 63] : '=';
+        out[o++] = i + 2 < n ? t[v & 63] : '=';
+    }
+    out[o] = 0;
+    return out;
+}
+
+static JVal *desktop_shot(int *is_err) {
+    char path[256];
+    snprintf(path, sizeof path, "/tmp/ctok-desktop-%ld.png", (long)getpid());
+    char cmd[600];
+    snprintf(cmd, sizeof cmd,
+        "scrot -o '%s' 2>/dev/null || import -window root '%s' 2>/dev/null", path, path);
+    char *r = sh_capture(cmd);
+    free(r);
+    FILE *f = fopen(path, "rb");
+    if (!f) { *is_err = 1; return NULL; }
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    unsigned char *png = malloc(sz ? sz : 1);
+    if (sz > 0 && fread(png, 1, sz, f) != (size_t)sz) { fclose(f); free(png); *is_err = 1; return NULL; }
+    fclose(f);
+    char *b64 = b64_encode(png, sz);
+    free(png);
+    JVal *res = jobj_new();
+    JVal *content = jarr_new();
+    JVal *img = jobj_new();
+    jobj_set(img, "type", jstr_new("image"));
+    jobj_set(img, "data", jstr_new(b64));
+    jobj_set(img, "mimeType", jstr_new("image/png"));
+    jarr_push(content, img);
+    free(b64);
+    JVal *it = jobj_new();
+    char note[600];
+    snprintf(note, sizeof note, "screenshot saved to %s (Read it for a closer look)", path);
+    jobj_set(it, "type", jstr_new("text"));
+    jobj_set(it, "text", jstr_new(note));
+    jarr_push(content, it);
+    jobj_set(res, "content", content);
+    return res;
+}
+
+// run an xdotool command built from tool args; returns text result
+static JVal *desktop_run(const char *tool, JVal *args, int *is_err) {
+    char cmd[4096];
+    const char *a_x = args ? jstr(jget(args, "x")) : NULL;
+    const char *a_y = args ? jstr(jget(args, "y")) : NULL;
+    const char *a_text = args ? jstr(jget(args, "text")) : NULL;
+    const char *a_keys = args ? jstr(jget(args, "keys")) : NULL;
+    const char *a_button = args ? jstr(jget(args, "button")) : NULL;
+    const char *a_delta = args ? jstr(jget(args, "delta")) : NULL;
+    int x = a_x ? atoi(a_x) : -1, y = a_y ? atoi(a_y) : -1;
+
+    if (!strcmp(tool, "desktop_click")) {
+        int b = a_button ? atoi(a_button) : 1;
+        if (x < 0 || y < 0) { *is_err = 1; return NULL; }
+        snprintf(cmd, sizeof cmd, "xdotool mousemove %d %d click %d", x, y, b);
+    } else if (!strcmp(tool, "desktop_move")) {
+        if (x < 0 || y < 0) { *is_err = 1; return NULL; }
+        snprintf(cmd, sizeof cmd, "xdotool mousemove %d %d", x, y);
+    } else if (!strcmp(tool, "desktop_type")) {
+        if (!a_text || !*a_text) { *is_err = 1; return NULL; }
+        // --file avoids all shell quoting issues with arbitrary text
+        char tf[256];
+        snprintf(tf, sizeof tf, "/tmp/ctok-type-%ld.txt", (long)getpid());
+        FILE *f = fopen(tf, "w");
+        if (!f) { *is_err = 1; return NULL; }
+        fwrite(a_text, 1, strlen(a_text), f); fclose(f);
+        snprintf(cmd, sizeof cmd, "xdotool type --file '%s'; rm -f '%s'", tf, tf);
+    } else if (!strcmp(tool, "desktop_key")) {
+        if (!a_keys || !*a_keys) { *is_err = 1; return NULL; }
+        snprintf(cmd, sizeof cmd, "xdotool key -- '%s'", a_keys);
+    } else if (!strcmp(tool, "desktop_scroll")) {
+        int d = a_delta ? atoi(a_delta) : -1;
+        if (x < 0 || y < 0) { *is_err = 1; return NULL; }
+        int btn = d < 0 ? 5 : 4;
+        int reps = d < 0 ? (-d > 10 ? 10 : -d) : (d > 10 ? 10 : d);
+        if (reps < 1) reps = 1;
+        snprintf(cmd, sizeof cmd, "xdotool mousemove %d %d click --repeat %d %d", x, y, reps, btn);
+    } else if (!strcmp(tool, "desktop_active_window")) {
+        snprintf(cmd, sizeof cmd, "xdotool getactivewindow getwindowname 2>/dev/null");
+    } else { *is_err = 1; return NULL; }
+
+    char *out = sh_capture(cmd);
+    JVal *res = jobj_new();
+    JVal *content = jarr_new();
+    JVal *it = jobj_new();
+    char msg[1200];
+    if (!out || !*out) snprintf(msg, sizeof msg, "%s: ok", tool);
+    else snprintf(msg, sizeof msg, "%s: %s", tool, out);
+    jobj_set(it, "type", jstr_new("text"));
+    jobj_set(it, "text", jstr_new(msg));
+    jarr_push(content, it);
+    jobj_set(res, "content", content);
+    free(out);
+    return res;
+}
+
+static JVal *desktop_tool_def(const char *name, const char *desc, const char **props, const char **req) {
+    JVal *t = jobj_new();
+    jobj_set(t, "name", jstr_new(name));
+    jobj_set(t, "description", jstr_new(desc));
+    JVal *sch = jobj_new();
+    jobj_set(sch, "type", jstr_new("object"));
+    JVal *pa = jobj_new();
+    for (int i = 0; props[i]; i += 3) {
+        JVal *p = jobj_new();
+        jobj_set(p, "type", jstr_new(props[i + 1]));
+        jobj_set(p, "description", jstr_new(props[i + 2] ? props[i + 2] : ""));
+        jobj_set(pa, props[i], p);
+    }
+    jobj_set(sch, "properties", pa);
+    if (req && req[0]) {
+        JVal *r = jarr_new();
+        for (int i = 0; req[i]; i++) jarr_push(r, jstr_new(req[i]));
+        jobj_set(sch, "required", r);
+    }
+    jobj_set(t, "inputSchema", sch);
+    return t;
+}
+
+static void append_desktop_defs(JVal *arr) {
+    if (!desktop_available()) return;
+    static const char *sp[] = {NULL};
+    jarr_push(arr, desktop_tool_def("desktop_screenshot",
+        "Capture the virtual desktop screen as a PNG image. Returns the image inline for vision models plus a file path.", sp, NULL));
+    static const char *cp[] = {"x","number","x pixel","y","number","y pixel","button","number","mouse button (1=left,2=middle,3=right)",NULL};
+    static const char *cr[] = {"x","y",NULL};
+    jarr_push(arr, desktop_tool_def("desktop_click", "Move the mouse to (x,y) and click.", cp, cr));
+    static const char *mp[] = {"x","number","x pixel","y","number","y pixel",NULL};
+    jarr_push(arr, desktop_tool_def("desktop_move", "Move the mouse to (x,y) without clicking.", mp, cr));
+    static const char *tp[] = {"text","string","text to type literally",NULL};
+    static const char *tr[] = {"text",NULL};
+    jarr_push(arr, desktop_tool_def("desktop_type", "Type literal text at the current mouse/keyboard focus.", tp, tr));
+    static const char *kp[] = {"keys","string","xdotool key names e.g. Return, ctrl+a, Escape, Tab",NULL};
+    static const char *kr[] = {"keys",NULL};
+    jarr_push(arr, desktop_tool_def("desktop_key", "Press a key or key combo (xdotool syntax).", kp, kr));
+    static const char *scp[] = {"x","number","x pixel","y","number","y pixel","delta","number","scroll amount, negative=down",NULL};
+    jarr_push(arr, desktop_tool_def("desktop_scroll", "Scroll the mouse wheel at (x,y).", scp, cr));
+    jarr_push(arr, desktop_tool_def("desktop_active_window",
+        "Get the title of the currently focused window.", sp, NULL));
+}
+
+static int is_desktop_tool(const char *name) {
+    return name && !strncmp(name, "desktop_", 8);
+}
+
 // ---------- tool-bridge mode ----------
 // --toolbridge <file>: file contains the client's Anthropic `tools` array.
 // tools/list serves them as MCP tools (input_schema -> inputSchema) and
@@ -247,7 +423,7 @@ static void handle_bridge_call(JVal *msg) {
 }
 
 typedef struct {
-    char *idjs, *name, *prompt, *model;
+    char *idjs, *name, *prompt, *model, *argsjs;
     int port;
 } CallJob;
 
@@ -255,6 +431,17 @@ static void *call_thread(void *arg) {
     CallJob *j = arg;
     JVal *id = j->idjs ? jparse(j->idjs, strlen(j->idjs)) : NULL;
     const char *name = j->name;
+    if (is_desktop_tool(name)) {
+        JVal *dargs = j->argsjs ? jparse(j->argsjs, strlen(j->argsjs)) : NULL;
+        int derr = 0;
+        JVal *dres = !strcmp(name, "desktop_screenshot")
+            ? desktop_shot(&derr)
+            : desktop_run(name, dargs, &derr);
+        if (dres) send_result(id, dres);
+        else send_error(id, -32603, "desktop tool failed (DISPLAY/xdotool/scrot unavailable?)");
+        if (dargs) jfree(dargs);
+        goto out;
+    }
     if (!name || strcmp(name, "subagent_inf")) {
         send_error(id, -32602, "unknown tool");
         goto out;
@@ -279,7 +466,7 @@ static void *call_thread(void *arg) {
     }
 out:
     if (id) jfree(id);
-    free(j->idjs); free(j->name); free(j->prompt); free(j->model); free(j);
+    free(j->idjs); free(j->name); free(j->prompt); free(j->model); free(j->argsjs); free(j);
     return NULL;
 }
 
@@ -296,6 +483,7 @@ static void handle_tools_call(JVal *msg, int port) {
     j->name = name ? strdup(name) : NULL;
     j->prompt = prompt ? strdup(prompt) : strdup("");
     j->model = (model && *model) ? strdup(model) : strdup("gemini-web:auto");
+    j->argsjs = args ? jdump(args) : NULL;
     j->port = port;
 
     pthread_t t;
@@ -345,6 +533,7 @@ static JVal *http_dispatch(JVal *msg, int port) {
                 jarr_push(arr, bridge_tool_def(g_bridge_tools->items[i]));
         } else {
             jarr_push(arr, tool_def());
+            append_desktop_defs(arr);
         }
         jobj_set(res, "tools", arr);
     } else if (!strcmp(method, "resources/list") || !strcmp(method, "prompts/list")) {
@@ -358,12 +547,25 @@ static JVal *http_dispatch(JVal *msg, int port) {
         JVal *content = jarr_new();
         JVal *it = jobj_new();
         jobj_set(it, "type", jstr_new("text"));
+        int done = 0;
         if (g_bridge_tools) {
             TB out = {0};
             int rc = tb_call(name ? name : "", (JVal *)args, &out);
             jobj_set(it, "text", jstrn_new(out.b ? out.b : "", out.n));
             free(out.b);
             if (rc) jobj_set(res, "isError", jbool_new(1));
+        } else if (is_desktop_tool(name)) {
+            int derr = 0;
+            JVal *dres = !strcmp(name, "desktop_screenshot")
+                ? desktop_shot(&derr)
+                : desktop_run(name, (JVal *)args, &derr);
+            if (dres) {
+                jfree(content); jfree(it); jfree(res);
+                res = dres; done = 1;
+            } else {
+                jobj_set(it, "text", jstr_new("desktop tool failed (DISPLAY/xdotool/scrot unavailable?)"));
+                jobj_set(res, "isError", jbool_new(1));
+            }
         } else {
             // subagent_inf path — synchronous proxy call
             const char *prompt = args ? jstr(jget(args, "prompt")) : NULL;
@@ -377,8 +579,10 @@ static JVal *http_dispatch(JVal *msg, int port) {
             free(out);
             if (!out) jobj_set(res, "isError", jbool_new(1));
         }
-        jarr_push(content, it);
-        jobj_set(res, "content", content);
+        if (!done) {
+            jarr_push(content, it);
+            jobj_set(res, "content", content);
+        }
     } else {
         // unknown method with id -> JSON-RPC error
         if (!id) return NULL;
@@ -575,6 +779,7 @@ int cmd_mcp(int argc, char **argv) {
                     jarr_push(arr, bridge_tool_def(g_bridge_tools->items[i]));
             } else {
                 jarr_push(arr, tool_def());
+                append_desktop_defs(arr);
             }
             jobj_set(res, "tools", arr);
             send_result((JVal *)id, res);
