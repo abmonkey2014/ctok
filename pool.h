@@ -33,6 +33,7 @@ JVal *pool_load_dk(const unsigned char dk[64], char *err, size_t errlen);
 int pool_save_dk(const unsigned char dk[64], JVal *pool, char *err, size_t errlen);
 // Unlock: verify pass against pool.tok, cache derived key. Returns 0 ok.
 int pool_unlock(const char *pass, char *err, size_t errlen);
+int pool_create(const char *pass, char *err, size_t errlen);  // fresh empty pool, no .tok needed
 void pool_lock(void);                   // remove cached key
 int pool_is_unlocked(void);
 

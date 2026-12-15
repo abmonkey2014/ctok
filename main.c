@@ -37,6 +37,11 @@ int cmd_mcp(int argc, char **argv);
 #include <time.h>
 #include <dlfcn.h>
 
+static int pool_fresh(void);
+static int is_tty(void);
+static int acct_deprecated(JVal *a);
+static void deprecated_notice(JVal *pool);
+
 // path of the running executable (self for restart/deploy copies)
 static int self_path(char *buf, size_t n) {
 #ifdef __APPLE__
@@ -56,7 +61,7 @@ static int ensure_unlocked(void) {
     int exists = access(pp, R_OK) == 0;
     free(pp);
     if (!exists) {
-        fprintf(stderr, "No pool yet. Run: ctok import <file.tok>\n");
+        fprintf(stderr, "No pool yet. Run: ctok onboard (guided) or ctok import <file.tok>\n");
         return -1;
     }
     char *pass = prompt_pass("Pool passphrase: ");
@@ -92,6 +97,7 @@ static void print_accounts(JVal *pool, int verbose) {
                email && *email ? email : "(unknown)",
                status ? status : "?", name && *name ? name : "");
         if (!ctok_prov_available(tp)) printf("  [no translater found can't be used]");
+        if (acct_deprecated(a)) printf("  [deprecated]");
         if (cd > now) {
             long mins = (cd - now) / 60000;
             printf("  [cooldown %ldm]", mins);
@@ -595,6 +601,7 @@ static int cmd_serve(int argc, char **argv) {
         execv(self, args);
         _exit(127);
     }
+    deprecated_notice(p);
     rename_argv(argc, argv);
 #ifdef CTOK_CALM
     printf("don't push this to prod if you do i will fucking strangle you and leave you in a burning building\n");
@@ -666,6 +673,8 @@ static int is_our_wrapper(const char *path) {
 
 static int cmd_setup(int argc, char **argv) {
     (void)argc; (void)argv;
+    if (pool_fresh())
+        fprintf(stderr, "note: no pool yet — `ctok onboard` sets up API keys + platforms in one go\n");
     const char *home = getenv("HOME");
     if (!home) home = "/tmp";   // same fallback as pool_home()
     char bindir[1200], ctdir[1200];
@@ -1193,6 +1202,250 @@ static int cmd_setup_env(int argc, char **argv) {
     return 0;
 }
 
+// ---------- api-key onboarding ----------
+
+static int pool_fresh(void) {
+    char *pp = pool_file(POOL_TOK);
+    int fresh = access(pp, F_OK) != 0;
+    free(pp);
+    return fresh;
+}
+
+static int is_tty(void) {
+    return isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
+}
+
+static void yn_prompt(const char *q, int *out) {
+    printf("%s [y/N] ", q);
+    char ans[16] = {0};
+    if (!fgets(ans, sizeof ans, stdin)) { *out = 0; return; }
+    *out = (ans[0] == 'y' || ans[0] == 'Y');
+}
+
+// session/cookie-based accounts are on the deprecation path
+static int acct_deprecated(JVal *a) {
+    const char *t = acctj_type(a);
+    if (!t || !*t) return 1;   // absent type = legacy claude web session
+    if (!strcmp(t, "claude") || !strcmp(t, "chatgpt") ||
+        !strcmp(t, "aimode") || !strcmp(t, "oauth")) return 1;
+    if (!strcmp(t, "gemini") && !jstr(jget(a, "apiKey"))) return 1;
+    return 0;
+}
+
+static void deprecated_notice(JVal *pool) {
+    JVal *accs = pool ? pool_accounts(pool) : NULL;
+    int n = 0;
+    if (accs)
+        for (size_t i = 0; i < accs->len; i++)
+            if (acct_deprecated(accs->items[i])) n++;
+    printf("ctok is transitioning to API-key providers — session/cookie accounts are\n"
+           "deprecated and will be phased out in a future release.%s\n"
+           "  add keys:  ctok onboard  |  ctok add-gemini <key>  |  ctok add-openai <provider> [key]\n",
+           n ? " " : " (none in pool yet) ");
+    if (n) printf("  %d deprecated session account(s) in pool — plan to migrate.\n", n);
+    fflush(stdout);
+}
+
+// read a whole line of digits/commas; returns bitmask of 1-based picks
+static unsigned read_picks(const char *prompt) {
+    printf("%s ", prompt);
+    char line[512] = {0};
+    if (!fgets(line, sizeof line, stdin)) return 0;
+    unsigned mask = 0;
+    for (char *s = line; *s; s++) {
+        if (*s >= '1' && *s <= '9') mask |= 1u << (*s - '1');
+        else if (*s == 'a' || *s == 'A') mask = 0x1ff;
+    }
+    return mask;
+}
+
+static char *read_secret(const char *prompt) {
+    char *s = prompt_pass(prompt);
+    if (s && (!*s)) { free(s); return NULL; }
+    return s;
+}
+
+static int upsert_svc_gemini(JVal *pool) {
+    printf("Get a free key at https://aistudio.google.com/apikey\n");
+    char *k = read_secret("Paste Gemini API key (blank to skip): ");
+    if (!k) return 0;
+    char err[256] = {0};
+    int rc = pool_upsert_gemini(pool, k, NULL, err, sizeof err);
+    memset(k, 0, strlen(k)); free(k);
+    if (rc) fprintf(stderr, "gemini: %s\n", err);
+    else printf("  + gemini key added\n");
+    return rc == 0;
+}
+
+static int upsert_svc_openai(JVal *pool) {
+    printf("OpenAI-compatible providers:\n");
+    int n = openai_provider_count();
+    for (int i = 0; i < n; i++) {
+        const OpenProvider *p = openai_provider_at(i);
+        printf("  %2d. %-20s %s\n", i + 1, p->id, p->baseUrl);
+    }
+    printf("Pick a number (blank to skip): ");
+    char line[64] = {0};
+    if (!fgets(line, sizeof line, stdin)) return 0;
+    int pick = atoi(line) - 1;
+    if (pick < 0 || pick >= n) return 0;
+    const OpenProvider *p = openai_provider_at(pick);
+    char *k = NULL;
+    if (p->authEnv) {
+        k = read_secret("Paste API key (blank to skip): ");
+    } else {
+        printf("No key needed for %s — press enter\n", p->id);
+        char tmp[8]; fgets(tmp, sizeof tmp, stdin);
+    }
+    if (p->authEnv && !k) return 0;
+    char err[256] = {0};
+    int rc = pool_upsert_openai(pool, p->id, k ? k : "", NULL, NULL, NULL, err, sizeof err);
+    if (k) { memset(k, 0, strlen(k)); free(k); }
+    if (rc) fprintf(stderr, "%s: %s\n", p->id, err);
+    else printf("  + %s added\n", p->id);
+    return rc == 0;
+}
+
+static int upsert_svc_acp(JVal *pool, const char *type) {
+    char err[256] = {0};
+    if (pool_upsert_acp(pool, type, type, err, sizeof err)) {
+        fprintf(stderr, "%s: %s\n", type, err);
+        return 0;
+    }
+    printf("  + %s backend added (uses your local %s install)\n", type, type);
+    return 1;
+}
+
+static int upsert_svc_legacy(JVal *pool, int which) {
+    char err[256] = {0};
+    int rc = -1;
+    switch (which) {
+    case 4: { // claude oauth
+        char *t = read_secret("Paste Claude OAuth token (sk-ant-oat01-..., blank to skip): ");
+        if (!t) return 0;
+        rc = pool_upsert_oauth(pool, t, NULL, err, sizeof err);
+        memset(t, 0, strlen(t)); free(t);
+        break;
+    }
+    case 5: { // chatgpt
+        char *c = read_secret("Paste ChatGPT cookie header or accessToken (blank to skip): ");
+        if (!c) return 0;
+        rc = pool_upsert_chatgpt(pool, c, NULL, NULL, err, sizeof err);
+        memset(c, 0, strlen(c)); free(c);
+        break;
+    }
+    case 6: { // gemini web
+        char *c = read_secret("Paste gemini.google.com cookie header (blank to skip): ");
+        if (!c) return 0;
+        rc = pool_upsert_gemini_web(pool, c, NULL, NULL, err, sizeof err);
+        memset(c, 0, strlen(c)); free(c);
+        break;
+    }
+    case 7: { // aimode
+        char *c = read_secret("Paste google.com cookie header (blank to skip): ");
+        if (!c) return 0;
+        rc = pool_upsert_aimode(pool, c, NULL, NULL, err, sizeof err);
+        memset(c, 0, strlen(c)); free(c);
+        break;
+    }
+    }
+    if (rc) fprintf(stderr, "add failed: %s\n", err);
+    else printf("  + account added (deprecated provider)\n");
+    return rc == 0;
+}
+
+static int cmd_onboard(int argc, char **argv) {
+    (void)argc; (void)argv;
+    printf("ctok onboarding\n"
+           "================\n"
+           "ctok is moving to API-key providers. Session/cookie accounts\n"
+           "(claude web, chatgpt, gemini web, aimode, oauth) are deprecated\n"
+           "and will be phased out in a future release.\n\n");
+    if (!is_tty()) {
+        fprintf(stderr, "onboard needs an interactive terminal — use the ctok add-* commands instead\n");
+        return 2;
+    }
+
+    int fresh = pool_fresh();
+    if (fresh) {
+        int go;
+        yn_prompt("No pool found — this looks like a fresh install. Run setup?", &go);
+        if (!go) { printf("Run `ctok onboard` anytime to continue.\n"); return 0; }
+        char *p1 = prompt_pass("Pool passphrase: ");
+        if (!p1) { fprintf(stderr, "cancelled\n"); return 1; }
+        char *p2 = prompt_pass("Confirm passphrase: ");
+        if (!p2 || strcmp(p1, p2)) {
+            fprintf(stderr, "passphrases did not match\n");
+            if (p1) { memset(p1, 0, strlen(p1)); free(p1); }
+            if (p2) { memset(p2, 0, strlen(p2)); free(p2); }
+            return 1;
+        }
+        char err[256] = {0};
+        if (pool_create(p1, err, sizeof err)) {
+            fprintf(stderr, "could not create pool: %s\n", err);
+            memset(p1, 0, strlen(p1)); free(p1); memset(p2, 0, strlen(p2)); free(p2);
+            return 1;
+        }
+        memset(p1, 0, strlen(p1)); free(p1);
+        memset(p2, 0, strlen(p2)); free(p2);
+        printf("Pool created at %s/%s\n\n", pool_home(), POOL_TOK);
+    }
+
+    JVal *pool = load_pool_or_err();
+    if (!pool) return 1;
+
+    printf("Services — enter numbers (comma separated) or 'a' for all:\n"
+           "  1. Gemini API key      free key: https://aistudio.google.com/apikey\n"
+           "  2. OpenAI-compatible   Groq / OpenRouter / NVIDIA / local Ollama / ...\n"
+           "  3. agy CLI backend     uses your local agy install\n"
+           "  4. devin CLI backend   uses your local devin install\n"
+           "  --- deprecated session providers (will be phased out) ---\n"
+           "  5. Claude OAuth token  consumer token, last-resort fallback\n"
+           "  6. ChatGPT web session cookies from chatgpt.com\n"
+           "  7. Gemini web session  cookies from gemini.google.com\n"
+           "  8. Google AI Mode      cookies from google.com\n");
+    unsigned svcs = read_picks("Services:");
+    if (!svcs) printf("No services selected.\n");
+    if (svcs & (1u << 0)) upsert_svc_gemini(pool);
+    if (svcs & (1u << 1)) upsert_svc_openai(pool);
+    if (svcs & (1u << 2)) upsert_svc_acp(pool, "agy");
+    if (svcs & (1u << 3)) upsert_svc_acp(pool, "devin");
+    if (svcs & (1u << 4)) upsert_svc_legacy(pool, 4);
+    if (svcs & (1u << 5)) upsert_svc_legacy(pool, 5);
+    if (svcs & (1u << 6)) upsert_svc_legacy(pool, 6);
+    if (svcs & (1u << 7)) upsert_svc_legacy(pool, 7);
+
+    printf("\nCoding platforms — enter numbers or 'a' (blank = Claude Code only):\n"
+           "  1. Claude Code   2. Codex CLI   3. Aider   4. Continue   5. Goose\n"
+           "  6. Zed           7. Cline/Roo   8. llm      9. Open WebUI\n");
+    unsigned plats = read_picks("Platforms:");
+    if (!plats) plats = 1u;
+
+    int rc = pool_save_current(pool);
+    jfree(pool);
+    if (rc) { fprintf(stderr, "failed to save pool\n"); return 1; }
+    restart_proxy();
+
+    struct { unsigned bit; int (*fn)(int, char **); const char *name; } setups[] = {
+        {1u << 0, cmd_setup, "claude"},
+        {1u << 1, cmd_setup_codex, "codex"},
+        {1u << 2, cmd_setup_aider, "aider"},
+        {1u << 3, cmd_setup_continue, "continue"},
+        {1u << 4, cmd_setup_goose, "goose"},
+        {1u << 5, cmd_setup_zed, "zed"},
+        {1u << 6, cmd_setup_cline, "cline"},
+        {1u << 7, cmd_setup_llm, "llm"},
+        {1u << 8, cmd_setup_openwebui, "openwebui"},
+    };
+    for (size_t i = 0; i < sizeof setups / sizeof setups[0]; i++)
+        if (plats & setups[i].bit) {
+            printf("\n--- %s ---\n", setups[i].name);
+            setups[i].fn(0, NULL);
+        }
+    printf("\nDone. Proxy restarted — run `ctok status` to check.\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     guard_init();
     if (argc < 2) {
@@ -1206,6 +1459,7 @@ int main(int argc, char **argv) {
             "\n"
             "  Multi-provider account pool proxy + CLI for Claude Code.\n"
             "  Routes Claude/OpenAI-compatible clients through pooled accounts.\n"
+            "  API-key providers are the future — session accounts are deprecated.\n"
             "\n"
             "  Commands:\n"
             "    ctok import <file.tok>           import addon .tok export\n"
@@ -1227,6 +1481,7 @@ int main(int argc, char **argv) {
             "    ctok unlock|lock                 manage key cache\n"
             "    ctok serve [--port N] [--daemon] [--fast]\n"
             "                                     run local proxy\n"
+            "    ctok onboard                     guided setup: API keys + platforms\n"
             "    ctok setup                       install claude wrapper + profile\n"
             "    ctok setup-codex                 configure Codex CLI\n"
             "    ctok setup-aider                 configure Aider\n"
@@ -1243,6 +1498,8 @@ int main(int argc, char **argv) {
             "    ctok mcp [--port N]              run MCP stdio server\n"
             "    ctok aitool [--host H] [--port N] [--model M] [--prompt T]\n"
             "                                   AI chat client for the proxy\n");
+        if (pool_fresh() && is_tty())
+            fprintf(stderr, "\nFirst run? Guided setup (API keys + platforms): ctok onboard\n");
         return 2;
     }
     const char *cmd = argv[1];
@@ -1275,6 +1532,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "setup-llm")) return cmd_setup_llm(argc - 1, argv + 1);
     if (!strcmp(cmd, "setup-openwebui")) return cmd_setup_openwebui(argc - 1, argv + 1);
     if (!strcmp(cmd, "setup-env")) return cmd_setup_env(argc - 1, argv + 1);
+    if (!strcmp(cmd, "onboard")) return cmd_onboard(argc - 1, argv + 1);
     if (!strcmp(cmd, "uninstall")) return cmd_uninstall(argc - 1, argv + 1);
     if (!strcmp(cmd, "status")) return cmd_status(argc - 1, argv + 1);
     if (!strcmp(cmd, "log")) return cmd_log(argc - 1, argv + 1);

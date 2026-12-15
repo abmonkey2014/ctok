@@ -30,6 +30,7 @@ ctok serve [--port 8317] [--daemon] [--fast]
 ctok status
 ctok list
 ctok refresh
+ctok onboard                # guided setup: API keys + platforms
 ctok setup                 # Claude Code
 ctok setup-codex           # Codex CLI
 ctok setup-aider           # Aider

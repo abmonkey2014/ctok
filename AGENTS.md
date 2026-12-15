@@ -60,6 +60,7 @@ Requires curl-impersonate: `brew install curl-impersonate` (headers in
 | `ctok refresh` | Reset status/cooldowns/model cache on non-expired accounts, restart proxy |
 | `ctok unlock` / `lock` | Manage cached pool key (`.key`) |
 | `ctok serve [--port N] [--daemon] [--fast]` | Run proxy (LaunchAgent runs this at login); `--fast` sets `CTOK_FAST=1` |
+| `ctok onboard` | Guided setup: fresh-install detect → pool passphrase → service picker (gemini/openai-compat/agy/devin api keys + deprecated session providers) → platform picker runs the matching `setup-*` |
 | `ctok setup` | Install claude wrapper + profile; offers to replace `claude` on PATH |
 | `ctok uninstall` | Restore real `claude` binary, remove wrapper |
 | `ctok status` | Pool + proxy health |
@@ -244,6 +245,10 @@ Claude Code ──ANTHROPIC_BASE_URL=127.0.0.1:8317──> ctok proxy
   `gemini_best_model` first.
 - **`main.c`** — CLI; daemon argv renamed to
   `ctok serve — breaking ToS by getting free claude code`
+
+## API-key transition
+
+Session/cookie providers (claude web, chatgpt, gemini web, aimode, oauth) are deprecated and being phased out in favor of API-key providers (gemini apiKey, openai-compatible). `acct_deprecated()` in main.c marks them; `ctok list` tags `[deprecated]`, `ctok serve` prints the transition notice + count. `pool_create()` makes a fresh pool without a .tok import (used by `ctok onboard`).
 
 ## Key behaviors / gotchas
 

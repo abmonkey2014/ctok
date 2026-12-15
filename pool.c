@@ -432,6 +432,39 @@ void pool_lock(void) {
     free(kp);
 }
 
+// create a fresh empty pool (no .tok import) with the given passphrase;
+// writes pool.tok and caches the derived key so the proxy can serve at once
+int pool_create(const char *pass, char *err, size_t errlen) {
+    if (!pass || !*pass) { snprintf(err, errlen, "empty passphrase"); return -1; }
+    char *pp = pool_file(POOL_TOK);
+    if (access(pp, F_OK) == 0) {
+        snprintf(err, errlen, "pool already exists at %s", pp);
+        free(pp);
+        return -1;
+    }
+    free(pp);
+    unsigned char salt[16];
+    pool_ensure_salt(salt);
+    unsigned char dk[64];
+    pool_derive_bound(pass, salt, dk);
+    JVal *pool = jobj_new();
+    pool_accounts(pool);
+    jobj_set(pool, "v", jnum_new(1));
+    jobj_set(pool, "app", jstr_new("claude-pool"));
+    pool_touch(pool);
+    int rc = pool_save_dk(dk, pool, err, errlen);
+    if (rc == 0) {
+        char kb[128];
+        b64enc(dk, 64, kb);
+        char *kp = pool_file(POOL_KEY);
+        write_atomic(kp, kb, strlen(kb), 0600);
+        free(kp);
+    }
+    memset(dk, 0, sizeof dk);
+    jfree(pool);
+    return rc;
+}
+
 int pool_is_unlocked(void) {
     unsigned char dk[64];
     return read_cached_dk(dk) == 0;
