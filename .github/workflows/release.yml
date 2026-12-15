@@ -125,7 +125,7 @@ jobs:
           make CFLAGS="-O2 -Wall -Wextra -std=gnu11 -D_GNU_SOURCE -fPIC -Wno-format-truncation -Wno-unused-result $EXTRA" \
                CPPFLAGS="-Ideps/include -I." LDFLAGS="-Ldeps/lib -lcurl-impersonate -lssl -lcrypto -lpthread $EXTRA"
           mkdir -p dist
-          cp ctok libctok_*.so README.md CHANGELOG.txt dist/
+          cp ctok src/libctok_*.so README.md CHANGELOG.txt dist/
           # bundle the impersonate lib so the zip is self-contained
           cp -L deps/lib/libcurl-impersonate.so.4.8.0 dist/libcurl-impersonate.so.4
 
