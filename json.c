@@ -185,9 +185,13 @@ static JVal *parse_val(P *p) {
     size_t n = (size_t)(p->p - start);
     v->str = malloc(n + 1); memcpy(v->str, start, n); v->str[n] = 0;
     // strtod_l with C locale so "1.5" parses correctly under any user locale
+#ifdef _WIN32
+    v->num = strtod(v->str, NULL);
+#else
     static locale_t c_loc;
     if (!c_loc) c_loc = newlocale(LC_ALL_MASK, "C", (locale_t)0);
     v->num = c_loc ? strtod_l(v->str, NULL, c_loc) : strtod(v->str, NULL);
+#endif
     return v;
 }
 

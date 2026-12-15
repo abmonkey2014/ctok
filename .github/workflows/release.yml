@@ -97,17 +97,37 @@ jobs:
         if: matrix.os == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libcurl4-openssl-dev libssl-dev zip
+          sudo apt-get install -y libssl-dev zip
           EXTRA=""
-          if [ "${{ matrix.arch }}" = "x86" ]; then
-            sudo apt-get install -y gcc-multilib
-            EXTRA="-m32"
-          fi
+          case "${{ matrix.arch }}" in
+            x86)
+              sudo dpkg --add-architecture i386
+              sudo apt-get update
+              sudo apt-get install -y gcc-multilib libssl-dev:i386
+              EXTRA="-m32" ;;
+          esac
+          # prebuilt curl-impersonate (headers + lib) into deps/ — the
+          # Makefile already expects -Ideps/include -Ldeps/lib
+          case "${{ matrix.arch }}" in
+            x64)    CI_ARCH=x86_64 ;;
+            arm64)  CI_ARCH=aarch64 ;;
+            x86)    CI_ARCH=i386 ;;
+          esac
+          mkdir -p deps/lib
+          curl -sL "https://github.com/lexiforest/curl-impersonate/releases/download/v2.4.2/libcurl-impersonate-v2.4.2.${CI_ARCH}-linux-gnu.tar.gz" \
+            | tar xz -C deps
+          mv deps/libcurl-impersonate* deps/lib/
+          # headers land in deps/include/curl/; our sources include
+          # <curl-impersonate/curl/curl.h> so mirror the dir
+          mkdir -p deps/include/curl-impersonate
+          cp -r deps/include/curl deps/include/curl-impersonate/curl
           make clean
           make CFLAGS="-O2 -Wall -Wextra -std=gnu11 -D_GNU_SOURCE -fPIC -Wno-format-truncation -Wno-unused-result $EXTRA" \
-               CPPFLAGS="-I." LDFLAGS="-lcurl -lssl -lcrypto -lpthread $EXTRA"
+               CPPFLAGS="-Ideps/include -I." LDFLAGS="-Ldeps/lib -lcurl-impersonate -lssl -lcrypto -lpthread $EXTRA"
           mkdir -p dist
           cp ctok libctok_*.so README.md CHANGELOG.txt dist/
+          # bundle the impersonate lib so the zip is self-contained
+          cp -L deps/lib/libcurl-impersonate.so.4.8.0 dist/libcurl-impersonate.so.4
 
       - name: Build (Windows)
         if: matrix.os == 'windows'

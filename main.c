@@ -742,8 +742,12 @@ static int cmd_setup(int argc, char **argv) {
         snprintf(realpath, sizeof realpath, "%s.real", real);
         if (rename(real, realpath) != 0) {
             FILE *in = fopen(real, "rb"); FILE *out = fopen(realpath, "wb");
-            if (in && out) { char b[65536]; size_t n; while ((n = fread(b,1,sizeof b,in))) fwrite(b,1,n,out); }
-            if (in) fclose(in); if (out) { fclose(out); chmod(realpath, 0755); }
+            if (in && out) {
+                char b[65536]; size_t n;
+                while ((n = fread(b,1,sizeof b,in))) fwrite(b,1,n,out);
+            }
+            if (in) fclose(in);
+            if (out) { fclose(out); chmod(realpath, 0755); }
             if (access(realpath, X_OK) != 0) {
                 fprintf(stderr, "could not move %s aside — install manually\n", real);
                 free(real);

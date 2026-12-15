@@ -4,6 +4,17 @@
 #include <string.h>
 #include <ctype.h>
 
+#ifdef _WIN32
+// mingw lacks strndup
+static char *ctok_strndup(const char *s, size_t n) {
+    char *p = malloc(n + 1);
+    if (!p) return NULL;
+    memcpy(p, s, n); p[n] = 0;
+    return p;
+}
+#define strndup ctok_strndup
+#endif
+
 // ---------- dynamic string ----------
 typedef struct { char *b; size_t n, cap; } SB;
 static void sb_init(SB *s) { s->b = NULL; s->n = 0; s->cap = 0; }

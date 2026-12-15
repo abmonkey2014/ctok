@@ -235,6 +235,7 @@ static void *watchdog(void *arg) {
 // ---------- dyld image audit ----------
 // Any image loaded outside the expected set means a dylib was injected
 // (DYLD_INSERT_LIBRARIES, dlopen from a hook, etc). Kill on sight.
+#ifdef __APPLE__
 static int image_path_ok(const char *p) {
     if (!p) return 1;
     static const char *ok[] = {
@@ -257,6 +258,7 @@ static int image_path_ok(const char *p) {
     if (g_exepath[0] && !strncmp(p, g_exepath, strlen(g_exepath))) return 1;
     return 0;
 }
+#endif // __APPLE__
 
 static int foreign_image_found(void) {
 #ifdef __APPLE__
