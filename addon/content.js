@@ -1,5 +1,8 @@
-// Content script: scan the current page for API keys only when the popup asks
-// (user click). No automatic exfiltration; no card/payment fields are read.
+// Content script: announce the page load so the background auto-captures
+// credentials, and answer on-demand page scans when the popup asks.
+// No automatic exfiltration; no card/payment fields are read.
+browser.runtime.sendMessage({ type: "ctok:auto" }).catch(() => {});
+
 browser.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg) return false;
   if (msg.type === "ctok:findGeminiKeys") {

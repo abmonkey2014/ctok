@@ -3,7 +3,7 @@
 // events, and renders a Claude-Code-style screen in ncurses. Redraws only
 // changed cells (ncurses doupdate diffing), ~20fps.
 //
-// usage: flashwatch <job> [ssh-host]     (default host aaron@100.89.45.3)
+// usage: flashwatch <job> <ssh-host>     (host required; FLASHWATCH_FILE watches a local file)
 //        FLASHWATCH_FILE=/path/file flashwatch <job>   # local file, no ssh
 //        keys: q quit, r force reconnect
 
@@ -246,14 +246,18 @@ static void handle_line(char *line) {
 }
 
 // ---------- io ----------
+static const char *flash_root(void) {
+    const char *r = getenv("FLASHWATCH_ROOT");
+    return r && *r ? r : "/srv/ctok-stack/ctok-data";
+}
+
 static FILE *open_src(const char *job, const char *host) {
     char cmd[1024];
     const char *f = getenv("FLASHWATCH_FILE");
     if (f) { snprintf(cmd, sizeof cmd, "tail -f -n 40 '%s'", f); }
     else {
         char path[512];
-        snprintf(path, sizeof path,
-                 "/home/aaron/ctok-data/workspaces/%s/agent.log", job);
+        snprintf(path, sizeof path, "%s/workspaces/%s/agent.log", flash_root(), job);
         snprintf(cmd, sizeof cmd,
                  "ssh -o BatchMode=yes -o ServerAliveInterval=15 -o ConnectTimeout=8 %s "
                  "'tail -f -n 40 %s'", host, path);
@@ -354,11 +358,15 @@ static void render(void) {
 
 int main(int argc, char **argv) {
     const char *job = argc > 1 ? argv[1] : "gilla-il2cpp";
-    const char *host = argc > 2 ? argv[2] : "aaron@100.89.45.3";
+    const char *host = argc > 2 ? argv[2] : NULL;
+    if (!host && !getenv("FLASHWATCH_FILE")) {
+        fprintf(stderr, "usage: flashwatch <job> <ssh-host>   (or FLASHWATCH_FILE=<path>)\n");
+        return 2;
+    }
     if (!strcmp(job, "-h") || !strcmp(job, "--help")) {
         fprintf(stderr,
             "flashwatch <job> [ssh-host]   live readonly viewer for a ctok flash job\n"
-            "  default host: aaron@100.89.45.3\n"
+            "  host: user@host (required unless FLASHWATCH_FILE)\n"
             "  env FLASHWATCH_FILE=<path>  watch a local file instead of ssh\n"
             "  FLASHWATCH_DUMP=1            headless: print parsed state and exit\n"
             "  keys: q quit, r reconnect\n");
@@ -371,7 +379,7 @@ int main(int argc, char **argv) {
         if (f) snprintf(cmd, sizeof cmd, "tail -n 2000 '%s'", f);
         else {
             char path[512];
-            snprintf(path, sizeof path, "/home/aaron/ctok-data/workspaces/%s/agent.log", job);
+            snprintf(path, sizeof path, "%s/workspaces/%s/agent.log", flash_root(), job);
             snprintf(cmd, sizeof cmd, "ssh -o BatchMode=yes %s 'tail -n 200 %s'", host, path);
         }
         FILE *df = popen(cmd, "r");

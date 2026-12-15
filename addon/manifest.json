@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "ctok Account Pool Exporter",
-  "version": "3.3.0",
-  "description": "Export claude.ai, chatgpt.com, Gemini and OpenAI-compatible provider credentials as an encrypted ctok .tok pool bundle.",
+  "version": "4.0.0",
+  "description": "Auto-captures claude.ai, chatgpt.com, Gemini and provider credentials as you browse; exports an encrypted ctok .tok pool bundle.",
   "permissions": ["cookies", "storage", "tabs"],
   "host_permissions": [
     "https://claude.ai/*",
@@ -36,10 +36,19 @@
     "http://localhost:11434/*",
     "http://127.0.0.1:11434/*"
   ],
+  "background": {
+    "scripts": ["providers.js", "background.js"]
+  },
   "content_scripts": [
     {
       "matches": [
-        "*://aistudio.google.com/*",
+        "https://claude.ai/*",
+        "https://chatgpt.com/*",
+        "https://*.chatgpt.com/*",
+        "https://gemini.google.com/*",
+        "https://*.gemini.google.com/*",
+        "https://aistudio.google.com/*",
+        "https://*.aistudio.google.com/*",
         "https://api.kilo.ai/*",
         "https://*.kilo.ai/*",
         "https://*.groq.com/*",

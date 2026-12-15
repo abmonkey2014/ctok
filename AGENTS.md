@@ -277,14 +277,21 @@ Session/cookie providers (claude web, chatgpt, gemini web, aimode, oauth) are de
 
 ## Companion addon
 
-Firefox extension "ctok Account Pool Exporter" v3.2.0 — source
+Firefox extension "ctok Account Pool Exporter" v4.0.0 — source
 `~/.ctok/addon/` (load unpacked via `about:debugging` → This Firefox → Load
 Temporary Add-on → `manifest.json`).
 
-- Popup captures credentials from the current site: claude.ai session cookies
-  (needs `sessionKey`), chatgpt.com cookies + `/api/auth/session` accessToken,
-  gemini.google.com Google cookies → web-session account, aistudio.google.com
-  API keys, plus manual Claude OAuth token entry. v3.2.0.
+- **Auto-capture** (`background.js`): content scripts announce every page load
+  on supported hosts; the background grabs cookies + profile identity and
+  stores accounts named by email/name — no buttons needed. Sites:
+  claude.ai (`/api/account` → email_address), chatgpt.com
+  (`/api/auth/session` → user + accessToken), gemini.google.com (Google
+  cookies + `accounts.google.com/ListAccounts` identity), aistudio.google.com
+  (DOM API-key scan → one account per key), plus all `CTOK_PROVIDERS` hosts
+  (pattern scan → openai accounts). `tabs.onUpdated` re-captures on nav
+  complete; popup "Capture this tab" forces a rescan.
+- Popup is a plain account list + export; manual add remains for OAuth tokens
+  and provider keys that can't be auto-detected.
 - Export writes a CTK1 `.tok` via `ctk1.js` — a WebCrypto port of `tok.c`
   (PBKDF2-SHA256 250k iters → AES-256-CBC + HMAC-SHA256 encrypt-then-MAC).
   Verified roundtrip against the C decryptor.

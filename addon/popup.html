@@ -7,29 +7,20 @@
 </head>
 <body>
 <h1>ctok pool</h1>
-<div id="site"></div>
+<div class="hint">Visit claude.ai, chatgpt.com, gemini.google.com or a provider site — accounts are captured automatically.</div>
 
-<div class="row"><label>Label <input id="label" placeholder="optional"></label></div>
-<div class="row"><label>Email <input id="email" placeholder="optional"></label></div>
-<div class="row"><label>Gemini API key <input id="gemkey" placeholder="AIza… (or auto-detected on AI Studio)"></label></div>
-<div class="row"><label>Claude OAuth token <input id="oauthtok" placeholder="sk-ant-oat01-…"></label></div>
-
-<div class="btns">
-  <button id="b-claude">Add Claude</button>
-  <button id="b-chatgpt">Add ChatGPT</button>
-  <button id="b-gemini">Add Gemini</button>
-  <button id="b-oauth">Add OAuth</button>
-</div>
-
-<h2>OpenAI-compatible providers</h2>
-<div class="row"><label>Provider <select id="provider"></select></label></div>
-<div class="row" id="provider-url-row"><small id="provider-url"></small></div>
-<div class="row"><label>API key/token (or leave blank for anon/local) <input id="openai-key" placeholder="paste key; or auto-scan current tab"></label></div>
-<div class="row"><label>Cloudflare Account ID (Workers AI only) <input id="cf-account" placeholder="CF account id"></label></div>
-<div class="btns"><button id="b-capture">Capture current site</button> <button id="b-add-provider">Add provider</button></div>
+<div class="btns"><button id="b-capture">Capture this tab</button></div>
 
 <h2>Accounts <span id="count"></span></h2>
 <ul id="list"></ul>
+
+<details>
+<summary>Manual add</summary>
+<div class="row"><label>Claude OAuth token <input id="oauthtok" placeholder="sk-ant-oat01-…"></label></div>
+<div class="row"><label>Provider <select id="provider"></select></label></div>
+<div class="row"><label>API key/token <input id="openai-key" placeholder="paste key"></label></div>
+<div class="btns"><button id="b-add-provider">Add provider</button> <button id="b-oauth">Add OAuth</button></div>
+</details>
 
 <div class="row"><label>Export passphrase <input id="pass" type="password"></label></div>
 <button id="b-export">Export .tok</button>
