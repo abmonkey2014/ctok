@@ -2369,6 +2369,12 @@ static void model_norm(const char *in, char *out, size_t cap) {
     }
     n = strlen(out);
     if (n > 9 && !strcmp(out + n - 9, "-thinking")) out[n - 9] = 0;
+    n = strlen(out);
+    static const char *eff[] = {"-xhigh", "-high", "-medium", "-minimal", "-low", "-max"};
+    for (size_t i = 0; i < sizeof eff / sizeof eff[0]; i++) {
+        size_t el = strlen(eff[i]);
+        if (n > el && !strcmp(out + n - el, eff[i])) { out[n - el] = 0; break; }
+    }
 }
 
 // True when an account's cached catalog lists the requested model.
