@@ -807,6 +807,113 @@ static char *tool_args_fix(Req *r, const char *name, const char *argsJson) {
             break;
         }
     }
+    // absorb flag-like leftovers: shredded args leave option fragments as
+    // keys ({"CommandLine":"python3","-c":"..."}) — fold "-x v" pairs into
+    // the primary string param. Prose keys ("and", "list") stay as harmless
+    // extras rather than corrupting the command.
+    const char *prim = NULL;
+    for (size_t i = 0; i < required->len && !prim; i++) {
+        const char *pn = jstr(jarr_at(required, i));
+        if (!pn || !jget(args, pn)) continue;
+        if (strcasestr(pn, "command") || strcasestr(pn, "cmd") ||
+            strcasestr(pn, "script") || strcasestr(pn, "prompt") ||
+            strcasestr(pn, "content") || strcasestr(pn, "query") ||
+            strcasestr(pn, "input") || strcasestr(pn, "code") ||
+            strcasestr(pn, "path") || strcasestr(pn, "file") ||
+            strcasestr(pn, "url"))
+            prim = pn;
+    }
+    {
+        const char *pvs = prim ? jstr(jget(args, prim)) : NULL;
+        if (prim && pvs) {
+            SB ab; sb_init(&ab); sb_puts(&ab, pvs);
+            size_t w = 0;
+            for (size_t k = 0; k < args->klen; k++) {
+                const char *key = args->keys[k];
+                if (!strcmp(key, prim) ||
+                    (props && props->t == J_OBJ && jget(props, key))) {
+                    if (w != k) { args->keys[w] = args->keys[k]; args->vals[w] = args->vals[k]; }
+                    w++;
+                    continue;
+                }
+                if (key[0] != '-') {  // not an option fragment — keep as extra
+                    if (w != k) { args->keys[w] = args->keys[k]; args->vals[w] = args->vals[k]; }
+                    w++;
+                    continue;
+                }
+                char *vd = NULL;
+                const char *vv = jstr(args->vals[k]);
+                if (!vv) { vd = jdump(args->vals[k]); vv = vd; }
+                sb_ch(&ab, ' ');
+                sb_puts(&ab, key);
+                sb_ch(&ab, ' ');
+                if (vv) sb_puts(&ab, vv);
+                free(vd);
+                free(args->keys[k]); jfree(args->vals[k]);
+            }
+            args->klen = w;
+            char *mt = sb_steal(&ab);
+            if (strcmp(mt, pvs)) {
+                jobj_set(args, prim, jstr_new(mt));
+                changed = 1;
+            }
+            free(mt);
+        }
+    }
+    // defaults for still-missing required params: schema "default" first,
+    // then type-based (bool->false, number->0, label-ish strings get a
+    // generated summary). Essential strings (paths, commands) stay missing
+    // so genuinely broken calls still get rejected.
+    const char *psum = prim ? jstr(jget(args, prim)) : NULL;
+    if (!psum) {
+        size_t best = 0;
+        for (size_t k = 0; k < args->klen; k++) {
+            const char *vs = jstr(args->vals[k]);
+            if (vs && strlen(vs) > best) { best = strlen(vs); psum = vs; }
+        }
+    }
+    for (size_t i = 0; i < required->len; i++) {
+        const char *pn = jstr(jarr_at(required, i));
+        if (!pn || jget(args, pn)) continue;
+        const JVal *pp = (props && props->t == J_OBJ) ? jget(props, pn) : NULL;
+        const JVal *pd = pp ? jget(pp, "default") : NULL;
+        JVal *fill = NULL;
+        if (pd) {
+            char *dj = jdump(pd);
+            fill = dj ? jparse(dj, strlen(dj)) : NULL;
+            free(dj);
+        } else {
+            const JVal *ptv = pp ? jget(pp, "type") : NULL;
+            int tStr = 0, tNum = 0, tBool = 0;
+            if (ptv && ptv->t == J_STR) {
+                tStr = strstr(ptv->str, "string") != NULL;
+                tNum = strstr(ptv->str, "number") != NULL || strstr(ptv->str, "integer") != NULL;
+                tBool = strstr(ptv->str, "boolean") != NULL;
+            } else if (ptv && ptv->t == J_ARR) {
+                for (size_t ti = 0; ti < ptv->len; ti++) {
+                    const char *ts = jstr(jarr_at(ptv, ti));
+                    if (!ts) continue;
+                    tStr |= !strcmp(ts, "string");
+                    tNum |= !strcmp(ts, "number") || !strcmp(ts, "integer");
+                    tBool |= !strcmp(ts, "boolean");
+                }
+            }
+            if (tBool) fill = jbool_new(0);
+            else if (tNum) fill = jnum_new(0);
+            else if (tStr &&
+                     (strcasestr(pn, "summary") || strcasestr(pn, "description") ||
+                      strcasestr(pn, "title") || strcasestr(pn, "label") ||
+                      strcasestr(pn, "note") || strcasestr(pn, "reason")) && psum) {
+                char tmp[121];
+                size_t tl = strlen(psum);
+                if (tl > 117) tl = 117;
+                memcpy(tmp, psum, tl); tmp[tl] = 0;
+                char *nl = strchr(tmp, '\n'); if (nl) *nl = 0;
+                if (*tmp) fill = jstr_new(tmp);
+            }
+        }
+        if (fill) { jobj_set(args, pn, fill); changed = 1; }
+    }
 fix_done:;
     char *out = changed ? jdump(args) : NULL;
     jfree(args);
