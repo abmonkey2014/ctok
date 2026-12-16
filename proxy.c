@@ -4478,6 +4478,10 @@ static void *prewarm_thread(void *arg) {
                         char em[256];
                         acct_lock(ca); snprintf(em, sizeof em, "%s", acct_email(ca)); acct_unlock(ca);
                         fprintf(stderr, "[ctok] prewarm %s: %s\n", em, err);
+                        if (strstr(err, "account_session_invalid")) {
+                            acct_set_status(ca, "expired");
+                            proxy_save_pool();
+                        }
                     }
                 } else if (needRef) {
                     acct_lock(ca);

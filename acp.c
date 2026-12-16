@@ -455,13 +455,18 @@ static JVal *wait_rpc_id(AcpProc *p, int targetId, int timeout_ms, ClaudeCB *cb,
                          const JVal *allowTools, const char *wantSid,
                          long promptSentMs, int *chunkNoted) {
     char *line = NULL;
-    long deadline = now_ms() + timeout_ms;
-    while (now_ms() < deadline) {
+    long t0 = now_ms();
+    long deadline = t0 + timeout_ms;
+    long maxTotal = timeout_ms * 4;   // hard cap even if traffic keeps flowing
+    while (now_ms() < deadline && now_ms() - t0 < maxTotal) {
         int rem = (int)(deadline - now_ms());
         if (rem <= 0) break;
         int rc = read_rpc_line(p, &line, rem);
         if (rc <= 0) break;
         if (!line[0]) { free(line); continue; }
+        // any traffic means the proc is alive — treat timeout_ms as max
+        // silence, not a total budget, so long streams aren't killed
+        deadline = now_ms() + timeout_ms;
         JVal *msg = jparse(line, strlen(line));
         free(line);
         if (!msg) continue;
