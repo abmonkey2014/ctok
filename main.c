@@ -39,8 +39,6 @@ int cmd_mcp(int argc, char **argv);
 
 static int pool_fresh(void);
 static int is_tty(void);
-static int acct_deprecated(JVal *a);
-static void deprecated_notice(JVal *pool);
 
 // path of the running executable (self for restart/deploy copies)
 static int self_path(char *buf, size_t n) {
@@ -97,7 +95,6 @@ static void print_accounts(JVal *pool, int verbose) {
                email && *email ? email : "(unknown)",
                status ? status : "?", name && *name ? name : "");
         if (!ctok_prov_available(tp)) printf("  [no translater found can't be used]");
-        if (acct_deprecated(a)) printf("  [deprecated]");
         if (cd > now) {
             long mins = (cd - now) / 60000;
             printf("  [cooldown %ldm]", mins);
@@ -602,7 +599,6 @@ static int cmd_serve(int argc, char **argv) {
         execv(self, args);
         _exit(127);
     }
-    deprecated_notice(p);
     rename_argv(argc, argv);
 #ifdef CTOK_CALM
     printf("don't push this to prod if you do i will fucking strangle you and leave you in a burning building\n");
@@ -1223,30 +1219,6 @@ static void yn_prompt(const char *q, int *out) {
     *out = (ans[0] == 'y' || ans[0] == 'Y');
 }
 
-// session/cookie-based accounts are on the deprecation path
-static int acct_deprecated(JVal *a) {
-    const char *t = acctj_type(a);
-    if (!t || !*t) return 1;   // absent type = legacy claude web session
-    if (!strcmp(t, "claude") || !strcmp(t, "chatgpt") ||
-        !strcmp(t, "aimode") || !strcmp(t, "oauth")) return 1;
-    if (!strcmp(t, "gemini") && !jstr(jget(a, "apiKey"))) return 1;
-    return 0;
-}
-
-static void deprecated_notice(JVal *pool) {
-    JVal *accs = pool ? pool_accounts(pool) : NULL;
-    int n = 0;
-    if (accs)
-        for (size_t i = 0; i < accs->len; i++)
-            if (acct_deprecated(accs->items[i])) n++;
-    printf("ctok is transitioning to API-key providers — session/cookie accounts are\n"
-           "deprecated and will be phased out in a future release.%s\n"
-           "  add keys:  ctok onboard  |  ctok add-gemini <key>  |  ctok add-openai <provider> [key]\n",
-           n ? " " : " (none in pool yet) ");
-    if (n) printf("  %d deprecated session account(s) in pool — plan to migrate.\n", n);
-    fflush(stdout);
-}
-
 // read a whole line of digits/commas; returns bitmask of 1-based picks
 static unsigned read_picks(const char *prompt) {
     printf("%s ", prompt);
@@ -1351,7 +1323,7 @@ static int upsert_svc_legacy(JVal *pool, int which) {
     }
     }
     if (rc) fprintf(stderr, "add failed: %s\n", err);
-    else printf("  + account added (deprecated provider)\n");
+    else printf("  + account added\n");
     return rc == 0;
 }
 
@@ -1359,9 +1331,7 @@ static int cmd_onboard(int argc, char **argv) {
     (void)argc; (void)argv;
     printf("ctok onboarding\n"
            "================\n"
-           "ctok is moving to API-key providers. Session/cookie accounts\n"
-           "(claude web, chatgpt, gemini web, aimode, oauth) are deprecated\n"
-           "and will be phased out in a future release.\n\n");
+           "Add provider accounts to the pool.\n\n");
     if (!is_tty()) {
         fprintf(stderr, "onboard needs an interactive terminal — use the ctok add-* commands instead\n");
         return 2;
@@ -1400,7 +1370,7 @@ static int cmd_onboard(int argc, char **argv) {
            "  2. OpenAI-compatible   Groq / OpenRouter / NVIDIA / local Ollama / ...\n"
            "  3. agy CLI backend     uses your local agy install\n"
            "  4. devin CLI backend   uses your local devin install\n"
-           "  --- deprecated session providers (will be phased out) ---\n"
+           "  --- session providers ---\n"
            "  5. Claude OAuth token  consumer token, last-resort fallback\n"
            "  6. ChatGPT web session cookies from chatgpt.com\n"
            "  7. Gemini web session  cookies from gemini.google.com\n"
@@ -1460,7 +1430,6 @@ int main(int argc, char **argv) {
             "\n"
             "  Multi-provider account pool proxy + CLI for Claude Code.\n"
             "  Routes Claude/OpenAI-compatible clients through pooled accounts.\n"
-            "  API-key providers are the future — session accounts are deprecated.\n"
             "\n"
             "  Commands:\n"
             "    ctok import <file.tok>           import addon .tok export\n"
