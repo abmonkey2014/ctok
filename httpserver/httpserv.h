@@ -7,8 +7,13 @@
 #define HTTPSERV_H
 
 #include <stddef.h>
+#include <pthread.h>
 
-typedef struct { int fd; int dead; char prio[64]; int shim; } Client;
+typedef struct {
+    int fd; int dead; char prio[64]; int shim;
+    volatile int ping_on;   // SSE keepalive thread active
+    pthread_t ping_tid;
+} Client;
 
 int csend(Client *c, const char *p, size_t n);
 int csendf(Client *c, const char *fmt, ...);

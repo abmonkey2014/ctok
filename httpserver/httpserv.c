@@ -32,13 +32,20 @@ static int dbg(void) {
 }
 
 // ---------- client IO ----------
+// one mutex serializes every socket write so SSE comment pings can never
+// land in the middle of an event frame
+static pthread_mutex_t g_wmu = PTHREAD_MUTEX_INITIALIZER;
+
 int csend(Client *c, const char *p, size_t n) {
+    int bad = 0;
+    pthread_mutex_lock(&g_wmu);
     while (n) {
         ssize_t w = send(c->fd, p, n, MSG_NOSIGNAL);
-        if (w <= 0) { c->dead = 1; return -1; }
+        if (w <= 0) { c->dead = 1; bad = 1; break; }
         p += w; n -= (size_t)w;
     }
-    return 0;
+    pthread_mutex_unlock(&g_wmu);
+    return bad ? -1 : 0;
 }
 int csendf(Client *c, const char *fmt, ...) {
     char buf[8192];
@@ -61,9 +68,14 @@ int sse_ev(Client *c, const char *ev, const char *json) {
 }
 
 void sse_frame(Client *c, const char *ev, const char *json, size_t n) {
-    csendf(c, "event: %s\ndata: ", ev);
-    csend(c, json, n);
-    csend(c, "\n\n", 2);
+    // assemble the whole frame so it goes out as one atomic csend
+    size_t need = strlen(ev) + n + 32;
+    char *buf = malloc(need);
+    int m = snprintf(buf, need, "event: %s\ndata: ", ev);
+    memcpy(buf + m, json, n);
+    memcpy(buf + m + n, "\n\n", 2);
+    csend(c, buf, (size_t)m + n + 2);
+    free(buf);
 }
 
 void http_json(Client *c, long code, const char *json) {
@@ -86,9 +98,28 @@ void http_text(Client *c, long code, const char *txt, size_t n) {
     csend(c, hdr, (size_t)hl);
     csend(c, txt, n);
 }
+// SSE comment keepalive: upstream providers can sit silent for minutes
+// (long thinking, cold ACP session) and clients treat a silent stream as
+// dead. ": ping\n" is a comment line — ignored by SSE parsers and, unlike
+// ": ping\n\n", its single newline can't dispatch a partial event.
+static void *ping_thread(void *arg) {
+    Client *c = arg;
+    for (int i = 0; c->ping_on && !c->dead; i++) {
+        usleep(200000);
+        if (!c->ping_on || c->dead) break;
+        if (i % 50 == 49) csend(c, ": ping\n", 6);   // ~every 10s
+    }
+    return NULL;
+}
+
 void sse_headers(Client *c) {
     static const char hdr[] = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n";
     csend(c, hdr, sizeof hdr - 1);
+    if (!c->ping_on) {
+        c->ping_on = 1;
+        if (pthread_create(&c->ping_tid, NULL, ping_thread, c) != 0)
+            c->ping_on = 0;
+    }
 }
 
 // ---------- per-connection ----------
@@ -215,6 +246,10 @@ static void *conn_thread(void *arg) {
 
     if (g_route) g_route(&c, method, path, body ? body : "", blen);
     free(body);
+    if (c.ping_on) {          // stop + join before close so the pinger can
+        c.ping_on = 0;        // never send() on a recycled fd
+        pthread_join(c.ping_tid, NULL);
+    }
     close(fd);
     return NULL;
 }
