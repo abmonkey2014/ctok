@@ -3,17 +3,11 @@
 #include "proxy.h"
 #include "pool.h"
 #include "claude.h"
-#include "gemini.h"
-#include "acp.h"
-#include "oauth.h"
-#include "chatgpt.h"
-#include "openai.h"
 #include "aimode.h"
 #include "tagged.h"
 #include "order.h"
 #include "prov.h"
 #include "httpserver/httpserv.h"
-#include "geminiweb.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,12 +31,10 @@ static size_t g_naccts;
 static int g_rr;
 static int g_port;
 // CTOK_ONLY_PROVIDER / CTOK_PIN_MODEL: restrict routing to a single provider
-// id and force one upstream model — used by the gemini-cli second port.
+// id and force one upstream model.
 static char g_onlyProvider[32] = {0};
 static char g_pinModel[160] = {0};
 static char g_bind[64] = "127.0.0.1";
-// CTOK_CLAUDE_MAX: cap how many claude pool accounts serve traffic (0 = all).
-static int g_claudeMax;
 // CTOK_FAST / --fast: prefer latency over patience (no cooldown hold, faster
 // prewarm, early abort for stalled upstreams).
 static int g_fast;
@@ -54,13 +46,6 @@ static int g_fast;
 #define JOKE_SEGV "segfalts don't happen here because i have warnings turned to errors\\nSegmentation fault (core dumped) — SIGSEGV (11) at address 0x0000000000000000\\nStack trace:\\n  [0] ./proxy(handle_v1_segfault+0x1c) [0x55a8b2c0142a]\\n  [1] ./proxy(route_http_request+0x144) [0x55a8b2c01190]\\n  [2] ./proxy(event_loop_tick+0x89) [0x55a8b2c00e12]\\n  [3] ./proxy(main+0x210) [0x55a8b2c00a40]\\n  [4] /lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0xf3) [0x7f8c1a205083]\\nshit"
 static const char *strip_provider_prefix(const char *m);
 static int acct_has_model(const JVal *aj, const char *want);
-// gemini-web fabrication guard: it has no tool calling, so every request
-// carrying tools that it serves comes back as text-only confabulation.
-// N strikes -> cool the provider down for an hour (auto-remove).
-static int g_gwFabStrikes;
-static time_t g_gwFabCd;
-static int g_gwFabLogged;
-
 void proxy_set_pool(JVal *pool) { g_pool = pool; }
 void proxy_save_pool(void) {
     // debounce: a failure storm flips status on every account in the pick
@@ -143,10 +128,6 @@ typedef struct {
     ClaudeAcct *acct;
     const char *model;      // client-facing model id
     const JVal *req;        // original Anthropic request JSON
-    SB gemThink;            // non-stream accumulated native Gemini thinking
-    JVal *gemCalls;         // non-stream accumulated native Gemini tool_use blocks
-    long gemOutTok;         // native Gemini output tokens
-    int usedNativeGemini;   // 1 if attempt ran via native Gemini API
     long retryAfterMs;      // provider-supplied 429 retry delay (ms)
     int toolBad;            // tool call failed validation/parse — reject & retry
     char toolBadWhy[512];   // why the tool call was rejected
@@ -2034,107 +2015,6 @@ static char *flatten_system(const JVal *sys) {
     return strdup("");
 }
 
-// ---------- Gemini native callbacks ----------
-static int gem_emit_text(Req *r, const char *txt) {
-    if (!txt || !*txt) return 0;
-    sb_puts(&r->raw, txt);
-    if (!r->stream) return 0;
-    // tool-carrying requests: run text through the tagged parser so
-    // <tool_call> DSL becomes real tool_use blocks (gemini-web can't emit
-    // native function calls; gemini-api may still answer with DSL text)
-    if (r->hasTools && r->tp) {
-        if (r->blockOpen && r->blockKind == 1) {
-            close_thinking_signature(r);
-            stream_close_block(r);
-        }
-        if (r->seeThinkBlk) {
-            emit_delta_text(r, "text_delta", "text", "\n*end thinking*\n");
-            r->seeThinkBlk = 0;
-            stream_close_block(r);
-        }
-        return tp_feed(r->tp, txt, strlen(txt), on_tagged, r);
-    }
-    if (r->blockOpen && r->blockKind == 1) close_thinking_signature(r);
-    if (r->seeThinkBlk) {
-        emit_delta_text(r, "text_delta", "text", "\n*end thinking*\n");
-        r->seeThinkBlk = 0;
-        stream_close_block(r);
-    }
-    if (!r->blockOpen) {
-        r->blockKind = 0;
-        stream_open_block(r, "{\"type\":\"text\",\"text\":\"\"}");
-    }
-    emit_delta_text(r, "text_delta", "text", txt);
-    return r->c->dead ? 1 : 0;
-}
-
-static int gem_on_thinking(void *ctx, const char *txt) {
-    Req *r = ctx;
-    if (r->c->dead) return 1;
-    if (!txt || !*txt) return 0;
-    if (!r->stream) { sb_puts(&r->gemThink, txt); return 0; }
-    if (r->seeThink) {
-        if (r->blockOpen && !r->seeThinkBlk) stream_close_block(r);
-        if (!r->blockOpen) {
-            r->blockKind = 0;
-            r->seeThinkBlk = 1;
-            stream_open_block(r, "{\"type\":\"text\",\"text\":\"\"}");
-            emit_delta_text(r, "text_delta", "text", "*thinking*\n");
-        }
-        emit_delta_text(r, "text_delta", "text", txt);
-        return r->c->dead ? 1 : 0;
-    }
-    if (r->blockOpen && r->blockKind != 1) stream_close_block(r);
-    if (!r->blockOpen) {
-        r->blockKind = 1;
-        stream_open_block(r, "{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}");
-    }
-    emit_delta_text(r, "thinking_delta", "thinking", txt);
-    return r->c->dead ? 1 : 0;
-}
-
-static int gem_on_text(void *ctx, const char *txt) {
-    Req *r = ctx;
-    if (r->c->dead) return 1;
-    if (!txt || !*txt) return 0;
-    if (!r->nstops) return gem_emit_text(r, txt);
-    char *f = stop_filter(r, txt);
-    if (!f || !*f) { free(f); return 0; }
-    int ab = gem_emit_text(r, f);
-    free(f);
-    return ab;
-}
-
-static int gem_on_tool_call(void *ctx, const char *id, const char *name, const char *argsJson) {
-    Req *r = ctx;
-    if (r->c->dead) return 1;
-    r->stopTool = 1;
-    if (r->stream) {
-        emit_tool_use_sse(r, id, name, argsJson);
-        return r->c->dead ? 1 : 0;
-    }
-    if (!r->gemCalls) r->gemCalls = jarr_new();
-    JVal *b = jobj_new();
-    jobj_set(b, "type", jstr_new("tool_use"));
-    jobj_set(b, "id", jstr_new(id && *id ? id : "toolu_gem"));
-    jobj_set(b, "name", jstr_new(name ? name : ""));
-    JVal *inp = argsJson ? jparse(argsJson, strlen(argsJson)) : NULL;
-    jobj_set(b, "input", inp ? inp : jobj_new());
-    jarr_push(r->gemCalls, b);
-    return 0;
-}
-
-static void gem_on_usage(void *ctx, long inTok, long outTok) {
-    Req *r = ctx;
-    if (inTok > 0) r->inTok = inTok;
-    if (outTok > 0) r->gemOutTok = outTok;
-}
-
-static void gem_on_stop(void *ctx, const char *sr) {
-    Req *r = ctx;
-    if (sr && *sr) snprintf(r->upStop, sizeof r->upStop, "%s", sr);
-}
-
 // ---------- account selection ----------
 static ClaudeAcct *acct_for(size_t idx, JVal *acctJson) {
     pthread_mutex_lock(&g_mu);
@@ -2156,55 +2036,27 @@ static int acct_usable_locked(JVal *aj) {
     const char *st = jstr(jget(aj, "status"));
     if (st && !strcmp(st, "expired")) return 0;
     const char *tp = acctj_type(aj);
-    if (!strcmp(tp, "claude")) {
-        const char *sk = jstr(jget(aj, "sessionKey"));
-        return sk && *sk;
-    }
-    if (!strcmp(tp, "gemini")) {
-        const char *ak = jstr(jget(aj, "apiKey"));
-        const JVal *ck = jget(aj, "cookies");
-        return (ak && *ak) || (ck && ck->t == J_ARR && ck->len > 0);
-    }
-    if (!strcmp(tp, "chatgpt")) {
-        const JVal *ck = jget(aj, "cookies");
-        const char *at = jstr(jget(aj, "accessToken"));
-        return (ck && ck->t == J_ARR && ck->len > 0) || (at && *at);
-    }
-    if (!strcmp(tp, "oauth")) {
-        const char *tk = jstr(jget(aj, "token"));
-        return tk && *tk;
-    }
     if (!strcmp(tp, "aimode")) {
         const JVal *ck = jget(aj, "cookies");
-        return ck && ck->t == J_ARR && ck->len > 0;
+        const char *br = jstr(jget(aj, "bridge"));
+        // bridge-mode accounts carry no google.com cookies
+        return (ck && ck->t == J_ARR && ck->len > 0) || (br && *br);
     }
-    return !strcmp(tp, "agy") || !strcmp(tp, "devin");
+    return 0;
 }
 
-// provider ids come from order.json: claude, gemini, gemini_api, gemini_web,
-// agy, devin, chatgpt, oauth. "gemini" matches any gemini-type account;
-// gemini_api/gemini_web split on web-session vs apiKey.
+// provider ids come from order.json — aimode-only build: the only
+// provider id is "aimode", matching aimode-type accounts.
 static int provider_match(const char *pid, const char *tp, JVal *aj) {
-    if (!strcmp(pid, "gemini")) return !strcmp(tp, "gemini");
-    if (!strcmp(pid, "gemini_api")) {
-        if (strcmp(tp, "gemini")) return 0;
-        const char *ak = jstr(jget(aj, "apiKey"));
-        return ak && *ak && !geminiweb_is_web(aj);
-    }
-    if (!strcmp(pid, "gemini_web"))
-        return !strcmp(tp, "gemini") && geminiweb_is_web(aj);
-    if (openai_provider(pid)) {
-        if (strcmp(tp, "openai")) return 0;
-        const char *ap = jstr(jget(aj, "providerId"));
-        return ap && !strcmp(ap, pid);
-    }
-    return !strcmp(tp, pid);
+    (void)aj;
+    return !strcmp(pid, "aimode") && !strcmp(tp, "aimode");
 }
 
 static int try_pick_types(const char *const *types, size_t ntypes, const char *clientModel,
                           const char *modelOverride, int exactClaudeOpus, int strictModel,
                           ClaudeAcct **cap, char **modelOut,
                           int *thinkOut, char *thinkLevelOut, size_t tlCap) {
+    (void)exactClaudeOpus;
     if (!g_pool) return 0;
     JVal *accs = pool_accounts(g_pool);
     size_t n = accs->len;
@@ -2212,24 +2064,6 @@ static int try_pick_types(const char *const *types, size_t ntypes, const char *c
     pthread_mutex_lock(&g_mu);
     int start = g_rr;
     pthread_mutex_unlock(&g_mu);
-
-    // CTOK_CLAUDE_MAX: stable rank among non-expired claude accounts in pool
-    // order; accounts ranked >= cap are skipped for claude-type picks.
-    unsigned char crank_buf[512];
-    unsigned char *crank = NULL;
-    if (g_claudeMax > 0 && n <= sizeof crank_buf) {
-        crank = crank_buf;
-        memset(crank, 0, n);
-        int r = 0;
-        for (size_t i = 0; i < n; i++) {
-            JVal *aj2 = accs->items[i];
-            if (strcmp(acctj_type(aj2), "claude")) continue;
-            const char *st = jstr(jget(aj2, "status"));
-            if (st && !strcmp(st, "expired")) continue;
-            crank[i] = (unsigned char)(r < 255 ? r : 255);
-            r++;
-        }
-    }
 
     for (size_t k = 0; k < n; k++) {
         size_t idx = (size_t)((start + (int)k) % (int)n);
@@ -2246,10 +2080,8 @@ static int try_pick_types(const char *const *types, size_t ntypes, const char *c
         else if (!ctok_prov_available(tp)) skip = 1;   // translator dylib not loaded
         else if (acct_cd(ca) > now_ms()) skip = 1;
         else if (!acct_usable_locked(aj)) skip = 1;
-        else if (!strcmp(tp, "claude") && crank && crank[idx] >= g_claudeMax) skip = 1;
         // Explicit model request: only let providers that actually list it
-        // serve it. Providers that silently alias (chatgpt/oauth/claude)
-        // must not steal a request another provider can serve exactly.
+        // serve it.
         else if (strictModel && clientModel && strcmp(clientModel, "auto") &&
                  strcmp(clientModel, "pool") && !acct_has_model(aj, clientModel)) skip = 1;
         acct_unlock(ca);
@@ -2257,129 +2089,9 @@ static int try_pick_types(const char *const *types, size_t ntypes, const char *c
 
         const char *reqModel = clientModel;
         if (clientModel && (!strcmp(clientModel, "auto") || !strcmp(clientModel, "pool"))) {
-            if (!strcmp(tp, "claude")) reqModel = "claude-sonnet-4-5";
-            else if (!strcmp(tp, "gemini")) reqModel = "gemini-2.5-flash";
-            else if (!strcmp(tp, "agy")) reqModel = "gemini-4-hydrogen-high";
-            else if (!strcmp(tp, "devin")) reqModel = "swe-2-high";
-            else if (!strcmp(tp, "chatgpt")) reqModel = "gpt-5";
-            else if (!strcmp(tp, "oauth")) reqModel = "claude-sonnet-4-5";
-            else if (!strcmp(tp, "openai")) reqModel = "auto";
-            else if (!strcmp(tp, "aimode")) reqModel = "aimode-auto";
+            if (!strcmp(tp, "aimode")) reqModel = "aimode-auto";
             // order.json per-provider model override (auto/pool requests only)
             if (modelOverride && *modelOverride) reqModel = modelOverride;
-        }
-
-        if (!strcmp(tp, "claude")) {
-            char err[256] = {0};
-            if (acct_ready_upstream(ca, err, sizeof err)) {
-                char em[256]; acct_lock(ca); snprintf(em, sizeof em, "%s", acct_email(ca)); acct_unlock(ca);
-                fprintf(stderr, "[ctok] %s warmup failed: %s\n", em, err);
-                if (strstr(err, "account_session_invalid")) acct_set_status(ca, "expired");
-                else {
-                    acct_set_status(ca, "error"); acct_set_cd(ca, now_ms() + 120000);
-                    acct_lock(ca); jobj_set(acct_json(ca), "cdSrc", jstr_new("error")); acct_unlock(ca);
-                }
-                proxy_save_pool();
-                continue;
-            }
-            int think = 0;
-            char *m = acct_pick_model(ca, reqModel, &think);
-            if (!m) continue;
-            if (exactClaudeOpus && !strstr(m, "opus")) { free(m); continue; }
-            pthread_mutex_lock(&g_mu); g_rr = (int)((idx + 1) % n); pthread_mutex_unlock(&g_mu);
-            *cap = ca; *modelOut = m; *thinkOut = think;
-            if (thinkLevelOut && tlCap) thinkLevelOut[0] = 0;
-            return 1;
-        }
-
-        if (!strcmp(tp, "gemini")) {
-            char err[256] = {0};
-            int inv = 0, needRef = 0;
-            acct_lock(ca);
-            const JVal *ms = jget(aj, "models");
-            long mat = jnum(jget(aj, "modelsAt"), 0);
-            if (!ms || ms->t != J_ARR || !ms->len || now_ms() - mat > 600000) needRef = 1;
-            int rc = needRef ? gemini_refresh_models(aj, &inv, err, sizeof err) : 0;
-            int think = 0;
-            char *m = NULL;
-            // auto/pool: prefer the account's best available model
-            // (returns NULL for web-session accounts -> falls through)
-            if (rc == 0 && clientModel &&
-                (!strcmp(clientModel, "auto") || !strcmp(clientModel, "pool"))) {
-                m = gemini_best_model(aj, err, sizeof err);
-                if (m && thinkLevelOut && tlCap) thinkLevelOut[0] = 0;
-            }
-            if (!m && rc == 0)
-                m = gemini_pick_model(aj, reqModel, &think, thinkLevelOut, tlCap);
-            acct_unlock(ca);
-            if (rc) {
-                char em[256]; acct_lock(ca); snprintf(em, sizeof em, "%s", acct_email(ca)); acct_unlock(ca);
-                fprintf(stderr, "[ctok] %s models refresh failed: %s\n", em, err);
-                if (inv) acct_set_status(ca, "expired");
-                else {
-                    acct_set_status(ca, "error"); acct_set_cd(ca, now_ms() + 120000);
-                    acct_lock(ca); jobj_set(aj, "cdSrc", jstr_new("error")); acct_unlock(ca);
-                }
-                proxy_save_pool();
-                continue;
-            }
-            if (!m) continue;
-            pthread_mutex_lock(&g_mu); g_rr = (int)((idx + 1) % n); pthread_mutex_unlock(&g_mu);
-            *cap = ca; *modelOut = m; *thinkOut = think;
-            return 1;
-        }
-
-        if (!strcmp(tp, "agy") || !strcmp(tp, "devin")) {
-            char err[256] = {0};
-            int needRef = 0;
-            acct_lock(ca);
-            const JVal *ms = jget(aj, "models");
-            long mat = jnum(jget(aj, "modelsAt"), 0);
-            if (!ms || ms->t != J_ARR || !ms->len || now_ms() - mat > 6 * 3600000L) needRef = 1;
-            int rc = needRef ? acp_refresh_models(aj, err, sizeof err) : 0;
-            int think = 0;
-            char *m = rc == 0 ? acp_pick_model(aj, reqModel, &think) : NULL;
-            acct_unlock(ca);
-            if (rc) {
-                fprintf(stderr, "[ctok] %s refresh failed: %s\n", tp, err);
-                acct_set_status(ca, "error"); acct_set_cd(ca, now_ms() + 120000);
-                acct_lock(ca); jobj_set(aj, "cdSrc", jstr_new("error")); acct_unlock(ca);
-                proxy_save_pool();
-                continue;
-            }
-            if (!m) continue;
-            pthread_mutex_lock(&g_mu); g_rr = (int)((idx + 1) % n); pthread_mutex_unlock(&g_mu);
-            *cap = ca; *modelOut = m; *thinkOut = think;
-            if (thinkLevelOut && tlCap) thinkLevelOut[0] = 0;
-            return 1;
-        }
-
-        if (!strcmp(tp, "chatgpt")) {
-            char err[256] = {0};
-            int needRef = 0;
-            acct_lock(ca);
-            const JVal *ms = jget(aj, "models");
-            long mat = jnum(jget(aj, "modelsAt"), 0);
-            if (!ms || ms->t != J_ARR || !ms->len || now_ms() - mat > 6 * 3600000L) needRef = 1;
-            int rc = needRef ? chatgpt_refresh_models(aj, err, sizeof err) : 0;
-            int think = 0;
-            char *m = rc == 0 ? chatgpt_pick_model(aj, reqModel, &think) : NULL;
-            acct_unlock(ca);
-            if (rc) {
-                fprintf(stderr, "[ctok] chatgpt account refresh failed: %s\n", err);
-                if (strstr(err, "account_session_invalid")) acct_set_status(ca, "expired");
-                else {
-                    acct_set_status(ca, "error"); acct_set_cd(ca, now_ms() + 120000);
-                    acct_lock(ca); jobj_set(aj, "cdSrc", jstr_new("error")); acct_unlock(ca);
-                }
-                proxy_save_pool();
-                continue;
-            }
-            if (!m) continue;
-            pthread_mutex_lock(&g_mu); g_rr = (int)((idx + 1) % n); pthread_mutex_unlock(&g_mu);
-            *cap = ca; *modelOut = m; *thinkOut = think;
-            if (thinkLevelOut && tlCap) thinkLevelOut[0] = 0;
-            return 1;
         }
 
         if (!strcmp(tp, "aimode")) {
@@ -2409,55 +2121,14 @@ static int try_pick_types(const char *const *types, size_t ntypes, const char *c
             if (thinkLevelOut && tlCap) thinkLevelOut[0] = 0;
             return 1;
         }
-
-        if (!strcmp(tp, "openai")) {
-            char err[256] = {0};
-            int needRef = 0;
-            acct_lock(ca);
-            const JVal *ms = jget(aj, "models");
-            long mat = jnum(jget(aj, "modelsAt"), 0);
-            if (!ms || ms->t != J_ARR || !ms->len || now_ms() - mat > 600000) needRef = 1;
-            int rc = needRef ? openai_refresh_models(aj, err, sizeof err) : 0;
-            char *m = rc == 0 ? openai_pick_model(aj, reqModel) : NULL;
-            acct_unlock(ca);
-            if (rc) {
-                fprintf(stderr, "[ctok] %s models refresh failed: %s\n", tp, err);
-                acct_set_status(ca, "error"); acct_set_cd(ca, now_ms() + 120000);
-                acct_lock(ca); jobj_set(aj, "cdSrc", jstr_new("error")); acct_unlock(ca);
-                proxy_save_pool();
-                continue;
-            }
-            if (!m) continue;
-            pthread_mutex_lock(&g_mu); g_rr = (int)((idx + 1) % n); pthread_mutex_unlock(&g_mu);
-            *cap = ca; *modelOut = m; *thinkOut = 0;
-            if (thinkLevelOut && tlCap) thinkLevelOut[0] = 0;
-            return 1;
-        }
-
-        if (!strcmp(tp, "oauth")) {
-            // last-resort provider: no warmup/models gate, straight to api.anthropic.com
-            char *m = oauth_pick_model(reqModel);
-            if (!m) continue;
-            pthread_mutex_lock(&g_mu); g_rr = (int)((idx + 1) % n); pthread_mutex_unlock(&g_mu);
-            *cap = ca; *modelOut = m; *thinkOut = 0;
-            if (thinkLevelOut && tlCap) thinkLevelOut[0] = 0;
-            return 1;
-        }
     }
     return 0;
 }
 
-// strip a leading "<provider>:" routing prefix (claude:, gemini:, agy:, ...)
-// so pick functions see the bare model id. Only known provider names are
-// stripped — "gemini-2.5-pro" etc. have no colon and pass through.
+// strip a leading "<provider>:" routing prefix so pick functions see the
+// bare model id. Only "aimode" is a provider prefix in this build.
 static const char *strip_provider_prefix(const char *m) {
-    static const char *names[] = {
-        "claude", "gemini", "gemini-web", "chatgpt", "oauth", "agy", "devin", "aimode", NULL
-    };
-    for (int i = 0; names[i]; i++) {
-        size_t l = strlen(names[i]);
-        if (!strncmp(m, names[i], l) && m[l] == ':') return m + l + 1;
-    }
+    if (!strncmp(m, "aimode:", 7)) return m + 7;
     return m;
 }
 
@@ -2538,15 +2209,6 @@ static int try_route_entries(const OrderEntry *ents, int n, const char *prio,
     }
     for (int i = 0; i < n; i++) {
         if (prio && *prio && !strcmp(ents[i].provider, prio)) continue;
-        // fabrication cooldown: gemini_web auto-removed while hot
-        if (!strcmp(ents[i].provider, "gemini_web") && g_gwFabCd &&
-            time(NULL) < g_gwFabCd) {
-            if (!g_gwFabLogged) {
-                g_gwFabLogged = 1;
-                fprintf(stderr, "[ctok] gemini_web in fabrication cooldown — skipped\n");
-            }
-            continue;
-        }
         const char *t[] = { ents[i].provider };
         if (try_pick_types(t, 1, mForPick, ents[i].model, 0, strict,
                            cap, modelOut, thinkOut, thinkLevelOut, tlCap)) {
@@ -2573,9 +2235,9 @@ static int pick_account(const char *clientModel, const char *prio,
                         int *thinkOut, char *thinkLevelOut, size_t tlCap,
                         char *usedProv, size_t upCap, int shim) {
     if (!g_pool) return 0;
-    const char *m = (clientModel && *clientModel) ? clientModel : "claude-sonnet-4-5";
+    const char *m = (clientModel && *clientModel) ? clientModel : "auto";
 
-    // single-provider pinning (gemini-cli port): skip order.json entirely
+    // single-provider pinning: skip order.json entirely
     if (g_onlyProvider[0]) {
         OrderEntry e; memset(&e, 0, sizeof e);
         snprintf(e.provider, sizeof e.provider, "%s", g_onlyProvider);
@@ -2589,40 +2251,8 @@ static int pick_account(const char *clientModel, const char *prio,
 
     OrderEntry ents[16];
     int n = order_resolve(m, ents, 16);
-    if (shim && n > 1) {
-        // Loopback shim clients (agy/gemini-cli) re-send their whole context
-        // every call and retry hard on empty output — put the fast native API
-        // first, demote web-scraping providers, and keep aimode last (its
-        // URL-length prompt cap would truncate large contexts).
-        OrderEntry re[16]; int m2 = 0;
-        for (int i = 0; i < n; i++)
-            if (!strcmp(ents[i].provider, "gemini_api")) re[m2++] = ents[i];
-        for (int i = 0; i < n; i++)
-            if (strcmp(ents[i].provider, "gemini_api") &&
-                strcmp(ents[i].provider, "gemini_web") &&
-                strcmp(ents[i].provider, "aimode") &&
-                strcmp(ents[i].provider, "agy") &&
-                strcmp(ents[i].provider, "devin")) re[m2++] = ents[i];
-        // slow/web-scraping and self-referential providers go last, in route order
-        for (int i = 0; i < n; i++)
-            if (!strcmp(ents[i].provider, "gemini_web") ||
-                !strcmp(ents[i].provider, "aimode") ||
-                !strcmp(ents[i].provider, "agy") ||
-                !strcmp(ents[i].provider, "devin")) re[m2++] = ents[i];
-        memcpy(ents, re, sizeof(OrderEntry) * m2);
-        n = m2;
-    }
-    if (!n) {
-        // OpenAI-compatible providers are routed by "<id>:" or bare "<id>".
-        char pid[64] = {0};
-        const char *colon = strchr(m, ':');
-        if (colon) snprintf(pid, sizeof pid, "%.*s", (int)(colon - m), m);
-        else snprintf(pid, sizeof pid, "%s", m);
-        if (!openai_provider(pid)) return 0;
-        snprintf(ents[0].provider, sizeof ents[0].provider, "%s", pid);
-        ents[0].model[0] = 0;
-        n = 1;
-    }
+    (void)shim;
+    if (!n) return 0;
     const char *mForPick = strip_provider_prefix(m);
     int explicit = strcmp(m, "auto") && strcmp(m, "pool");
     if (ctok_dbg()) {
@@ -2630,10 +2260,9 @@ static int pick_account(const char *clientModel, const char *prio,
         for (int i = 0; i < n; i++) fprintf(stderr, " %s", ents[i].provider);
         fprintf(stderr, "\n");
     }
-    // shim clients (agy/gemini-cli) only need a working tool-capable model —
-    // the exact upstream id is invisible to them, so skip the strict
-    // catalog-match pass and let fast fallback providers (claude/chatgpt)
-    // serve when the gemini pools are exhausted.
+    // shim clients only need a working tool-capable model — the exact
+    // upstream id is invisible to them, so skip the strict catalog-match
+    // pass and let the fallback chain serve when the catalog is stale.
     int strict = explicit && pool_has_model(mForPick) && !shim;
     if (strict && ctok_dbg())
         fprintf(stderr, "[ctok] model %s: strict provider match\n", mForPick);
@@ -2725,17 +2354,13 @@ static void json_err(Client *c, long code, const char *msg) {
 static int try_complete(Req *r, ClaudeAcct *ca, const char *model, int think,
                         const char *thinkLevel, const char *promptText, JVal *opts,
                         char *err, size_t errlen, int *invalidKey) {
+    (void)think; (void)thinkLevel;
     UpCtx u = { r, 0 };
     ClaudeCB cb = { &u, upstream_on_event, NULL };
-    GeminiCB gcb = { r, gem_on_thinking, gem_on_text, gem_on_tool_call, gem_on_usage, gem_on_stop };
     long hs = 0;
     if (invalidKey) *invalidKey = 0;
     // retries only happen when nothing was emitted; reset stop-seq state
     sb_free(&r->pend); sb_init(&r->pend);
-    sb_free(&r->gemThink); sb_init(&r->gemThink);
-    if (r->gemCalls) { jfree(r->gemCalls); r->gemCalls = NULL; }
-    r->gemOutTok = 0;
-    r->usedNativeGemini = 0;
     r->retryAfterMs = 0;
     r->stopHit = 0; r->stopSeq[0] = 0;
     // per-attempt upstream/tag state: a retry after upstream refusal must not
@@ -2751,29 +2376,11 @@ static int try_complete(Req *r, ClaudeAcct *ca, const char *model, int think,
     acct_unlock(ca);
 
     int rc = -1;
-    if (!strcmp(tp, "gemini")) {
-        r->usedNativeGemini = 1;
-        rc = gemini_complete(acct_json(ca), model, think, thinkLevel, r->req, promptText, &gcb,
-                             err, errlen, &hs, &r->retryAfterMs, invalidKey);
-        if (rc == 0 && r->pend.n && !r->stopHit) {
-            char *f = sb_steal(&r->pend);
-            gem_emit_text(r, f);
-            free(f);
-        }
-        return rc;
-    }
-    if (!strcmp(tp, "agy") || !strcmp(tp, "devin")) {
-        rc = acp_complete(acct_json(ca), model, think, promptText, jget(r->req, "tools"), &cb, err, errlen, &r->retryAfterMs);
-    } else if (!strcmp(tp, "chatgpt")) {
-        rc = chatgpt_complete(acct_json(ca), model, promptText, opts, &cb, err, errlen, &hs, &r->retryAfterMs);
-    } else if (!strcmp(tp, "aimode")) {
+    if (!strcmp(tp, "aimode")) {
         rc = aimode_complete(acct_json(ca), model, promptText, opts, &cb, err, errlen, &hs, &r->retryAfterMs);
-    } else if (!strcmp(tp, "oauth")) {
-        rc = oauth_complete(acct_json(ca), model, promptText, opts, &cb, err, errlen, &hs, &r->retryAfterMs, invalidKey);
-    } else if (!strcmp(tp, "openai")) {
-        rc = openai_complete(acct_json(ca), model, promptText, opts, &cb, err, errlen, &hs, &r->retryAfterMs, invalidKey);
     } else {
-        rc = acct_complete(ca, model, think, promptText, opts, &cb, err, errlen, &hs);
+        snprintf(err, errlen, "no provider for account type %s", tp);
+        rc = -1;
     }
     if (rc == 0) {
         if (r->pend.n && !r->stopHit) {
@@ -2855,7 +2462,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     JVal *req = jparse(body, blen);
     if (!req) { json_err(c, 400, "invalid JSON body"); return; }
     const char *model = jstr(jget(req, "model"));
-    if (!model || !*model) model = "claude-sonnet-4-5";
+    if (!model || !*model) model = "auto";
     // "raw": true / "raw_output": true / "ctok_raw": true -> respond with
     // text/plain containing the model's raw output instead of Anthropic JSON
     int rawOut = jbool(jget(req, "raw"), 0) || jbool(jget(req, "raw_output"), 0) ||
@@ -2992,7 +2599,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     if (prio) snprintf(r.prio, sizeof r.prio, "%s", prio);
     r.inTok = inTok; r.maxResetMs = 0; r.blockOpen = 0; r.blockIdx = 0;
     r.language[0] = 0; strcpy(r.language, "md");
-    sb_init(&r.raw); sb_init(&r.utf); sb_init(&r.pend); sb_init(&r.gemThink); sb_init(&r.jw);
+    sb_init(&r.raw); sb_init(&r.utf); sb_init(&r.pend); sb_init(&r.jw);
     const JVal *ss = jget(req, "stop_sequences");
     if (ss && ss->t == J_ARR) {
         for (size_t i = 0; i < ss->len && r.nstops < 8; i++) {
@@ -3123,9 +2730,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             }
             // non-stream parses at response-build time — detect tool-call
             // failures now so they can be rejected and retried with feedback
-            int gemHasNative = r.gemCalls && r.gemCalls->t == J_ARR && r.gemCalls->len;
-            if (!r.toolBad && !r.stream && hasTools &&
-                (!r.usedNativeGemini || !gemHasNative)) {
+            if (!r.toolBad && !r.stream && hasTools) {
                 const char *seg = r.raw.b ? r.raw.b + rawBefore : "";
                 size_t sl = r.raw.n - rawBefore;
                 char *segc = strndup(seg, sl);
@@ -3271,7 +2876,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                 r.servedModel[0] ? r.servedModel : "?", em);
     }
 
-    long outTok = r.gemOutTok > 0 ? r.gemOutTok : est_tokens(r.raw.b ? r.raw.b : "");
+    long outTok = est_tokens(r.raw.b ? r.raw.b : "");
     const char *stop = r.stopTool ? "tool_use" : (r.stopHit ? "stop_sequence" : "end_turn");
     // propagate real upstream stop reasons (refusal, max_tokens, pause_turn, ...)
     // when our own DSL parsing didn't already decide the outcome
@@ -3332,70 +2937,11 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                 sprintf(rawTextBuf, "%s\n\n%s", r.prioNote, rawText);
                 rawText = rawTextBuf;
             }
-            int gemHasNative = r.gemCalls && r.gemCalls->t == J_ARR && r.gemCalls->len;
-            if (r.usedNativeGemini && (!hasTools || gemHasNative)) {
-                if (r.gemThink.b && r.gemThink.n) {
-                    char *thClean = utf8_clean_str(r.gemThink.b, r.gemThink.n);
-                    if (thClean && *thClean) {
-                        JVal *b = jobj_new();
-                        if (r.seeThink) {
-                            SB tb; sb_init(&tb);
-                            sb_puts(&tb, "*thinking*\n"); sb_puts(&tb, thClean);
-                            sb_puts(&tb, "\n*end thinking*\n");
-                            char *tt = sb_steal(&tb);
-                            jobj_set(b, "type", jstr_new("text"));
-                            jobj_set(b, "text", jstr_new(tt));
-                            free(tt);
-                        } else {
-                            jobj_set(b, "type", jstr_new("thinking"));
-                            jobj_set(b, "thinking", jstr_new(thClean));
-                            jobj_set(b, "signature", jstr_new(""));
-                        }
-                        jarr_push(content, b);
-                    }
-                    free(thClean);
-                }
-                if (*rawText) {
-                    JVal *b = jobj_new();
-                    jobj_set(b, "type", jstr_new("text"));
-                    jobj_set(b, "text", jstr_new(rawText));
-                    jarr_push(content, b);
-                }
-                if (r.gemCalls && r.gemCalls->t == J_ARR && r.gemCalls->len) {
-                    for (size_t i = 0; i < r.gemCalls->len; i++) {
-                        jarr_push(content, r.gemCalls->items[i]);
-                        r.gemCalls->items[i] = NULL;
-                    }
-                    r.gemCalls->len = 0;
-                    stop = "tool_use";
-                }
-            } else if (hasTools) {
+            if (hasTools) {
                 JVal *parsed = tp_parse_tolerant(rawText);
                 const char *tf = jstr(jget(parsed, "tool_fail"));
                 if (tf && !r.toolBadWhy[0])
                     snprintf(r.toolBadWhy, sizeof r.toolBadWhy, "%s", tf);
-                // gemini providers deliver thinking via parts, not <think> DSL
-                if (r.usedNativeGemini && r.gemThink.b && r.gemThink.n) {
-                    char *thClean = utf8_clean_str(r.gemThink.b, r.gemThink.n);
-                    if (thClean && *thClean) {
-                        JVal *b = jobj_new();
-                        if (r.seeThink) {
-                            SB tb; sb_init(&tb);
-                            sb_puts(&tb, "*thinking*\n"); sb_puts(&tb, thClean);
-                            sb_puts(&tb, "\n*end thinking*\n");
-                            char *tt = sb_steal(&tb);
-                            jobj_set(b, "type", jstr_new("text"));
-                            jobj_set(b, "text", jstr_new(tt));
-                            free(tt);
-                        } else {
-                            jobj_set(b, "type", jstr_new("thinking"));
-                            jobj_set(b, "thinking", jstr_new(thClean));
-                            jobj_set(b, "signature", jstr_new(""));
-                        }
-                        jarr_push(content, b);
-                    }
-                    free(thClean);
-                }
                 const char *th = jstr(jget(parsed, "thinking"));
                 if (th && *th) {
                     JVal *b = jobj_new();
@@ -3509,22 +3055,6 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
         }
     }
 
-    // gemini-web fabrication guard: a tool-carrying request it served with no
-    // tool_use emitted is confabulation — count strikes, cool it down at 3.
-    // Shim-originated requests (agy/gemini-cli via the gemini API shim) are
-    // exempt: they always carry their full toolset, so plain-text answers to
-    // simple prompts are normal, not fabrication.
-    if (r.hasTools && r.provider[0] && !strcmp(r.provider, "gemini_web") &&
-        !r.shim && !r.stopTool && !(r.gemCalls && r.gemCalls->len)) {
-        g_gwFabStrikes++;
-        if (g_gwFabStrikes >= 3 && (!g_gwFabCd || time(NULL) >= g_gwFabCd)) {
-            g_gwFabCd = time(NULL) + 3600;
-            g_gwFabLogged = 0;
-            fprintf(stderr, "[ctok] gemini_web fabricated %d tool responses — cooling down 1h\n",
-                    g_gwFabStrikes);
-        }
-    }
-
     // request log: one block per /v1/messages call
     {
         char em[256] = "-";
@@ -3553,8 +3083,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     }
 
     if (r.tp) tp_free(r.tp);
-    sb_free(&r.raw); sb_free(&r.utf); sb_free(&r.pend); sb_free(&r.gemThink); sb_free(&r.jw);
-    if (r.gemCalls) jfree(r.gemCalls);
+    sb_free(&r.raw); sb_free(&r.utf); sb_free(&r.pend); sb_free(&r.jw);
     for (int i = 0; i < r.nstops; i++) free(r.stops[i]);
     free(r.stops);
     free(promptText);
@@ -4430,9 +3959,9 @@ static void proxy_route(Client *c, const char *method, const char *path,
     }
 }
 
-// background warmer: acct_ready_upstream early-outs when warmAt/modelsAt are
-// fresh, so calling it on a timer keeps every account's upstream session hot
-// and pick_account never stalls a request on warmup/account-info fetches
+// background warmer: aimode_refresh_models early-outs when modelsAt is
+// fresh, so calling it on a timer keeps every account's shell-page tokens
+// hot and pick_account never stalls a request on a token scrape
 static void *prewarm_thread(void *arg) {
     (void)arg;
     for (;;) {
@@ -4451,59 +3980,20 @@ static void *prewarm_thread(void *arg) {
                 const JVal *ms = jget(aj, "models");
                 int hasModels = ms && ms->t == J_ARR && ms->len > 0;
                 long mat = jnum(jget(aj, "modelsAt"), 0);
-                // Mirror the request-path freshness windows so a request never
-                // stalls on a stale catalog refresh.
-                int needRef = 0;
-                if (!strcmp(tp, "gemini") || !strcmp(tp, "openai"))
-                    needRef = !hasModels || now - mat > 600000;
-                else if (!strcmp(tp, "agy") || !strcmp(tp, "devin") || !strcmp(tp, "chatgpt") || !strcmp(tp, "aimode"))
-                    needRef = !hasModels || now - mat > 6 * 3600000L;
-                // Probe gemini's best model in the background: a request would
-                // otherwise pay up to 8 sequential 1-token probes. Retry a
-                // failed probe at most every 10 minutes.
-                int wantBest = !needRef && !strcmp(tp, "gemini") &&
-                               !geminiweb_is_web(aj) && hasModels &&
-                               !jstr(jget(aj, "bestModel")) &&
-                               now - jnum(jget(aj, "bestTriedAt"), 0) > 600000;
-                JVal *snap = NULL;
-                if (wantBest) {
-                    char *dump = jdump(aj);
-                    if (dump) { snap = jparse(dump, strlen(dump)); free(dump); }
-                }
+                int needRef = !strcmp(tp, "aimode") &&
+                              (!hasModels || now - mat > 6 * 3600000L);
                 acct_unlock(ca);
-                if (skip) { if (snap) jfree(snap); continue; }
+                if (skip || !needRef) continue;
                 char err[256] = {0};
-                if (!strcmp(tp, "claude")) {
-                    if (acct_ready_upstream(ca, err, sizeof err)) {
-                        char em[256];
-                        acct_lock(ca); snprintf(em, sizeof em, "%s", acct_email(ca)); acct_unlock(ca);
-                        fprintf(stderr, "[ctok] prewarm %s: %s\n", em, err);
-                        if (strstr(err, "account_session_invalid")) {
-                            acct_set_status(ca, "expired");
-                            proxy_save_pool();
-                        }
+                acct_lock(ca);
+                int rc = aimode_refresh_models(aj, err, sizeof err);
+                acct_unlock(ca);
+                if (rc) {
+                    fprintf(stderr, "[ctok] prewarm aimode: %s\n", err);
+                    if (strstr(err, "account_session_invalid")) {
+                        acct_set_status(ca, "expired");
+                        proxy_save_pool();
                     }
-                } else if (needRef) {
-                    acct_lock(ca);
-                    int inv = 0;
-                    if (!strcmp(tp, "gemini")) gemini_refresh_models(aj, &inv, err, sizeof err);
-                    else if (!strcmp(tp, "agy") || !strcmp(tp, "devin")) acp_refresh_models(aj, err, sizeof err);
-                    else if (!strcmp(tp, "chatgpt")) chatgpt_refresh_models(aj, err, sizeof err);
-                    else if (!strcmp(tp, "aimode")) aimode_refresh_models(aj, err, sizeof err);
-                    else if (!strcmp(tp, "openai")) openai_refresh_models(aj, err, sizeof err);
-                    acct_unlock(ca);
-                }
-                if (snap) {
-                    char berr[256] = {0};
-                    char *best = gemini_best_probe(snap, berr, sizeof berr);
-                    jfree(snap);
-                    acct_lock(ca);
-                    jobj_set(aj, "bestTriedAt", jnum_new((double)now_ms()));
-                    if (best) jobj_set(aj, "bestModel", jstr_new(best));
-                    acct_unlock(ca);
-                    if (best && ctok_dbg())
-                        fprintf(stderr, "[ctok] prewarm gemini best model: %s\n", best);
-                    free(best);
                 }
             }
         }
@@ -4520,8 +4010,6 @@ int proxy_serve(int port, char *err, size_t errlen) {
     if (pm && *pm) snprintf(g_pinModel, sizeof g_pinModel, "%s", pm);
     const char *bd = getenv("CTOK_BIND");
     if (bd && *bd) snprintf(g_bind, sizeof g_bind, "%s", bd);
-    const char *cm = getenv("CTOK_CLAUDE_MAX");
-    if (cm) g_claudeMax = atoi(cm);
     g_fast = getenv("CTOK_FAST") ? 1 : 0;
     // init account wrappers count
     if (g_pool) {
