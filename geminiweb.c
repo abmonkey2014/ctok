@@ -531,107 +531,197 @@ int geminiweb_refresh_models(JVal *acctJson, char *err, size_t errlen) {
     jobj_set(acctJson, "gwTier", jnum_new((double)tier));
 
     // model catalog otAQ7b, req "[1]", hl fixed "en"
+    // CTOK_GW_CATREQ overrides the req payload for catalog probing
+    const char *catreq = getenv("CTOK_GW_CATREQ");
+    if (!catreq || !*catreq) catreq = "[1]";
     JVec c = {0};
     char berr[256] = {0};
-    if (gw_batchexecute(acctJson, "otAQ7b", "[1]", "/app", "en", collect_cb, &c, berr, sizeof berr)) {
+    if (gw_batchexecute(acctJson, "otAQ7b", catreq, "/app", "en", collect_cb, &c, berr, sizeof berr)) {
         for (size_t i = 0; i < c.len; i++) jfree(c.items[i]);
         free(c.items);
         snprintf(err, errlen, "%s", berr[0] ? berr : "model catalog failed");
         return -1;
     }
-    const JVal *payload = NULL;
-    for (size_t i = 0; i < c.len; i++) {
-        const JVal *p = as_catalog(c.items[i]);
-        if (p) { payload = c.items[i]; break; }   // keep ownership in c
-    }
-    if (!payload) {
-        for (size_t i = 0; i < c.len; i++) jfree(c.items[i]);
-        free(c.items);
-        snprintf(err, errlen, "model catalog empty");
-        return -1;
-    }
-
-    // NOTE: payload[14] status codes (1016 etc.) appear on working sessions —
-    // the catalog rows themselves are the authoritative signal.
-    long defMode = jnum(jarr_at(payload, 0), 0);
-    jobj_set(acctJson, "gwDefMode", jnum_new((double)defMode));
-
-    // thinking levels: payload[24] entries [HEADER,LEVELS,null,[SURFACE]]
+    // collect EVERY catalog-shaped payload — an account can return more than
+    // one (per-surface catalogs); taking only the first used to hide models
+    int dbg = getenv("CTOK_DEBUG") != NULL;
     JVal *thinkMap = jobj_new();
-    const JVal *pol = jarr_at(payload, 24);
-    if (pol && pol->t == J_ARR) {
-        for (size_t i = 0; i < pol->len; i++) {
-            const JVal *e = pol->items[i];
-            if (!e || e->t != J_ARR || e->len < 4) continue;
-            const JVal *hdr = jarr_at(e, 0);
-            const JVal *lv = jarr_at(e, 1);
-            const JVal *sf = jarr_at(e, 3);
-            if (!hdr || !lv || !sf) continue;
-            int isChat = 0;
-            if (sf->t == J_ARR) for (size_t k = 0; k < sf->len; k++)
-                if (jnum(sf->items[k], -1) == 1) isChat = 1;
-            if (!isChat) continue;
-            long mode = jnum(jarr_at(hdr, 1), -1);
-            if (mode < 0) continue;
-            char mk[16]; snprintf(mk, sizeof mk, "%ld", mode);
-            JVal *arr = jarr_new();
-            if (lv->t == J_ARR) {
-                for (size_t k = 0; k < lv->len; k++) {
-                    const JVal *le = lv->items[k];
-                    if (!le || le->t != J_ARR || le->len < 2) continue;
-                    const char *nm = jstr(jarr_at(le, 1));
-                    long num = jnum(jarr_at(le, 0), -1);
-                    if (!nm || num < 0) continue;
-                    JVal *lo = jobj_new();
-                    jobj_set(lo, "n", jnum_new((double)num));
-                    jobj_set(lo, "name", jstr_new(nm));
-                    jarr_push(arr, lo);
-                }
-            }
-            if (arr->len) jobj_set(thinkMap, mk, arr); else jfree(arr);
-        }
-    }
-    jobj_set(acctJson, "gwThink", thinkMap);
-
+    JVal *out = jarr_new();
     long ctx = 32768;
     if (tier == 2 || tier == 3 || tier == 6) ctx = 1048576;
     else if (tier == 4) ctx = 131072;
 
-    const JVal *rows = jarr_at(payload, 15);
-    JVal *out = jarr_new();
-    const char *defId = NULL;
+    int gotCatalog = 0;
     char defIdBuf[160] = "";
-    if (rows && rows->t == J_ARR) {
-        for (size_t i = 0; i < rows->len; i++) {
-            const JVal *row = rows->items[i];
-            if (!row || row->t != J_ARR || row->len < 20) continue;
-            const char *hash = jstr(jarr_at(row, 0));
-            const char *disp = jstr(jarr_at(row, 19));
-            if (!disp || !*disp) disp = jstr(jarr_at(row, 11));
-            if (!disp || !*disp) disp = jstr(jarr_at(row, 12));
-            long mode = jnum(jarr_at(row, 17), -1);
-            if (!hash || !disp || mode < 0) continue;
-            char *id = norm_model_id(disp);
-            JVal *mo = jobj_new();
-            jobj_set(mo, "id", jstr_new(id));
-            jobj_set(mo, "name", jstr_new(disp));
-            jobj_set(mo, "hash", jstr_new(hash));
-            jobj_set(mo, "mode", jnum_new((double)mode));
-            jobj_set(mo, "thinking", jbool_new(1));
-            jobj_set(mo, "ctx", jnum_new((double)ctx));
-            jarr_push(out, mo);
-            if (mode == defMode && !defId) { defId = id; snprintf(defIdBuf, sizeof defIdBuf, "%s", id); }
-            free(id);
+    char defHashBuf[80] = "";
+    for (size_t pi = 0; pi < c.len; pi++) {
+        const JVal *payload = as_catalog(c.items[pi]);
+        if (!payload) continue;
+        gotCatalog = 1;
+
+        // NOTE: payload[14] status codes (1016 etc.) appear on working sessions —
+        // the catalog rows themselves are the authoritative signal.
+        if (!*defIdBuf) {
+            long defMode = jnum(jarr_at(payload, 0), 0);
+            jobj_set(acctJson, "gwDefMode", jnum_new((double)defMode));
         }
+
+        // thinking levels: payload[24] entries [HEADER,LEVELS,null,[SURFACE]]
+        const JVal *pol = jarr_at(payload, 24);
+        if (pol && pol->t == J_ARR) {
+            for (size_t i = 0; i < pol->len; i++) {
+                const JVal *e = pol->items[i];
+                if (!e || e->t != J_ARR || e->len < 4) continue;
+                const JVal *hdr = jarr_at(e, 0);
+                const JVal *lv = jarr_at(e, 1);
+                const JVal *sf = jarr_at(e, 3);
+                if (!hdr || !lv || !sf) continue;
+                int isChat = 0;
+                if (sf->t == J_ARR) for (size_t k = 0; k < sf->len; k++)
+                    if (jnum(sf->items[k], -1) == 1) isChat = 1;
+                if (!isChat) continue;
+                long mode = jnum(jarr_at(hdr, 1), -1);
+                if (mode < 0) continue;
+                char mk[16]; snprintf(mk, sizeof mk, "%ld", mode);
+                if (jget(thinkMap, mk)) continue;   // first catalog wins per mode
+                JVal *arr = jarr_new();
+                if (lv->t == J_ARR) {
+                    for (size_t k = 0; k < lv->len; k++) {
+                        const JVal *le = lv->items[k];
+                        if (!le || le->t != J_ARR || le->len < 2) continue;
+                        const char *nm = jstr(jarr_at(le, 1));
+                        long num = jnum(jarr_at(le, 0), -1);
+                        if (!nm || num < 0) continue;
+                        JVal *lo = jobj_new();
+                        jobj_set(lo, "n", jnum_new((double)num));
+                        jobj_set(lo, "name", jstr_new(nm));
+                        jarr_push(arr, lo);
+                    }
+                }
+                if (arr->len) jobj_set(thinkMap, mk, arr); else jfree(arr);
+            }
+        }
+
+        const JVal *rows = jarr_at(payload, 15);
+        long defMode = jnum(jarr_at(payload, 0), 0);
+        if (dbg && rows && rows->t == J_ARR) {
+            fprintf(stderr, "[gw] catalog payload %zu: %zu rows (defMode=%ld)\n",
+                    pi, rows->len, defMode);
+            size_t dump = rows->len < 40 ? rows->len : 40;
+            for (size_t i = 0; i < dump; i++) {
+                const JVal *row = rows->items[i];
+                if (!row || row->t != J_ARR) continue;
+                fprintf(stderr, "  row%zu len=%zu h=%s m=%ld d19=%s d11=%s d12=%s\n", i,
+                        row->len,
+                        jstr(jarr_at(row, 0)) ? jstr(jarr_at(row, 0)) : "-",
+                        jnum(jarr_at(row, 17), -1),
+                        jstr(jarr_at(row, 19)) ? jstr(jarr_at(row, 19)) : "-",
+                        jstr(jarr_at(row, 11)) ? jstr(jarr_at(row, 11)) : "-",
+                        jstr(jarr_at(row, 12)) ? jstr(jarr_at(row, 12)) : "-");
+            }
+        }
+        if (rows && rows->t == J_ARR) {
+            for (size_t i = 0; i < rows->len; i++) {
+                const JVal *row = rows->items[i];
+                if (!row || row->t != J_ARR || row->len < 20) continue;
+                const char *hash = jstr(jarr_at(row, 0));
+                const char *disp = jstr(jarr_at(row, 19));
+                if (!disp || !*disp) disp = jstr(jarr_at(row, 11));
+                if (!disp || !*disp) disp = jstr(jarr_at(row, 12));
+                long mode = jnum(jarr_at(row, 17), -1);
+                if (!hash || !disp || mode < 0) continue;
+                char *id = norm_model_id(disp);
+                // dedup across catalog payloads
+                int dup = 0;
+                for (size_t d = 0; d < out->len; d++) {
+                    const char *ex = jstr(jget(out->items[d], "id"));
+                    if (ex && !strcmp(ex, id)) { dup = 1; break; }
+                }
+                if (!dup) {
+                    JVal *mo = jobj_new();
+                    jobj_set(mo, "id", jstr_new(id));
+                    jobj_set(mo, "name", jstr_new(disp));
+                    jobj_set(mo, "hash", jstr_new(hash));
+                    jobj_set(mo, "mode", jnum_new((double)mode));
+                    jobj_set(mo, "thinking", jbool_new(1));
+                    jobj_set(mo, "ctx", jnum_new((double)ctx));
+                    jarr_push(out, mo);
+                    if (mode == defMode && !*defIdBuf) {
+                        snprintf(defIdBuf, sizeof defIdBuf, "%s", id);
+                        snprintf(defHashBuf, sizeof defHashBuf, "%s", hash);
+                    }
+                }
+                free(id);
+            }
+        }
+
+        // payload[24] "neon_launch_signed_out_policy": the app's model-picker
+        // entries — [ [ROW,null,N,"Thinking level"?], null, SURFACE ] where
+        // ROW = ["",MODE,...,"Short","Display","Alt",...,"desc",[caps],null,N].
+        // These carry mode+name for models payload[15] doesn't list (the
+        // account's real picker set). The model hash appears to be shared
+        // per session, so reuse the default row's hash; upstream validates.
+        if (pol && pol->t == J_ARR && pol->len >= 2 && *defHashBuf) {
+            const JVal *entries = jarr_at(pol, 1);
+            if (entries && entries->t == J_ARR) {
+                for (size_t i = 0; i < entries->len; i++) {
+                    const JVal *e = entries->items[i];
+                    if (!e || e->t != J_ARR || !e->len) continue;
+                    const JVal *inner = jarr_at(e, 0);
+                    if (!inner || inner->t != J_ARR || inner->len < 6) continue;
+                    const JVal *row = inner;   // e[0] IS the row: ["",MODE,...]
+                    long pmode = jnum(jarr_at(row, 1), -1);
+                    const char *pdisp = jstr(jarr_at(row, 4));
+                    if (!pdisp || !*pdisp) pdisp = jstr(jarr_at(row, 5));
+                    if (pmode < 0 || !pdisp || !*pdisp) continue;
+                    int have = 0;
+                    for (size_t d = 0; d < out->len; d++)
+                        if ((long)jnum(jget(out->items[d], "mode"), -1) == pmode) { have = 1; break; }
+                    if (have) continue;
+                    char *id = norm_model_id(pdisp);
+                    int dup = 0;
+                    for (size_t d = 0; d < out->len; d++) {
+                        const char *ex = jstr(jget(out->items[d], "id"));
+                        if (ex && !strcmp(ex, id)) { dup = 1; break; }
+                    }
+                    if (!dup) {
+                        JVal *mo = jobj_new();
+                        jobj_set(mo, "id", jstr_new(id));
+                        jobj_set(mo, "name", jstr_new(pdisp));
+                        jobj_set(mo, "hash", jstr_new(defHashBuf));
+                        jobj_set(mo, "mode", jnum_new((double)pmode));
+                        jobj_set(mo, "thinking", jbool_new(1));
+                        jobj_set(mo, "ctx", jnum_new((double)ctx));
+                        jarr_push(out, mo);
+                        if (dbg) fprintf(stderr, "[gw] policy model: %s (mode %ld)\n", id, pmode);
+                    }
+                    free(id);
+                }
+            }
+        }
+    }
+    if (dbg) {
+        fprintf(stderr, "[gw] thinkMap modes:");
+        for (size_t i = 0; i < thinkMap->klen; i++) {
+            const JVal *lv = thinkMap->vals[i];
+            fprintf(stderr, " %s=[", thinkMap->keys[i]);
+            if (lv && lv->t == J_ARR)
+                for (size_t k = 0; k < lv->len; k++)
+                    fprintf(stderr, "%s%s:%ld", k ? "," : "", jstr(jget(lv->items[k], "name")) ? jstr(jget(lv->items[k], "name")) : "?",
+                            (long)jnum(jget(lv->items[k], "n"), -1));
+            fprintf(stderr, "]");
+        }
+        fprintf(stderr, "\n");
     }
     for (size_t i = 0; i < c.len; i++) jfree(c.items[i]);
     free(c.items);
-    if (!out->len) { jfree(out); snprintf(err, errlen, "no chat models in catalog"); return -1; }
+    if (!gotCatalog) { jfree(out); jfree(thinkMap); snprintf(err, errlen, "model catalog empty"); return -1; }
+    if (!out->len) { jfree(out); jfree(thinkMap); snprintf(err, errlen, "no chat models in catalog"); return -1; }
+    jobj_set(acctJson, "gwThink", thinkMap);
     if (*defIdBuf) jobj_set(acctJson, "gwDefId", jstr_new(defIdBuf));
     jobj_set(acctJson, "models", out);
     jobj_set(acctJson, "modelsAt", jnum_new((double)now_ms()));
     jobj_set(acctJson, "status", jstr_new("active"));
-    (void)defId;
     return 0;
 }
 
