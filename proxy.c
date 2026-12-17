@@ -2850,6 +2850,36 @@ static char *last_user_snippet(JVal *norm, size_t cap) {
     return s;
 }
 
+// Some models don't recognize the <tool_call> tag DSL as a real toolset and
+// answer "I don't have direct terminal or filesystem access..." instead of
+// emitting a call. Detect that claim so the attempt can be rejected and
+// retried with feedback, same as a malformed tool call.
+static int claims_no_tool_access(const char *fa) {
+    if (!fa || !*fa) return 0;
+    char *t = strdup(fa);
+    if (!t) return 0;
+    for (char *p = t; *p; p++) *p = (char)tolower((unsigned char)*p);
+    int cap = strstr(t, "tool") || strstr(t, "file") || strstr(t, "terminal") ||
+              strstr(t, "shell") || strstr(t, "command") || strstr(t, "filesystem") ||
+              strstr(t, "file system") || strstr(t, "director") || strstr(t, "folder");
+    int neg = 0;
+    if (cap) {
+        static const char *negs[] = {
+            "don't have", "do not have", "dont have", "cannot", "can't",
+            "can not", "unable to", "not able to", "no access",
+            "lack the", "lack any", "without access", "without tools",
+            "no tools", "no tool ", "tools are not", "tools aren't",
+            "no way to", "don't have the ability", "do not have the ability",
+        };
+        for (size_t i = 0; i < sizeof negs / sizeof *negs; i++)
+            if (strstr(t, negs[i])) { neg = 1; break; }
+    }
+    free(t);
+    return cap && neg;
+}
+
+#define NOACCESS_WHY "you claimed you have no tool/filesystem/terminal access — that is false: the tools under 'Available tools' are REAL and callable right now; emit a <tool_call> block to use them instead of describing or refusing"
+
 static void handle_messages(Client *c, const char *body, size_t blen) {
     long reqT0 = now_ms();
     JVal *req = jparse(body, blen);
@@ -3136,6 +3166,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                     snprintf(r.toolBadWhy, sizeof r.toolBadWhy, "%s", tf);
                 } else {
                     const JVal *calls = jget(parsed, "tool_calls");
+                    int ncalls = (calls && calls->t == J_ARR) ? (int)calls->len : 0;
                     if (calls && calls->t == J_ARR) {
                         for (size_t i = 0; i < calls->len && !r.toolBad; i++) {
                             JVal *tc = calls->items[i];
@@ -3157,9 +3188,32 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                             free(aj);
                         }
                     }
+                    // no calls emitted: did the model claim it has no tool
+                    // access instead? reject + retry with feedback
+                    if (!ncalls && !r.toolBad) {
+                        const char *fa = jstr(jget(parsed, "final_answer"));
+                        if (claims_no_tool_access(fa)) {
+                            r.toolBad = 1;
+                            snprintf(r.toolBadWhy, sizeof r.toolBadWhy, "%s", NOACCESS_WHY);
+                        }
+                    }
                 }
                 jfree(parsed);
                 free(segc);
+            }
+            // stream path: same check — the response is complete now, so
+            // tolerant-parse the raw upstream text for a no-access claim
+            if (!r.toolBad && r.stream && hasTools && !r.stopTool) {
+                const char *seg = r.raw.b ? r.raw.b + rawBefore : "";
+                JVal *sp = tp_parse_tolerant(seg);
+                const JVal *sc = jget(sp, "tool_calls");
+                int sn = (sc && sc->t == J_ARR) ? (int)sc->len : 0;
+                const char *fa = jstr(jget(sp, "final_answer"));
+                if (!sn && claims_no_tool_access(fa)) {
+                    r.toolBad = 1;
+                    snprintf(r.toolBadWhy, sizeof r.toolBadWhy, "%s", NOACCESS_WHY);
+                }
+                jfree(sp);
             }
             // tool call rejected (bad JSON or schema violation): echo the
             // attempt and send the reason back to the model, then retry
@@ -3179,7 +3233,9 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                 SB fb; sb_init(&fb);
                 sb_puts(&fb, "Your previous response was rejected before reaching the user: ");
                 sb_puts(&fb, r.toolBadWhy[0] ? r.toolBadWhy : "malformed tool call");
-                if (strstr(r.toolBadWhy, "new_string") || strstr(r.toolBadWhy, "old_string")) {
+                if (strstr(r.toolBadWhy, "no tool/filesystem")) {
+                    sb_puts(&fb, ". The tools under 'Available tools' are REAL — you have terminal, filesystem, and network access through them RIGHT NOW. Do not describe what you would do and do not claim you lack access; emit <tool_call>Name key=value</tool_call> to actually do it.");
+                } else if (strstr(r.toolBadWhy, "new_string") || strstr(r.toolBadWhy, "old_string")) {
                     sb_puts(&fb, ". CRITICAL — the ONLY working shape for Edit is exactly this, copy it literally:\n<tool_call>Edit\n file_path=/full/path/to/file\n old_string=\n<the exact existing text to replace>\n new_string=\n<the replacement text>\n</tool_call>\nBoth old_string= and new_string= must be BARE — nothing after the =, content starts on the NEXT line. NEVER write new_string=<anything> on the same line, and NEVER let a line inside the content start with word= at column 0.");
                 } else if (strstr(r.toolBadWhy, "content") || strstr(r.toolBadWhy, "command") ||
                     strstr(r.toolBadWhy, "prompt") || strstr(r.toolBadWhy, "description")) {

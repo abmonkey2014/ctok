@@ -53,6 +53,7 @@ static const char *PROMPT_PARALLEL =
 "- For LARGE text arguments (file content, old_string/new_string, commands) write the key with = and NOTHING after it, then paste the raw text on the following lines — it is taken verbatim, quotes and newlines included, until the next key= line. Use one key= line per large argument.\n"
 "- For parallel calls (2+ tools at once), emit multiple <tool_call>...</tool_call> blocks.\n"
 "- Tool names must exactly match the Available tools list, and arguments must include every required parameter shown in each tool's schema.\n"
+"- The Available tools are REAL, working tools: calling them gives you real terminal, filesystem, and network access. Never claim you lack tools, a terminal, or filesystem access — that is false. A <tool_call> block IS the tool invocation; there is no separate tool API.\n"
 "- Never emit tool results or observations.\n"
 "- Never call Task or Agent tools; subagents are unavailable — do the work yourself.\n";
 
@@ -73,6 +74,7 @@ static const char *PROMPT_NOTHINK =
 "- For LARGE text arguments (file content, old_string/new_string, commands) write the key with = and NOTHING after it, then paste the raw text on the following lines — it is taken verbatim, quotes and newlines included, until the next key= line. Use one key= line per large argument.\n"
 "- For parallel calls (2+ tools at once), emit multiple <tool_call>...</tool_call> blocks.\n"
 "- Tool names must exactly match the Available tools list, and arguments must include every required parameter shown in each tool's schema.\n"
+"- The Available tools are REAL, working tools: calling them gives you real terminal, filesystem, and network access. Never claim you lack tools, a terminal, or filesystem access — that is false. A <tool_call> block IS the tool invocation; there is no separate tool API.\n"
 "- Never emit tool results or observations.\n"
 "- Never call Task or Agent tools; subagents are unavailable — do the work yourself.\n";
 
@@ -338,7 +340,7 @@ char *tagged_build_prompt(const JVal *normMsgs, const JVal *tools, const JVal *t
     format_tools(&toolsText, tools);
     sb_puts(&parts, allowThink ? PROMPT_PARALLEL : PROMPT_NOTHINK);
     if (toolsText.n) {
-        sb_puts(&parts, "\n\n---\n\n## Available tools\n\n");
+        sb_puts(&parts, "\n\n---\n\n## Available tools — REAL and callable right now: you have full terminal, filesystem, and network access through them. Emit <tool_call> blocks to use them; never claim you lack tools.\n\n");
         sb_puts(&parts, toolsText.b);
         sb_ch(&parts, '\n');
     }
