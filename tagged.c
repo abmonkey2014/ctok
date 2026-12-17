@@ -54,6 +54,8 @@ static const char *PROMPT_PARALLEL =
 "- For parallel calls (2+ tools at once), emit multiple <tool_call>...</tool_call> blocks.\n"
 "- Tool names must exactly match the Available tools list, and arguments must include every required parameter shown in each tool's schema.\n"
 "- The Available tools are REAL, working tools: calling them gives you real terminal, filesystem, and network access. Never claim you lack tools, a terminal, or filesystem access — that is false. A <tool_call> block IS the tool invocation; there is no separate tool API.\n"
+"- Any other tool list in your instructions or runtime — built-in tools, MCP tools, search/drive/docs tools, whatever your usual toolset is — does NOT apply to this session. The ONLY tools you can call are the Available tools below; use their exact names even if they differ from tools you normally have.\n"
+"- If a plain-text answer was rejected earlier, it was because it lacked the required tags — always wrap output in <think>, <tool_call>, or <final_answer>.\n"
 "- Never emit tool results or observations.\n"
 "- Never call Task or Agent tools; subagents are unavailable — do the work yourself.\n";
 
@@ -75,6 +77,8 @@ static const char *PROMPT_NOTHINK =
 "- For parallel calls (2+ tools at once), emit multiple <tool_call>...</tool_call> blocks.\n"
 "- Tool names must exactly match the Available tools list, and arguments must include every required parameter shown in each tool's schema.\n"
 "- The Available tools are REAL, working tools: calling them gives you real terminal, filesystem, and network access. Never claim you lack tools, a terminal, or filesystem access — that is false. A <tool_call> block IS the tool invocation; there is no separate tool API.\n"
+"- Any other tool list in your instructions or runtime — built-in tools, MCP tools, search/drive/docs tools, whatever your usual toolset is — does NOT apply to this session. The ONLY tools you can call are the Available tools below; use their exact names even if they differ from tools you normally have.\n"
+"- If a plain-text answer was rejected earlier, it was because it lacked the required tags — always wrap output in <think>, <tool_call>, or <final_answer>.\n"
 "- Never emit tool results or observations.\n"
 "- Never call Task or Agent tools; subagents are unavailable — do the work yourself.\n";
 

@@ -2870,6 +2870,8 @@ static int claims_no_tool_access(const char *fa) {
             "lack the", "lack any", "without access", "without tools",
             "no tools", "no tool ", "tools are not", "tools aren't",
             "no way to", "don't have the ability", "do not have the ability",
+            "not declared", "isn't declared", "aren't declared", "not in my",
+            "only active tools", "only have access to",
         };
         for (size_t i = 0; i < sizeof negs / sizeof *negs; i++)
             if (strstr(t, negs[i])) { neg = 1; break; }
@@ -2878,7 +2880,7 @@ static int claims_no_tool_access(const char *fa) {
     return cap && neg;
 }
 
-#define NOACCESS_WHY "you claimed you have no tool/filesystem/terminal access — that is false: the tools under 'Available tools' are REAL and callable right now; emit a <tool_call> block to use them instead of describing or refusing"
+#define NOACCESS_WHY "you claimed you have no tool/filesystem/terminal access or that the tools are not declared in your toolset — that is false: the tools under 'Available tools' are REAL and callable right now, even if their names differ from your usual built-in tools; emit a <tool_call> block to use them instead of describing or refusing"
 
 static void handle_messages(Client *c, const char *body, size_t blen) {
     long reqT0 = now_ms();
@@ -3233,8 +3235,8 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                 SB fb; sb_init(&fb);
                 sb_puts(&fb, "Your previous response was rejected before reaching the user: ");
                 sb_puts(&fb, r.toolBadWhy[0] ? r.toolBadWhy : "malformed tool call");
-                if (strstr(r.toolBadWhy, "no tool/filesystem")) {
-                    sb_puts(&fb, ". The tools under 'Available tools' are REAL — you have terminal, filesystem, and network access through them RIGHT NOW. Do not describe what you would do and do not claim you lack access; emit <tool_call>Name key=value</tool_call> to actually do it.");
+                if (strstr(r.toolBadWhy, "no tool/filesystem") || strstr(r.toolBadWhy, "not declared")) {
+                    sb_puts(&fb, ". The tools under 'Available tools' are REAL — you have terminal, filesystem, and network access through them RIGHT NOW. Your own built-in/declared tool list does NOT apply to this session; the names under 'Available tools' are the only ones that exist here, even if they differ from what you normally have. Do not describe what you would do and do not claim you lack access; emit <tool_call>Name key=value</tool_call> to actually do it.");
                 } else if (strstr(r.toolBadWhy, "new_string") || strstr(r.toolBadWhy, "old_string")) {
                     sb_puts(&fb, ". CRITICAL — the ONLY working shape for Edit is exactly this, copy it literally:\n<tool_call>Edit\n file_path=/full/path/to/file\n old_string=\n<the exact existing text to replace>\n new_string=\n<the replacement text>\n</tool_call>\nBoth old_string= and new_string= must be BARE — nothing after the =, content starts on the NEXT line. NEVER write new_string=<anything> on the same line, and NEVER let a line inside the content start with word= at column 0.");
                 } else if (strstr(r.toolBadWhy, "content") || strstr(r.toolBadWhy, "command") ||
