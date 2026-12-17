@@ -3654,9 +3654,12 @@ static JVal *collect_model_ids(void) {
             JVal *aj = accs->items[i];
             ClaudeAcct *ca = acct_for(i, aj);
             acct_lock(ca);
-            int skip = acct_cd(ca) > now_ms();
+            int skip = 0;
             const char *st = acct_status(ca);
             if (st && !strcmp(st, "expired")) skip = 1;
+            // cooldown accounts still list their models: routing enforces
+            // cooldown at request time, and hiding them makes /v1/models
+            // flap during quota exhaustion
             const JVal *models = skip ? NULL : jget(acct_json(ca), "models");
             if (models && models->t == J_ARR) {
                 // copy ids while locked; models array can be replaced by get_user_info
