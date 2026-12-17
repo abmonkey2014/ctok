@@ -26,6 +26,29 @@ static long now_ms(void) {
     return ts.tv_sec * 1000L + ts.tv_nsec / 1000000;
 }
 
+// shared connection cache: reuse keep-alive/HTTP2 connections across requests
+static CURLSH *g_share;
+static pthread_mutex_t g_share_mu = PTHREAD_MUTEX_INITIALIZER;
+static void share_lock(CURL *e, curl_lock_data d, curl_lock_access a, void *u) {
+    (void)e; (void)d; (void)a; (void)u;
+    pthread_mutex_lock(&g_share_mu);
+}
+static void share_unlock(CURL *e, curl_lock_data d, curl_lock_access a, void *u) {
+    (void)e; (void)d; (void)a; (void)u;
+    pthread_mutex_unlock(&g_share_mu);
+}
+static void share_setup(void) {
+    if (g_share) return;
+    g_share = curl_share_init();
+    curl_share_setopt(g_share, CURLSHOPT_LOCKFUNC, share_lock);
+    curl_share_setopt(g_share, CURLSHOPT_UNLOCKFUNC, share_unlock);
+    curl_share_setopt(g_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);
+}
+static void gw_share_setopt(CURL *h) {
+    share_setup();
+    if (g_share) curl_easy_setopt(h, CURLOPT_SHARE, g_share);
+}
+
 // ---------- small string buffer ----------
 typedef struct { char *b; size_t n, cap; } SB;
 static void sb_init(SB *s) { s->b = NULL; s->n = s->cap = 0; }
@@ -133,6 +156,7 @@ static long gw_call(const char *jar, const char *method, const char *url,
     CURL *h = curl_easy_init();
     if (!h) { snprintf(err, errlen, "curl init failed"); return -1; }
     curl_easy_impersonate(h, "chrome146", 1);
+    gw_share_setopt(h);
     curl_easy_setopt(h, CURLOPT_URL, url);
     curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, method);
     curl_easy_setopt(h, CURLOPT_TIMEOUT, method[0] == 'P' ? 300L : 60L);
@@ -816,10 +840,20 @@ static long think_num_for(JVal *acctJson, long mode, int wantThink, const char *
 }
 
 // geminiweb_complete mutates the shared acctJson (bootstrap tokens, reqid
-// seq) and reads it lock-free elsewhere — serialize web calls so concurrent
-// /v1/messages requests can't corrupt the account JSON. One Google session
-// per account anyway; parallel hits on it look bot-like upstream.
-static pthread_mutex_t g_gwmu = PTHREAD_MUTEX_INITIALIZER;
+// seq) and reads it lock-free elsewhere — serialize calls per account so
+// concurrent /v1/messages requests on DIFFERENT accounts can stream in
+// parallel (the mutated state is all inside acctJson). One Google session
+// per account anyway; parallel hits on the same session look bot-like.
+#define GW_NLOCKS 32
+static pthread_mutex_t g_gwlk[GW_NLOCKS] = { [0 ... GW_NLOCKS-1] = PTHREAD_MUTEX_INITIALIZER };
+static pthread_mutex_t *gw_acct_lock(JVal *acctJson) {
+    const char *s = jstr(jget(acctJson, "id"));
+    if (!s || !*s) s = jstr(jget(acctJson, "email"));
+    if (!s) s = "";
+    uint64_t h = 1469598103934665603ULL;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) { h ^= *p; h *= 1099511628211ULL; }
+    return &g_gwlk[h % GW_NLOCKS];
+}
 
 static int geminiweb_complete_locked(JVal *acctJson, const char *modelId, int wantThink,
                                      const char *thinkLevel, const JVal *anthReq,
@@ -832,10 +866,11 @@ int geminiweb_complete(JVal *acctJson, const char *modelId, int wantThink,
                        const char *promptText,
                        GeminiCB *cb, char *err, size_t errlen,
                        long *http_status, long *retryAfterMs) {
-    pthread_mutex_lock(&g_gwmu);
+    pthread_mutex_t *lk = gw_acct_lock(acctJson);
+    pthread_mutex_lock(lk);
     int rc = geminiweb_complete_locked(acctJson, modelId, wantThink, thinkLevel,
                                        anthReq, promptText, cb, err, errlen, http_status, retryAfterMs);
-    pthread_mutex_unlock(&g_gwmu);
+    pthread_mutex_unlock(lk);
     return rc;
 }
 
@@ -981,10 +1016,15 @@ static int geminiweb_complete_locked(JVal *acctJson, const char *modelId, int wa
     CURL *h = curl_easy_init();
     if (!h) { snprintf(err, errlen, "curl init failed"); goto fail; }
     curl_easy_impersonate(h, "chrome146", 1);
+    gw_share_setopt(h);
     curl_easy_setopt(h, CURLOPT_URL, url);
     curl_easy_setopt(h, CURLOPT_POST, 1L);
     curl_easy_setopt(h, CURLOPT_TIMEOUT, 300L);
     curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 30L);
+    if (getenv("CTOK_FAST")) {
+        curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 200L);
+        curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, 30L);
+    }
     curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 0L);
     curl_easy_setopt(h, CURLOPT_ACCEPT_ENCODING, "");
