@@ -3221,7 +3221,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             // attempt and send the reason back to the model, then retry
             // upstream with the feedback appended. Safe mid-stream too —
             // the retry's thinking is suppressed so nothing duplicates.
-            if (r.toolBad && (r.toolRetries < 3 || now_ms() < deadline)) {
+            if (r.toolBad && r.toolRetries < 3) {
                 if (now_ms() + 30000 > deadline) deadline = now_ms() + 30000;
                 r.toolRetries++;
                 if (r.stream) stream_close_block(&r);   // close any dangling block
