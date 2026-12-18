@@ -575,13 +575,23 @@ static int tool_call_check(Req *r, const char *name, const char *argsJson,
     if (req && req->t == J_ARR && req->len && argsJson) {
         JVal *args = jparse(argsJson, strlen(argsJson));
         if (args && args->t == J_OBJ) {
-            for (size_t i = 0; i < req->len; i++) {
+            // report ALL missing params at once — one-at-a-time feedback made
+            // models play whack-a-mole (fix CommandLine, drop toolSummary...)
+            // and burn every retry
+            char list[384]; size_t lo = 0; int nmiss = 0;
+            for (size_t i = 0; i < req->len && lo + 48 < sizeof list; i++) {
                 const char *pn = jstr(jarr_at(req, i));
                 if (pn && !jget(args, pn)) {
-                    snprintf(why, wlen, "missing required parameter \"%s\" for tool \"%s\"", pn, *canon);
-                    jfree(args);
-                    return 1;
+                    nmiss++;
+                    lo += snprintf(list + lo, sizeof list - lo, "%s\"%s\"",
+                                   lo ? ", " : "", pn);
                 }
+            }
+            if (nmiss) {
+                snprintf(why, wlen, "missing required parameter%s %s for tool \"%s\"",
+                         nmiss > 1 ? "s" : "", list, *canon);
+                jfree(args);
+                return 1;
             }
         }
         jfree(args);
