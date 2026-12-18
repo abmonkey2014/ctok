@@ -932,9 +932,35 @@ static int cmd_setup(int argc, char **argv) {
 
 static const char *AGY_WRAPPER_TMPL =
 "#!/bin/sh\n"
-"# ctok agy wrapper — injects the ctok API key for the agy LLM gateway\n"
+"# ctok agy wrapper — routes the agy CLI through the ctok proxy gateway\n"
+"export AGY_LLM_GATEWAY_URL=\"http://127.0.0.1:8317\"\n"
 "export AGY_LLM_GATEWAY_API_KEY=\"${AGY_LLM_GATEWAY_API_KEY:-%s}\"\n"
 "exec \"%s\" \"$@\"\n";
+
+// insert the gateway URL export into an existing wrapper that predates it
+static void agy_wrapper_ensure_url(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char tmp[1600]; snprintf(tmp, sizeof tmp, "%s.toktmp", path);
+    FILE *o = fopen(tmp, "w");
+    if (!o) { fclose(f); unlink(tmp); return; }
+    char line[1024]; int has = 0, anchor = 0;
+    while (fgets(line, sizeof line, f)) {
+        if (strstr(line, "AGY_LLM_GATEWAY_URL")) has = 1;
+        if (strstr(line, "AGY_LLM_GATEWAY_API_KEY")) anchor = 1;
+    }
+    fclose(f);
+    if (has || !anchor) { fclose(o); unlink(tmp); return; }
+    f = fopen(path, "r");
+    while (fgets(line, sizeof line, f)) {
+        fputs(line, o);
+        if (strstr(line, "AGY_LLM_GATEWAY_API_KEY"))
+            fputs("export AGY_LLM_GATEWAY_URL=\"http://127.0.0.1:8317\"\n", o);
+    }
+    fclose(f); fclose(o);
+    chmod(tmp, 0755);
+    if (rename(tmp, path)) unlink(tmp);
+}
 
 // true when the file looks like our agy wrapper (carries the gateway key export)
 static int is_agy_wrapper(const char *path) {
@@ -997,6 +1023,7 @@ static int cmd_setup_agy(int argc, char **argv) {
     char *agy = which("agy");
     if (agy && is_agy_wrapper(agy)) {
         wrapper_refresh_env(agy, "AGY_LLM_GATEWAY_API_KEY", apikey);
+        agy_wrapper_ensure_url(agy);
         printf("agy wrapper API key refreshed (%s).\n", agy);
         free(agy);
         return 0;
@@ -1021,6 +1048,7 @@ static int cmd_setup_agy(int argc, char **argv) {
         snprintf(wp, sizeof wp, "%s/.local/bin/agy", home);
         if (is_agy_wrapper(wp)) {
             wrapper_refresh_env(wp, "AGY_LLM_GATEWAY_API_KEY", apikey);
+            agy_wrapper_ensure_url(wp);
             printf("agy wrapper API key refreshed (%s).\n", wp);
         } else {
             char w[2048];
