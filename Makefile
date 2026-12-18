@@ -46,7 +46,6 @@ CORE_LIB = $(OUT)/libctok_core.$(SHLIB_EXT)
 TAGGED_LIB = $(OUT)/libctok_tagged.$(SHLIB_EXT)
 PROXY_LIB = $(OUT)/libctok_proxy.$(SHLIB_EXT)
 PROV_LIBS = $(addprefix $(LIBS_DIR)/libctok_prov_,$(addsuffix .$(SHLIB_EXT),$(PROV_NAMES)))
-AITOOL_LIB = $(LIBS_DIR)/libctok_aitool.$(SHLIB_EXT)
 LIBS = $(HTTPSERV_LIB) $(CORE_LIB) $(TAGGED_LIB) $(PROXY_LIB)
 OBJS = $(CORE_OBJS) $(TAGGED_OBJS) $(PROXY_OBJS) $(MAIN_OBJS) \
        $(PROV_OBJS_claude) $(PROV_OBJS_gemini) $(PROV_OBJS_acp) \
@@ -104,11 +103,7 @@ $(LIBS_DIR)/libctok_prov_openai.$(SHLIB_EXT): $(PROV_OBJS_openai) $(CORE_LIB) | 
 $(LIBS_DIR)/libctok_prov_aimode.$(SHLIB_EXT): $(PROV_OBJS_aimode) $(CORE_LIB) | $(LIBS_DIR)
 	$(CC) $(CFLAGS) $(SHLIB_FLAGS) -o $@ $(PROV_OBJS_aimode) -L$(OUT) -lctok_core $(LDFLAGS) $(PROV_RPATH)
 
-# optional AI chat client dylib, dlopen'd by `ctok aitool` in main.c
-$(AITOOL_LIB): $(OUT)/aitool.o $(CORE_LIB) | $(LIBS_DIR)
-	$(CC) $(CFLAGS) $(SHLIB_FLAGS) -o $@ $(OUT)/aitool.o -L$(OUT) -lctok_core $(LDFLAGS) $(PROV_RPATH)
-
-ctok: $(MAIN_OBJS) $(LIBS) $(PROV_LIBS) $(AITOOL_LIB)
+ctok: $(MAIN_OBJS) $(LIBS) $(PROV_LIBS)
 	$(CC) $(CFLAGS) -o $@ $(MAIN_OBJS) -L$(OUT) -lctok_core -lctok_tagged -lctok_proxy -lctok_httpserv $(LDFLAGS) $(RPATH_FLAGS)
 
 $(OUT)/%.o: %.c | $(OUT)
@@ -117,12 +112,12 @@ $(OUT)/%.o: %.c | $(OUT)
 clean:
 	rm -rf $(OUT) $(LIBS_DIR) ctok
 
-install: ctok $(PROV_LIBS) $(AITOOL_LIB)
+install: ctok $(PROV_LIBS)
 	rm -rf $(HOME)/.claude-pool/bin/libs
 	mkdir -p $(HOME)/.claude-pool/bin/libs
 	rm -f $(HOME)/.claude-pool/bin/ctok $(HOME)/.claude-pool/bin/libctok_*.$(SHLIB_EXT)
 	cp ctok $(LIBS) $(HOME)/.claude-pool/bin/
-	cp $(PROV_LIBS) $(AITOOL_LIB) $(HOME)/.claude-pool/bin/libs/
+	cp $(PROV_LIBS) $(HOME)/.claude-pool/bin/libs/
 
 # calm build: compiles out the guard protections (anti-debug, injector
 # scanner, self-integrity, __RESTRICT); pool key machine-binding stays on.

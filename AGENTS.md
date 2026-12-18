@@ -64,8 +64,6 @@ Requires curl-impersonate: `brew install curl-impersonate` (headers in
 | `ctok setup` | Install claude wrapper + profile; offers to replace `claude` on PATH |
 | `ctok uninstall` | Restore real `claude` binary, remove wrapper |
 | `ctok status` | Pool + proxy health |
-| `ctok aitool [--host H] [--port N] [--model M] [--prompt T]` | AI chat REPL for the proxy (optional dylib `libs/libctok_aitool.*`, dlopen'd by main.c). Asks for proxy address (default 127.0.0.1:8317), streams `/v1/messages` SSE live, shows tool_use calls inline, keeps history. Slash cmds: `/model`, `/mode auto\|fast\|smart\|deep` (keyword-resolves against `/v1/models`, auto = proxy picks), `/models`, `/accounts` (anonymized active-account usage via `GET /v1/accounts` — type/cooldown/models only, no identifiers), `/clear`, `/version`, `/help`, `/exit`. `--prompt` = one-shot. |
-| `ctok aitool [--host H] [--port N] [--model M] [--prompt T]` | AI chat REPL for the proxy (optional dylib `libs/libctok_aitool.*`, dlopen'd by main.c). Asks for proxy address (default 127.0.0.1:8317), streams `/v1/messages` SSE live, shows tool_use calls inline, keeps history. Slash cmds: `/model`, `/mode auto|fast|smart|deep` (keyword-resolves against `/v1/models`, auto = proxy picks), `/models`, `/accounts` (anonymized active-account usage via `GET /v1/accounts` — type/cooldown/models only, no identifiers), `/clear`, `/version`, `/help`, `/exit`. `--prompt` = one-shot. |
 | `ctok mcp [--port N] [--http] [--toolbridge f]` | MCP server. When `DISPLAY` is set and xdotool+scrot/import exist, also exposes `desktop_*` tools (screenshot→MCP image+PNG path, click/move/type/key/scroll/active_window) for driving a virtual XFCE desktop. Used on the server for Unity/GUI agent work. | MCP server. stdio mode exposes `subagent_inf` — forwards prompts through the proxy's `gemini-web:` route (raw text mode), effectively unlimited requests; tools/call runs on threads so parallel calls work. `--http` serves the same dispatch over a minimal HTTP/1.1 JSON-RPC endpoint (for agy's http-only MCP support; prints `ctok-mcp-http <port>` banner). `--toolbridge <file>` swaps `tools/list` to the client's Anthropic `tools` array (input_schema→inputSchema) and executes `tools/call` locally via `toolbridge.c` (Read/Write/Edit/MultiEdit/Bash/Glob/Grep/LS/WebFetch/TodoWrite). |
 
 ## Architecture
@@ -221,14 +219,6 @@ Claude Code ──ANTHROPIC_BASE_URL=127.0.0.1:8317──> ctok proxy
   functionDeclarations→tools, generationConfig passthrough, SSE streaming.
   Auth headers are ignored. Powers `~/.gemini-cli/gemini-cli` wrapper
   (see `~/.gemini-cli/AGENTS.md`; work lives on branch `gemini-cli`).
-- **`aitool.c`** — standalone chat client built as optional dylib
-  `libs/libctok_aitool.*` (raw sockets HTTP/1.1 + SSE, JSON via libctok_core,
-  exports `aitool_main`). `ctok aitool` dlopens it; missing dylib = clean error.
-- **`aitool.c`** — standalone chat client built as optional dylib
-  `libs/libctok_aitool.*` (raw sockets HTTP/1.1 + SSE, JSON via libctok_core,
-  exports `aitool_main`). `ctok aitool` dlopens it; missing dylib = clean error.
-- **`httpserver/httpserv.c/h`** — raw HTTP/1.1 server core as its own dylib
-  (`libctok_httpserv.*`, zero ctok deps — libc/pthread only): socket/
   bind/listen/accept, one thread per conn, header+body parse
   (content-length + chunked), `x-ctok-shim`/`x-ctok-priority` headers,
   docker-net taunt, `Client` IO helpers (`csend`/`http_json`/`sse_*`),

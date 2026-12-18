@@ -35,7 +35,6 @@ int cmd_mcp(int argc, char **argv);
 #include <mach-o/dyld.h>
 #endif
 #include <time.h>
-#include <dlfcn.h>
 
 static int pool_fresh(void);
 static int is_tty(void);
@@ -623,6 +622,25 @@ static int cmd_keys(int argc, char **argv) {
     if (!n) printf("no keys yet — run: ctok keygen\n");
     return 0;
 }
+// first valid key in apikeys.txt, or NULL. out may be NULL to just probe.
+static int api_key_first(char *out, size_t cap) {
+    char path[1200]; keys_path(path, sizeof path);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line[256]; int found = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        size_t l = strlen(s);
+        while (l && (s[l-1] == '\n' || s[l-1] == '\r' || s[l-1] == ' ' || s[l-1] == '\t')) s[--l] = 0;
+        if (!*s || *s == '#') continue;
+        if (out && cap) snprintf(out, cap, "%s", s);
+        found = 1;
+        break;
+    }
+    fclose(f);
+    return found;
+}
 // create a key on first serve so warn-mode users have something to send
 static void ensure_first_key(void) {
     char path[1200]; keys_path(path, sizeof path);
@@ -741,7 +759,7 @@ static const char *WRAPPER_TMPL =
 "  \"$POOL/bin/ctok\" serve --daemon >/dev/null 2>&1 &\n"
 "fi\n"
 "export ANTHROPIC_BASE_URL=\"http://127.0.0.1:%d\"\n"
-"export ANTHROPIC_AUTH_TOKEN=\"ctok-local\"\n"
+"export ANTHROPIC_AUTH_TOKEN=\"%s\"\n"
 "export CLAUDE_CONFIG_DIR=\"$POOL/profile\"\n"
 "exec \"%s\" \"$@\"\n";
 
@@ -766,10 +784,31 @@ static int is_our_wrapper(const char *path) {
     return strstr(head, "ctok claude wrapper") != NULL;
 }
 
+// rewrite the ANTHROPIC_AUTH_TOKEN line in an existing wrapper script
+static void wrapper_refresh_token(const char *path, const char *key) {
+    char tmp[1600];
+    snprintf(tmp, sizeof tmp, "%s.toktmp", path);
+    FILE *f = fopen(path, "r"), *o = fopen(tmp, "w");
+    if (!f || !o) { if (f) fclose(f); if (o) fclose(o); unlink(tmp); return; }
+    char line[1024]; int done = 0;
+    while (fgets(line, sizeof line, f)) {
+        if (!strncmp(line, "export ANTHROPIC_AUTH_TOKEN=", 28)) {
+            fprintf(o, "export ANTHROPIC_AUTH_TOKEN=\"%s\"\n", key);
+            done = 1;
+        } else fputs(line, o);
+    }
+    fclose(f); fclose(o);
+    chmod(tmp, 0755);
+    if (done && rename(tmp, path)) unlink(tmp);
+}
+
 static int cmd_setup(int argc, char **argv) {
     (void)argc; (void)argv;
     if (pool_fresh())
         fprintf(stderr, "note: no pool yet — `ctok onboard` sets up API keys + platforms in one go\n");
+    ensure_first_key();
+    char apikey[64] = "";
+    api_key_first(apikey, sizeof apikey);
     const char *home = getenv("HOME");
     if (!home) home = "/tmp";   // same fallback as pool_home()
     char bindir[1200], ctdir[1200];
@@ -815,6 +854,10 @@ static int cmd_setup(int argc, char **argv) {
     char *real = which("claude");
     if (real && is_our_wrapper(real)) {
         printf("claude is already the ctok wrapper (%s).\n", real);
+        if (*apikey) {
+            wrapper_refresh_token(real, apikey);
+            printf("API key refreshed in wrapper.\n");
+        }
         char *re = resolve_real_claude(real);
         if (!re) { fprintf(stderr, "warning: cannot locate real claude binary (.real)\n"); }
         free(real); free(re);
@@ -866,7 +909,7 @@ static int cmd_setup(int argc, char **argv) {
     }
 
     char w[4096];
-    snprintf(w, sizeof w, WRAPPER_TMPL, POOL_PORT, POOL_PORT, realpath);
+    snprintf(w, sizeof w, WRAPPER_TMPL, POOL_PORT, POOL_PORT, *apikey ? apikey : "ctok-local", realpath);
     if (write_file(wrapperpath, w, 0755)) {
         fprintf(stderr, "could not write wrapper to %s\n", wrapperpath);
         if (yes) rename(realpath, real);   // put the real binary back
@@ -1113,38 +1156,6 @@ static int cmd_log(int argc, char **argv) {
             pos++;
         }
     }
-}
-
-// `ctok aitool` — optional chat client dylib (libs/libctok_aitool.*)
-static int cmd_aitool(int argc, char **argv) {
-#ifdef __APPLE__
-    const char *ext = "dylib";
-#else
-    const char *ext = "so";
-#endif
-    char self[4096];
-    const char *dir = "";
-    if (self_path(self, sizeof self)) {
-        char *sl = strrchr(self, '/');
-        if (sl) { *sl = 0; dir = self; }
-    }
-    char cands[4][4600];
-    snprintf(cands[0], sizeof cands[0], "%s/libs/libctok_aitool.%s", dir, ext);
-    snprintf(cands[1], sizeof cands[1], "libs/libctok_aitool.%s", ext);
-    snprintf(cands[2], sizeof cands[2], "%s/libctok_aitool.%s", dir, ext);
-    snprintf(cands[3], sizeof cands[3], "libctok_aitool.%s", ext);
-    void *h = NULL;
-    for (int i = 0; i < 4 && !h; i++)
-        if (access(cands[i], R_OK) == 0) h = dlopen(cands[i], RTLD_NOW | RTLD_LOCAL);
-    if (!h) {
-        fprintf(stderr, "aitool dylib not found — run `make` in the ctok source dir first\n");
-        return 1;
-    }
-    int (*fn)(int, char **) = (int (*)(int, char **))dlsym(h, "aitool_main");
-    if (!fn) { fprintf(stderr, "aitool dylib missing aitool_main symbol\n"); dlclose(h); return 1; }
-    int rc = fn(argc, argv);
-    dlclose(h);
-    return rc;
 }
 
 static int cmd_status(int argc, char **argv) {
@@ -1566,7 +1577,6 @@ int main(int argc, char **argv) {
             "    ctok status                      show pool + proxy status\n"
             "    ctok log [N]                     live request feed (N = replay last N first)\n"
             "    ctok mcp [--port N]              run MCP stdio server\n"
-            "    ctok aitool [--host H] [--port N] [--model M] [--prompt T]\n"
             "                                   AI chat client for the proxy\n");
         if (pool_fresh() && is_tty())
             fprintf(stderr, "\nFirst run? Guided setup (API keys + platforms): ctok onboard\n");
@@ -1608,7 +1618,6 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "uninstall")) return cmd_uninstall(argc - 1, argv + 1);
     if (!strcmp(cmd, "status")) return cmd_status(argc - 1, argv + 1);
     if (!strcmp(cmd, "log")) return cmd_log(argc - 1, argv + 1);
-    if (!strcmp(cmd, "aitool")) return cmd_aitool(argc - 1, argv + 1);
     fprintf(stderr, "unknown command: %s\n", cmd);
     return 2;
 }
