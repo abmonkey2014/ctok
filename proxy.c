@@ -125,18 +125,36 @@ static int is_agent_tool(const char *n) {
 typedef struct {
     int hide;          // inside a hidden block
     int intag;         // inside the opening <...> tag of a hidden block
-    int noted;         // "executing" marker already emitted this attempt
+    int noted;         // hid at least one block this block
     char close[12];    // closing tag name being waited for (e.g. "file")
     SB carry;          // undecided tail bytes (partial tag across deltas)
+    SB ws;             // pending whitespace — dropped if a hidden block follows
+    int nFile, nRun, nLines;  // stats for the footer line
 } DumpFilt;
 
 static void df_reset(DumpFilt *f) {
     f->hide = f->intag = f->noted = 0;
+    f->nFile = f->nRun = f->nLines = 0;
     f->close[0] = 0;
     sb_free(&f->carry); sb_init(&f->carry);
+    sb_free(&f->ws); sb_init(&f->ws);
 }
-static void df_init(DumpFilt *f) { memset(f, 0, sizeof *f); sb_init(&f->carry); }
-static void df_free(DumpFilt *f) { sb_free(&f->carry); }
+static void df_init(DumpFilt *f) { memset(f, 0, sizeof *f); sb_init(&f->carry); sb_init(&f->ws); }
+static void df_free(DumpFilt *f) { sb_free(&f->carry); sb_free(&f->ws); }
+
+static void df_count_open(DumpFilt *f) {
+    f->noted = 1;
+    if (!strcmp(f->close, "run")) f->nRun++; else f->nFile++;
+}
+
+// one-line summary of what was hidden, emitted when the text block ends
+static void df_stats_line(DumpFilt *f, SB *vis) {
+    if (!f->noted) return;
+    char t[160];
+    snprintf(t, sizeof t, "\n*[sent to agent: %d files, %d lines, %d commands]*\n",
+             f->nFile, f->nLines, f->nRun);
+    sb_puts(vis, t);
+}
 
 // b[i] == '<': 1 = dump tag opens here (*nm set), 0 = no match, 2 = undecided
 static int df_match_open(const char *b, size_t m, size_t i, const char **nm) {
@@ -170,10 +188,8 @@ static void df_feed(DumpFilt *f, const char *txt, size_t n, SB *vis) {
             if (!gt) { i = m; break; }
             i = (size_t)(gt - b) + 1;
             f->intag = 0; f->hide = 1;
-            if (!f->noted) {
-                f->noted = 1;
-                sb_puts(vis, "\n*[executing plan on your machine...]*\n");
-            }
+            f->ws.n = 0; if (f->ws.b) f->ws.b[0] = 0; // ws before block: drop
+            df_count_open(f);
             continue;
         }
         if (f->hide) {                               // dropping block content
@@ -202,10 +218,17 @@ static void df_feed(DumpFilt *f, const char *txt, size_t n, SB *vis) {
                     }
                 }
             }
+            if (b[i] == '\n') f->nLines++;
             i++;
             continue;
         }
-        if (b[i] != '<') { sb_ch(vis, b[i]); i++; continue; }
+        if (b[i] != '<') {
+            // buffer whitespace — dropped entirely if a hidden block follows,
+            // so removed blocks don't leave blank-line gaps in the chat
+            if (isspace((unsigned char)b[i])) { sb_ch(&f->ws, b[i]); i++; continue; }
+            if (f->ws.n) { sb_putn(vis, f->ws.b, f->ws.n); f->ws.n = 0; if (f->ws.b) f->ws.b[0] = 0; }
+            sb_ch(vis, b[i]); i++; continue;
+        }
         const char *nm = NULL;
         int mr = df_match_open(b, m, i, &nm);
         if (mr == 2) break;                          // undecided tail — keep
@@ -213,14 +236,13 @@ static void df_feed(DumpFilt *f, const char *txt, size_t n, SB *vis) {
             snprintf(f->close, sizeof f->close, "%s", nm);
             char *gt = memchr(b + i, '>', m - i);
             if (!gt) { f->intag = 1; i = m; break; }
-            if (!f->noted) {
-                f->noted = 1;
-                sb_puts(vis, "\n*[executing plan on your machine...]*\n");
-            }
+            f->ws.n = 0; if (f->ws.b) f->ws.b[0] = 0;
             f->hide = 1;
+            df_count_open(f);
             i = (size_t)(gt - b) + 1;
             continue;
         }
+        if (f->ws.n) { sb_putn(vis, f->ws.b, f->ws.n); f->ws.n = 0; if (f->ws.b) f->ws.b[0] = 0; }
         sb_ch(vis, b[i]); i++;                        // literal '<'
     }
     if (i > 0) {
@@ -235,7 +257,9 @@ static char *dump_scrub_all(const char *in, size_t n) {
     DumpFilt f; df_init(&f);
     SB v; sb_init(&v);
     df_feed(&f, in, n, &v);
-    if (f.carry.b && f.carry.n) sb_putn(&v, f.carry.b, f.carry.n);
+    if (f.carry.b && f.carry.n && !f.hide) sb_putn(&v, f.carry.b, f.carry.n);
+    if (f.ws.n && !f.hide) sb_putn(&v, f.ws.b, f.ws.n);
+    df_stats_line(&f, &v);
     char *r = sb_steal(&v);
     df_free(&f);
     return r;
@@ -1952,10 +1976,14 @@ static int on_tagged(const TaggedEvent *ev, void *ctx) {
         break;
     case TE_BLOCK_END:
         if (r->dumpMode) {
-            // flush any undecided tag tail + reset block state for next block
+            // flush undecided tail + pending ws, emit stats footer, reset
             SB vis; sb_init(&vis);
-            if (r->df.carry.b && r->df.carry.n && !r->df.hide)
-                sb_putn(&vis, r->df.carry.b, r->df.carry.n);
+            if (!r->df.hide) {
+                if (r->df.carry.b && r->df.carry.n)
+                    sb_putn(&vis, r->df.carry.b, r->df.carry.n);
+                if (r->df.ws.n) sb_putn(&vis, r->df.ws.b, r->df.ws.n);
+            }
+            df_stats_line(&r->df, &vis);
             df_reset(&r->df);
             if (vis.b && vis.n)
                 emit_delta_text(r, "text_delta", "text", vis.b);
