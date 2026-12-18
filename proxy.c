@@ -14,6 +14,7 @@
 #include "prov.h"
 #include "httpserver/httpserv.h"
 #include "geminiweb.h"
+#include "toolkit.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -170,6 +171,11 @@ typedef struct {
     int shim;               // request came through the gemini loopback shim
     SB jw;                  // scratch for building SSE JSON frames
     SB deltaOut;            // scratch for UTF-8-cleaned delta text
+    const JVal *toolsAll;   // client tools + toolkit tools (NULL -> use req tools)
+    int toolExec;           // toolkit tool ran this attempt — feed result & retry
+    int toolExecN;          // toolkit exec round-trips so far this request
+    char toolExecName[96];  // toolkit tool that ran (for the result message)
+    SB toolExecRes;         // accumulated toolkit tool results this attempt
 } Req;
 
 // ---------- upstream SSE event -> display text ----------
@@ -551,7 +557,8 @@ static void emit_tool_use_sse(Req *r, const char *tidOpt, const char *name, cons
 // find the declared tool matching name (exact, then case-insensitive);
 // canon receives the declared spelling. NULL when not found.
 static const JVal *tool_decl(Req *r, const char *name, const char **canon) {
-    const JVal *tools = r->req ? jget(r->req, "tools") : NULL;
+    const JVal *tools = r->toolsAll ? r->toolsAll
+                      : (r->req ? jget(r->req, "tools") : NULL);
     if (!tools || tools->t != J_ARR || !tools->len || !name) return NULL;
     for (size_t i = 0; i < tools->len; i++) {
         const char *tn = jstr(jget(tools->items[i], "name"));
@@ -1652,6 +1659,28 @@ static int on_tagged(const TaggedEvent *ev, void *ctx) {
             free(unwrapArgs);
             free(fixedArgs);
             break;   // suppress — retry loop makes the model re-emit cleanly
+        }
+        // toolkit tool: run the plugin locally and feed the result back
+        // upstream instead of emitting tool_use to the client — the app
+        // gets the capability without knowing the tool exists
+        if (toolkit_is_tool(emitName)) {
+            size_t cap = 256 * 1024;
+            char *res = malloc(cap);
+            int trc = toolkit_call(emitName, emitArgs ? emitArgs : "{}", res, cap);
+            if (!res[0]) snprintf(res, cap, "(tool returned no output)");
+            if (r->toolExecRes.n)
+                sb_puts(&r->toolExecRes, "\n");
+            sb_puts(&r->toolExecRes, "<tool_result name=\"");
+            sb_puts(&r->toolExecRes, emitName);
+            sb_puts(&r->toolExecRes, trc ? "\" error=\"1\">\n" : "\">\n");
+            sb_puts(&r->toolExecRes, res);
+            sb_puts(&r->toolExecRes, "\n</tool_result>");
+            snprintf(r->toolExecName, sizeof r->toolExecName, "%s", emitName);
+            r->toolExec = 1;
+            free(res);
+            free(unwrapArgs);
+            free(fixedArgs);
+            break;   // suppress — result goes back upstream, not to client
         }
         r->stopTool = 1;
         emit_tool_use_sse(r, NULL, emitName, emitArgs);
@@ -3077,7 +3106,25 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     // tools/toolChoice go to tagged_build_prompt which takes mutable JVal*
     // (though it only reads) — use jget_mut on the mutable req tree.
     JVal *tools = jget_mut(req, "tools");
-    int hasTools = tools && tools->t == J_ARR && tools->len > 0;
+    // toolkit plugins: merge their tool defs into a private copy so the
+    // tagged prompt advertises them and tool_call_check accepts them —
+    // req itself stays untouched so native providers never see them
+    JVal *toolsAll = NULL;
+    if (toolkit_count() > 0) {
+        toolsAll = jarr_new();
+        if (tools && tools->t == J_ARR)
+            for (size_t i = 0; i < tools->len; i++)
+                jarr_push(toolsAll, jclone(tools->items[i]));
+        for (int i = 0; i < toolkit_count(); i++) {
+            JVal *t = jobj_new();
+            jobj_set(t, "name", jstr_new(toolkit_name(i)));
+            jobj_set(t, "description", jstr_new(toolkit_desc(i)));
+            jobj_set(t, "input_schema", jclone(toolkit_schema(i)));
+            jarr_push(toolsAll, t);
+        }
+    }
+    JVal *toolsEff = toolsAll ? toolsAll : tools;
+    int hasTools = toolsEff && toolsEff->t == J_ARR && toolsEff->len > 0;
     JVal *toolChoice = jget_mut(req, "tool_choice");
 
     // client-requested thinking (Anthropic "thinking" param) -> upstream extended mode
@@ -3094,7 +3141,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
 
     char *prompt;
     if (hasTools) {
-        prompt = tagged_build_prompt(norm, tools, toolChoice, wantThink);
+        prompt = tagged_build_prompt(norm, toolsEff, toolChoice, wantThink);
     } else {
         prompt = plain_build_prompt(norm);
     }
@@ -3116,13 +3163,14 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     // SSE setup
     Req r; memset(&r, 0, sizeof r);
     r.c = c; r.stream = stream; r.hasTools = hasTools; r.model = model; r.req = req;
+    r.toolsAll = toolsAll;
     r.shim = c->shim;
     r.seeThink = seeThink;
     r.chatKey = ckey;
     if (prio) snprintf(r.prio, sizeof r.prio, "%s", prio);
     r.inTok = inTok; r.maxResetMs = 0; r.blockOpen = 0; r.blockIdx = 0;
     r.language[0] = 0; strcpy(r.language, "md");
-    sb_init(&r.raw); sb_init(&r.utf); sb_init(&r.pend); sb_init(&r.gemThink); sb_init(&r.jw);
+    sb_init(&r.raw); sb_init(&r.utf); sb_init(&r.pend); sb_init(&r.gemThink); sb_init(&r.jw); sb_init(&r.toolExecRes);
     const JVal *ss = jget(req, "stop_sequences");
     if (ss && ss->t == J_ARR) {
         for (size_t i = 0; i < ss->len && r.nstops < 8; i++) {
@@ -3379,7 +3427,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                 jarr_push(norm, um);
                 sb_free(&fb);
                 free(seg);
-                char *np = tagged_build_prompt(norm, tools, toolChoice, wantThink);
+                char *np = tagged_build_prompt(norm, toolsEff, toolChoice, wantThink);
                 SB nb; sb_init(&nb); sb_puts(&nb, np);
                 sb_puts(&nb, "\n\nContinue the conversation above with only the assistant's next response.");
                 free(np);
@@ -3392,6 +3440,73 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                 if (r.raw.b) r.raw.b[r.raw.n] = 0;
                 r.toolBad = 0; r.toolBadWhy[0] = 0;
                 r.suppressThink = 1;   // client already saw attempt-1 thinking
+                continue;
+            }
+            // non-stream requests never run the tagged parser during the
+            // attempt — detect toolkit calls in the accumulated raw output
+            // here so they execute + retry like the streaming path does
+            if (!r.stream && !r.toolExec && r.hasTools && r.raw.n) {
+                JVal *pp = tp_parse_tolerant(r.raw.b);
+                const JVal *pc = jget(pp, "tool_calls");
+                if (pc && pc->t == J_ARR) {
+                    for (size_t i = 0; i < pc->len; i++) {
+                        JVal *tc = pc->items[i];
+                        const char *cn = jstr(jget(tc, "name"));
+                        if (!toolkit_is_tool(cn)) continue;
+                        const JVal *args = jget(tc, "arguments");
+                        char *aj = args ? jdump(args) : strdup("{}");
+                        size_t cap = 256 * 1024;
+                        char *res = malloc(cap);
+                        int trc = toolkit_call(cn, aj, res, cap);
+                        free(aj);
+                        if (!res[0]) snprintf(res, cap, "(tool returned no output)");
+                        if (r.toolExecRes.n) sb_puts(&r.toolExecRes, "\n");
+                        sb_puts(&r.toolExecRes, "<tool_result name=\"");
+                        sb_puts(&r.toolExecRes, cn);
+                        sb_puts(&r.toolExecRes, trc ? "\" error=\"1\">\n" : "\">\n");
+                        sb_puts(&r.toolExecRes, res);
+                        sb_puts(&r.toolExecRes, "\n</tool_result>");
+                        snprintf(r.toolExecName, sizeof r.toolExecName, "%s", cn);
+                        r.toolExec = 1;
+                        free(res);
+                    }
+                }
+                jfree(pp);
+            }
+            // toolkit tool executed locally: append the attempt + its result
+            // and keep generating upstream — the client sees one continuous
+            // response and never learns the tool exists
+            if (r.toolExec && r.toolExecN < 8) {
+                r.toolExecN++;
+                if (now_ms() + 30000 > deadline) deadline = now_ms() + 30000;
+                if (r.stream) stream_close_block(&r);
+                char *seg = strndup(r.raw.b ? r.raw.b + rawBefore : "", r.raw.n - rawBefore);
+                char *segd = dedupe_para(seg && *seg ? seg : "(no output)");
+                JVal *am = jobj_new();
+                jobj_set(am, "role", jstr_new("assistant"));
+                jobj_set(am, "content", jstr_new(segd));
+                free(segd);
+                jarr_push(norm, am);
+                JVal *um = jobj_new();
+                jobj_set(um, "role", jstr_new("user"));
+                jobj_set(um, "content",
+                         jstr_new(r.toolExecRes.b ? r.toolExecRes.b : ""));
+                jarr_push(norm, um);
+                free(seg);
+                char *np = tagged_build_prompt(norm, toolsEff, toolChoice, wantThink);
+                SB nb; sb_init(&nb); sb_puts(&nb, np);
+                sb_puts(&nb, "\n\nContinue the conversation above with only the assistant's next response.");
+                free(np);
+                free(promptText);
+                promptText = sb_steal(&nb);
+                fprintf(stderr, "[ctok] toolkit tool %s executed; result fed upstream (%d)\n",
+                        r.toolExecName, r.toolExecN);
+                r.raw.n = rawBefore;
+                if (r.raw.b) r.raw.b[r.raw.n] = 0;
+                r.toolExec = 0;
+                r.toolExecRes.n = 0;
+                if (r.toolExecRes.b) r.toolExecRes.b[0] = 0;
+                r.suppressThink = 1;
                 continue;
             }
             done = 1; break;
@@ -3611,6 +3726,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                         if (is_agent_tool(cn0)) { refusedAgent = 1; continue; }
                         const JVal *args = jget(tc, "arguments");
                         char *aj = args ? jdump(args) : strdup("{}");
+                        if (toolkit_is_tool(cn0)) { free(aj); continue; }  // ran locally upstream
                         const char *canon = NULL;
                         char why[400];
                         if (tool_call_check(&r, cn0, aj, &canon, why, sizeof why)) {
@@ -3741,12 +3857,12 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     }
 
     if (r.tp) tp_free(r.tp);
-    sb_free(&r.raw); sb_free(&r.utf); sb_free(&r.pend); sb_free(&r.gemThink); sb_free(&r.jw); sb_free(&r.deltaOut);
+    sb_free(&r.raw); sb_free(&r.utf); sb_free(&r.pend); sb_free(&r.gemThink); sb_free(&r.jw); sb_free(&r.deltaOut); sb_free(&r.toolExecRes);
     if (r.gemCalls) jfree(r.gemCalls);
     for (int i = 0; i < r.nstops; i++) free(r.stops[i]);
     free(r.stops);
     free(promptText);
-    jfree(opts); jfree(norm); jfree(req);
+    jfree(opts); jfree(norm); jfree(req); if (toolsAll) jfree(toolsAll);
 }
 
 // ---------- /v1/messages/count_tokens ----------

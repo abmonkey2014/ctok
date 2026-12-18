@@ -94,6 +94,18 @@ Claude Code ──ANTHROPIC_BASE_URL=127.0.0.1:8317──> ctok proxy
   `-DCTOK_CALM` to compile all of it out.
 - **`pool.c/h`** — pool state (`pool.tok`), passphrase → derived key cache,
   account helpers (`acctj_*`)
+- **`toolkit.c/h` + `toolkit_abi.h`** — plugin system for injecting new
+  tool calls into ctok itself. Drop a `*.dylib`/`*.so` exporting
+  `ctok_toolkit()` (see `toolkit_abi.h`, example `toolkit/sample.c`) into
+  `~/.claude-pool/toolkit/` (or `CTOK_TOOLKIT_DIR`, `./toolkit`,
+  `<exe>/../toolkit`; realpath-deduped, dlopen'd lazily on first request).
+  Plugin tools are merged into the prompt's `tools` array (kept out of the
+  upstream request's native tool list) — when the model emits a
+  `<tool_call>` for one, `call()` runs locally, the result is fed back
+  upstream as a user message, and generation continues: the client never
+  sees a `tool_use` block, so apps get tools they don't natively have.
+  Works in both stream and non-stream paths, capped at 8 exec
+  round-trips/request.
 - **`acct.c` + `acct_int.h`** — provider-agnostic `ClaudeAcct` wrapper
   (account JSON node, mutex, status/cooldown accessors, cookie-jar seeding)
   used for every account type regardless of translator
