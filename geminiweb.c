@@ -130,6 +130,7 @@ static void seed_jar_if_empty(const char *jar, const JVal *acctJson) {
 typedef struct {
     SB body;
     long status;
+    long retryAfter;   // Retry-After header, seconds (-1 = absent)
 } GResp;
 
 static size_t gw_wr(void *ptr, size_t size, size_t nmemb, void *ud) {
@@ -140,7 +141,10 @@ static size_t gw_wr(void *ptr, size_t size, size_t nmemb, void *ud) {
 static size_t gw_hdr(void *ptr, size_t size, size_t nmemb, void *ud) {
     GResp *r = ud;
     size_t n = size * nmemb;
-    if (r && !r->status && n > 12 && !memcmp(ptr, "HTTP/", 5)) r->status = atol((const char *)ptr + 9);
+    if (!r) return n;
+    if (!r->status && n > 12 && !memcmp(ptr, "HTTP/", 5)) r->status = atol((const char *)ptr + 9);
+    if (r->retryAfter < 0 && n > 14 && !strncasecmp((const char *)ptr, "retry-after:", 12))
+        r->retryAfter = atol((const char *)ptr + 12);
     return n;
 }
 
@@ -152,6 +156,7 @@ static long gw_call(const char *jar, const char *method, const char *url,
                     const char *body, size_t bodylen, struct curl_slist *extraHdrs,
                     GResp *r, char *err, size_t errlen) {
     memset(r, 0, sizeof *r);
+    r->retryAfter = -1;
     sb_init(&r->body);
     CURL *h = curl_easy_init();
     if (!h) { snprintf(err, errlen, "curl init failed"); return -1; }
@@ -1134,7 +1139,7 @@ static int geminiweb_complete_locked(JVal *acctJson, const char *modelId, int wa
     curl_easy_setopt(h, CURLOPT_POSTFIELDS, form);
     curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, gw_stream_wr);
     curl_easy_setopt(h, CURLOPT_WRITEDATA, &fr);
-    GResp hsink; memset(&hsink, 0, sizeof hsink);
+    GResp hsink; memset(&hsink, 0, sizeof hsink); hsink.retryAfter = -1;
     curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, gw_hdr);
     curl_easy_setopt(h, CURLOPT_HEADERDATA, &hsink);
     CURLcode cc = curl_easy_perform(h);
@@ -1156,6 +1161,9 @@ static int geminiweb_complete_locked(JVal *acctJson, const char *modelId, int wa
     if (realcode == 429) {
         if (http_status) *http_status = realcode;
         snprintf(err, errlen, "gemini web rate limited (429)");
+        // web-session quota windows are minutes, not hours — don't let the
+        // proxy's 1h default park the whole pool after a brief 429
+        if (retryAfterMs) *retryAfterMs = hsink.retryAfter > 0 ? hsink.retryAfter * 1000L : 90000L;
         return -2;
     }
     if (realcode && realcode != 200) {
@@ -1164,7 +1172,11 @@ static int geminiweb_complete_locked(JVal *acctJson, const char *modelId, int wa
         return -1;
     }
     if (cc != CURLE_OK) { snprintf(err, errlen, "stream failed: %s", curl_easy_strerror(cc)); return -1; }
-    if (quota) { snprintf(err, errlen, "gemini web quota exhausted"); return -2; }
+    if (quota) {
+        snprintf(err, errlen, "gemini web quota exhausted");
+        if (retryAfterMs) *retryAfterMs = hsink.retryAfter > 0 ? hsink.retryAfter * 1000L : 90000L;
+        return -2;
+    }
     if (cb && cb->on_stop) cb->on_stop(cb->ctx, "end_turn");
     return 0;
 
