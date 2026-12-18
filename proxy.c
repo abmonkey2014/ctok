@@ -4529,6 +4529,134 @@ static LB *gem_upstream(const char *gbody, size_t glen, const char *model, int s
     return l;
 }
 
+// Antigravity's LS fires a tiny "conversation title generator" call per new
+// chat. Answer it locally — an LLM roundtrip just to name the tab is waste.
+static int is_title_gen(const char *body, size_t blen) {
+    static const char sig[] = "conversation title generator";
+    if (blen < sizeof sig - 1) return 0;
+    for (size_t i = 0; i + sizeof sig - 1 <= blen; i++)
+        if (!memcmp(body + i, sig, sizeof sig - 1)) return 1;
+    return 0;
+}
+
+static char *local_title_from_text(const char *text) {
+    char buf[128]; size_t n = 0; int words = 0, inword = 0;
+    const char *p = text ? text : "";
+    // if the generator instruction is inline, skip past it
+    const char *sig = strstr(p, "conversation title generator");
+    if (sig) {
+        // the instruction block continues for a few sentences — jump to the
+        // transcript: prefer a "USER:"-style label ahead, else next newline
+        const char *end = sig + 4096;
+        const char *hit = NULL;
+        for (const char *s = sig; s < end && *s; s++) {
+            if ((*s == 'U' || *s == 'u') && !strncasecmp(s, "user:", 5)) { hit = s + 5; break; }
+            if ((*s == 'H' || *s == 'h') && !strncasecmp(s, "human:", 6)) { hit = s + 6; break; }
+        }
+        if (hit) p = hit;
+        else {
+            p = sig;
+            while (*p && *p != '\n') p++;
+            if (*p == '\n') p++;
+        }
+        while (*p == ' ' || *p == '\t') p++;
+    }
+    // skip leading role labels like "USER:" / "Human:" (repeat for nesting)
+    for (int lbl = 0; lbl < 4; lbl++) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+        const char *q = p;
+        while (isalnum((unsigned char)*q) || *q == '_' || *q == '-') q++;
+        if (q > p && *q == ':') { p = q + 1; continue; }
+        break;
+    }
+    for (; *p && words < 5 && n < sizeof buf - 2; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (isspace(ch)) {
+            if (inword) { buf[n++] = ' '; words++; inword = 0; }
+            continue;
+        }
+        if (ch == '#' || ch == '*' || ch == '`' || ch == '"' || ch == '\'' ||
+            ch == '[' || ch == ']' || ch == '(' || ch == ')') continue;
+        buf[n++] = (char)ch; inword = 1;
+    }
+    while (n && buf[n-1] == ' ') n--;
+    buf[n] = 0;
+    if (!n) return strdup("New Conversation");
+    for (size_t i = 0; i < n; i++)
+        if ((i == 0 || buf[i-1] == ' ') && isalpha((unsigned char)buf[i]))
+            buf[i] = (char)toupper((unsigned char)buf[i]);
+    while (n && strchr(".,;:!?", buf[n-1])) buf[--n] = 0;
+    // drop trailing stopwords/prepositions so titles don't end mid-phrase
+    static const char *const stops[] = {
+        "the","a","an","in","on","of","to","for","and","or","with",
+        "at","by","from","is","it","my","me","we","i"
+    };
+    for (;;) {
+        char *sp = strrchr(buf, ' ');
+        const char *last = sp ? sp + 1 : buf;
+        size_t lw = strlen(last);
+        int stop = 0;
+        for (size_t i = 0; i < sizeof stops / sizeof stops[0]; i++)
+            if (strlen(stops[i]) == lw && !strcasecmp(last, stops[i])) { stop = 1; break; }
+        if (!stop || (!sp && lw == strlen(buf))) break;
+        if (sp) { *sp = 0; n = (size_t)(sp - buf); }
+        else break;
+    }
+    if (n > 60) { n = 60; while (n && buf[n] != ' ') n--; buf[n] = 0; }
+    return strdup(buf);
+}
+
+static void gem_title_reply(Client *c, const char *body, size_t blen,
+                            const char *model, int wantStream) {
+    char *textcopy = NULL;
+    JVal *r = jparse(body, blen);
+    if (r) {
+        const JVal *contents = jget(r, "contents");
+        if (contents && contents->t == J_ARR)
+            for (size_t i = contents->len; i-- > 0 && !textcopy;) {
+                const JVal *cm = contents->items[i];
+                const char *role = jstr(jget(cm, "role"));
+                if (role && strcmp(role, "user")) continue;
+                const JVal *parts = jget(cm, "parts");
+                if (parts && parts->t == J_ARR)
+                    for (size_t j = 0; j < parts->len; j++) {
+                        const char *t = jstr(jget(parts->items[j], "text"));
+                        if (t && *t) { textcopy = strndup(t, 4096); break; }
+                    }
+            }
+        jfree(r);
+    }
+    char *title = local_title_from_text(textcopy);
+    free(textcopy);
+    JVal *parts = jarr_new();
+    JVal *p = jobj_new();
+    jobj_set(p, "text", jstr_new(title));
+    jarr_push(parts, p);
+    if (!wantStream) {
+        JVal *cand = jobj_new(); JVal *cont = jobj_new();
+        jobj_set(cont, "role", jstr_new("model"));
+        jobj_set(cont, "parts", parts);
+        jobj_set(cand, "content", cont);
+        jobj_set(cand, "index", jnum_new(0));
+        jobj_set(cand, "finishReason", jstr_new("STOP"));
+        JVal *cands = jarr_new(); jarr_push(cands, cand);
+        JVal *o = jobj_new(); jobj_set(o, "candidates", cands);
+        JVal *um = jobj_new();
+        jobj_set(um, "promptTokenCount", jnum_new(0));
+        jobj_set(um, "candidatesTokenCount", jnum_new(1));
+        jobj_set(um, "totalTokenCount", jnum_new(1));
+        jobj_set(o, "usageMetadata", um);
+        if (model && *model) jobj_set(o, "modelVersion", jstr_new(model));
+        char *js = jdump(o); jfree(o);
+        http_json(c, 200, js); free(js);
+    } else {
+        sse_headers(c);
+        gem_emit_chunk(c, parts, NULL, 0, 1, model);
+        gem_emit_chunk(c, NULL, "STOP", 0, 1, model);
+    }
+    free(title);
+}
+
 static void handle_gemini(Client *c, const char *path, const char *body, size_t blen) {
     // /v1beta/models/<model>:generateContent | :streamGenerateContent[?alt=sse]
     const char *mp = path + strlen("/v1beta/models/");
@@ -4539,6 +4667,11 @@ static void handle_gemini(Client *c, const char *path, const char *body, size_t 
     if (ml >= sizeof model) ml = sizeof model - 1;
     memcpy(model, mp, ml); model[ml] = 0;
     int wantStream = strstr(path, ":streamGenerateContent") != NULL;
+
+    if (is_title_gen(body, blen)) {
+        gem_title_reply(c, body, blen, model, wantStream);
+        return;
+    }
 
     if (ctok_dbg()) {
         static int greqN = 0;
