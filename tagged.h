@@ -16,6 +16,10 @@
 // Returns malloc'd prompt text.
 char *tagged_build_prompt(const JVal *normMsgs, const JVal *tools, const JVal *toolChoice, int allowThink);
 
+// 1 when the toolset triggers dump mode (<file>/<run> blocks instead of the
+// <tool_call> DSL) — snake_case tool names like Antigravity's run_command.
+int tagged_dump_mode(const JVal *tools);
+
 // Build the plain (no-tools) prompt: concatenated sanitized contents.
 char *plain_build_prompt(const JVal *normMsgs);
 

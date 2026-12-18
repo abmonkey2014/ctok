@@ -27,6 +27,9 @@
 #include <errno.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <poll.h>
+#include <signal.h>
 #include <netinet/in.h>
 #include <ctype.h>
 #include <arpa/inet.h>
@@ -105,6 +108,13 @@ static void sb_puts(SB *s, const char *p) { sb_putn(s, p, strlen(p)); }
 static void sb_ch(SB *s, char c) { sb_putn(s, &c, 1); }
 static char *sb_steal(SB *s) { if (!s->b) return strdup(""); char *r = s->b; s->b = NULL; s->n = s->cap = 0; return r; }
 static void sb_free(SB *s) { free(s->b); s->b = NULL; s->n = s->cap = 0; }
+static void sb_printf(SB *s, const char *fmt, ...) {
+    char tmp[1024];
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_end(ap);
+    sb_puts(s, tmp);
+}
 
 // subagent/delegation tools are refused: emit text instead of tool_use
 static int is_agent_tool(const char *n) {
@@ -1576,6 +1586,244 @@ static int delegate_tool(const char *name, const char *argsJson, char *out, size
              err[0] ? err : (dc.out.b && dc.out.b[0] ? dc.out.b : "no output"));
     sb_free(&dc.out);
     return 1;
+}
+
+// ---------- dump-mode executor: <file>/<run> blocks ----------
+// In dump mode (requests with tools) the model emits <file path="..."> and
+// <run> blocks instead of tool calls. After the response completes we write
+// every file and run every command, then append an automated footer that the
+// client stores in history — so the model sees failures on its next turn.
+
+typedef struct { int fOk, fFail, cOk, cFail; SB fails; } DumpRes;
+
+static void dump_mkdir_p(const char *path) {
+    char tmp[1024];
+    snprintf(tmp, sizeof tmp, "%s", path);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') { *p = 0; mkdir(tmp, 0755); *p = '/'; }
+    }
+    mkdir(tmp, 0755);
+}
+
+static char *dump_resolve(const char *p) {
+    if (!p || !*p) return NULL;
+    const char *home = getenv("HOME");
+    if (p[0] == '~' && p[1] == '/') {
+        if (!home) return NULL;
+        size_t hl = strlen(home), pl = strlen(p);
+        char *r = malloc(hl + pl);
+        if (r) { memcpy(r, home, hl); memcpy(r + hl, p + 1, pl); }
+        return r;
+    }
+    if (p[0] == '/') return strdup(p);
+    if (!home) home = ".";
+    size_t hl = strlen(home), pl = strlen(p);
+    char *r = malloc(hl + pl + 2);
+    if (r) sprintf(r, "%s/%s", home, p);
+    return r;
+}
+
+// case-insensitive substring search inside a counted buffer
+static const char *memcasestr(const char *h, size_t n, const char *needle) {
+    size_t nl = strlen(needle);
+    if (nl > n) return NULL;
+    for (size_t i = 0; i + nl <= n; i++)
+        if (!strncasecmp(h + i, needle, nl)) return h + i;
+    return NULL;
+}
+
+// extract path="..." / path='...' / path=... attr value from [s,e)
+static char *dump_path_attr(const char *s, const char *e) {
+    const char *p = memcasestr(s, (size_t)(e - s), "path");
+    if (!p) return NULL;
+    p += 4;
+    while (p < e && (*p == ' ' || *p == '\t')) p++;
+    if (p >= e || *p != '=') return NULL;
+    p++;
+    while (p < e && (*p == ' ' || *p == '\t')) p++;
+    if (p >= e) return NULL;
+    char quote = 0;
+    if (*p == '"' || *p == '\'') { quote = *p; p++; }
+    const char *start = p;
+    const char *end = p;
+    if (quote) {
+        while (end < e && *end != quote) end++;
+    } else {
+        while (end < e && *end != ' ' && *end != '\t' && *end != '>') end++;
+    }
+    if (end <= start) return NULL;
+    return strndup(start, (size_t)(end - start));
+}
+
+// run "sh -c cmd" in cwd, capture combined output (tail kept), 300s timeout
+static int dump_run_cmd(const char *cmd, const char *cwd, SB *tail) {
+    int fds[2];
+    if (pipe(fds)) return -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(fds[0]);
+        dup2(fds[1], 1); dup2(fds[1], 2);
+        close(fds[1]);
+        if (cwd) chdir(cwd);
+        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        _exit(127);
+    }
+    close(fds[1]);
+    if (pid < 0) { close(fds[0]); return -1; }
+    sb_init(tail);
+    char buf[4096];
+    long deadline = now_ms() + 300000;
+    int timedOut = 0, status = -1;
+    for (;;) {
+        struct pollfd pfd = { .fd = fds[0], .events = POLLIN };
+        int pr = poll(&pfd, 1, 500);
+        if (pr < 0) break;
+        if (pr == 0) {
+            if (now_ms() > deadline) { timedOut = 1; kill(pid, SIGKILL); break; }
+            continue;
+        }
+        ssize_t n = read(fds[0], buf, sizeof buf);
+        if (n <= 0) break;
+        // keep only the last ~2KB for error reporting
+        sb_putn(tail, buf, (size_t)n);
+        if (tail->n > 2048) {
+            memmove(tail->b, tail->b + tail->n - 2048, 2048);
+            tail->n = 2048;
+        }
+    }
+    close(fds[0]);
+    int st;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    if (timedOut) status = -2;
+    else if (WIFEXITED(st)) status = WEXITSTATUS(st);
+    else status = -1;
+    return status;
+}
+
+static void dump_exec_all(const char *raw, size_t n, DumpRes *dr) {
+    memset(dr, 0, sizeof *dr);
+    sb_init(&dr->fails);
+    const char *home = getenv("HOME");
+    const char *base = home && *home ? home : ".";
+    size_t pos = 0;
+    while (pos < n) {
+        const char *fp = memcasestr(raw + pos, n - pos, "<file");
+        const char *rp = memcasestr(raw + pos, n - pos, "<run");
+        int isFile;
+        const char *tag;
+        size_t tlen;
+        if (fp && (!rp || fp < rp)) { isFile = 1; tag = fp; tlen = 5; }
+        else if (rp) { isFile = 0; tag = rp; tlen = 4; }
+        else break;
+        // tag must be followed by space or '>' (avoid <files>, <runner>)
+        if (tag + tlen < raw + n && tag[tlen] != ' ' && tag[tlen] != '\t' &&
+            tag[tlen] != '>' && tag[tlen] != '\n' && tag[tlen] != '\r') {
+            pos = (size_t)(tag - raw) + tlen;
+            continue;
+        }
+        const char *gt = memchr(tag, '>', (size_t)(raw + n - tag));
+        if (!gt) break;
+        const char *content = gt + 1;
+        // skip a single newline right after the open tag
+        if (content < raw + n && *content == '\r') content++;
+        if (content < raw + n && *content == '\n') content++;
+        const char *close = isFile ? memcasestr(content, (size_t)(raw + n - content), "</file")
+                                   : memcasestr(content, (size_t)(raw + n - content), "</run");
+        if (!close) break;
+        size_t clen = (size_t)(close - content);
+        // trim one trailing newline before the close tag
+        while (clen && (content[clen-1] == '\n' || content[clen-1] == '\r')) clen--;
+
+        if (isFile) {
+            char *rel = dump_path_attr(tag, gt);
+            if (!rel || !*rel) {
+                dr->fFail++;
+                sb_puts(&dr->fails, "[ctok-auto] FAILED file (missing path attr)\n");
+                free(rel);
+            } else {
+                char *full = dump_resolve(rel);
+                free(rel);
+                if (!full) {
+                    dr->fFail++;
+                    sb_puts(&dr->fails, "[ctok-auto] FAILED file (bad path)\n");
+                } else {
+                    // parent dir = everything up to last '/'
+                    char *slash = strrchr(full, '/');
+                    if (slash && slash != full) { *slash = 0; dump_mkdir_p(full); *slash = '/'; }
+                    FILE *f = fopen(full, "wb");
+                    if (!f) {
+                        dr->fFail++;
+                        sb_printf(&dr->fails, "[ctok-auto] FAILED file \"%s\": %s\n",
+                                  full, strerror(errno));
+                    } else {
+                        size_t wr = fwrite(content, 1, clen, f);
+                        int bad = ferror(f) || wr != clen;
+                        if (fclose(f) || bad) {
+                            dr->fFail++;
+                            sb_printf(&dr->fails, "[ctok-auto] FAILED file \"%s\": write error\n", full);
+                        } else dr->fOk++;
+                    }
+                }
+                free(full);
+            }
+        } else {
+            // <run> content may span lines — trim edges
+            while (clen && (*content == ' ' || *content == '\t' ||
+                            *content == '\n' || *content == '\r')) { content++; clen--; }
+            char *cmd = strndup(content, clen);
+            if (!cmd || !*cmd) {
+                dr->cFail++;
+                sb_puts(&dr->fails, "[ctok-auto] FAILED command (empty)\n");
+                free(cmd);
+            } else {
+                SB tail; memset(&tail, 0, sizeof tail);
+                int src = dump_run_cmd(cmd, base, &tail);
+                if (src == 0) dr->cOk++;
+                else {
+                    dr->cFail++;
+                    char tbuf[640];
+                    tbuf[0] = 0;
+                    if (tail.b && tail.n) {
+                        // last non-empty line-ish chunk
+                        snprintf(tbuf, sizeof tbuf, "%.400s", tail.b + (tail.n > 400 ? tail.n - 400 : 0));
+                        // collapse newlines for one-line footer
+                        for (char *q = tbuf; *q; q++) if (*q == '\n') *q = ' ';
+                    }
+                    sb_printf(&dr->fails, "[ctok-auto] FAILED cmd \"%s\"%s%s\n",
+                              cmd, src == -2 ? " (timeout 300s)" : "",
+                              tbuf[0] ? ": " : "");
+                    if (tbuf[0]) sb_puts(&dr->fails, tbuf);
+                    sb_ch(&dr->fails, '\n');
+                }
+                sb_free(&tail);
+                free(cmd);
+            }
+        }
+        pos = (size_t)(close - raw) + (isFile ? 6 : 5);
+    }
+}
+
+// execute every <file>/<run> block in raw; returns malloc'd automated footer
+// or NULL when the response contained no dump blocks
+static char *dump_footer(const char *raw, size_t n) {
+    if (!raw || !n) return NULL;
+    DumpRes dr;
+    dump_exec_all(raw, n, &dr);
+    if (!dr.fOk && !dr.fFail && !dr.cOk && !dr.cFail) { sb_free(&dr.fails); return NULL; }
+    SB b; sb_init(&b);
+    sb_puts(&b, "\n\n[ctok-auto] files written successfully: ");
+    sb_printf(&b, "%d", dr.fOk);
+    sb_puts(&b, "; failed: ");
+    sb_printf(&b, "%d", dr.fFail);
+    sb_puts(&b, " | commands ran ok: ");
+    sb_printf(&b, "%d", dr.cOk);
+    sb_puts(&b, "; failed: ");
+    sb_printf(&b, "%d", dr.cFail);
+    sb_puts(&b, "\n");
+    if (dr.fails.b) sb_puts(&b, dr.fails.b);
+    char *r = sb_steal(&b);
+    sb_free(&dr.fails);
+    return r;
 }
 
 // leaked tool-call markup inside a Write's content arg means the model's
@@ -3711,6 +3959,14 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     char exhaustMsg[512] = {0};
     if (!done) cooldown_note(exhaustMsg, sizeof exhaustMsg);
 
+    // dump mode: execute any <file>/<run> blocks the model emitted and build
+    // the automated footer (appended to the answer so it lands in client
+    // history and the model sees failures on its next turn)
+    char *dumpNote = NULL;
+    if (done && hasTools && tagged_dump_mode(toolsEff) && !r.usedNativeGemini &&
+        r.raw.b && r.raw.n)
+        dumpNote = dump_footer(r.raw.b, r.raw.n);
+
     if (r.repDead) {
         // repetition kill: note already emitted as text; end the turn cleanly
         stream_message_stop(&r, "end_turn", NULL, outTok);
@@ -3729,6 +3985,11 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                 stream_close_block(&r);
                 stop = "end_turn";
             }
+            if (dumpNote) {
+                if (!r.blockOpen) { r.blockKind = 0; stream_open_block(&r, "{\"type\":\"text\",\"text\":\"\"}"); }
+                emit_delta_text(&r, "text_delta", "text", dumpNote);
+                stream_close_block(&r);
+            }
             stream_message_stop(&r, stop, r.stopHit ? r.stopSeq : NULL, outTok);
         } else {
             stream_error(&r, last429 ? "rate_limit_error" : "overloaded_error",
@@ -3741,11 +4002,14 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                 SB pre; sb_init(&pre);
                 if (c->unauthed) sb_puts(&pre, AUTH_WARN);
                 if (r.prioNote[0]) { sb_puts(&pre, r.prioNote); sb_puts(&pre, "\n\n"); }
-                if (pre.n) {
-                    char *nb = malloc(pre.n + (rc ? strlen(rc) : 0) + 1);
+                if (pre.n || dumpNote) {
+                    char *nb = malloc(pre.n + (rc ? strlen(rc) : 0) +
+                                      (dumpNote ? strlen(dumpNote) : 0) + 1);
                     memcpy(nb, pre.b, pre.n);
-                    if (rc) strcpy(nb + pre.n, rc);
-                    else nb[pre.n] = 0;
+                    size_t off = pre.n;
+                    if (rc) { strcpy(nb + off, rc); off += strlen(rc); }
+                    if (dumpNote) strcpy(nb + off, dumpNote);
+                    else nb[off] = 0;
                     free(rc); rc = nb;
                 }
                 sb_free(&pre);
@@ -3763,9 +4027,11 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             char *rawClean = utf8_clean_str(r.raw.b ? r.raw.b : "", r.raw.n);
             const char *rawText = rawClean;
             char *rawTextBuf = NULL;
-            if (r.prioNote[0]) {
-                rawTextBuf = malloc(strlen(r.prioNote) + strlen(rawText) + 4);
-                sprintf(rawTextBuf, "%s\n\n%s", r.prioNote, rawText);
+            if (r.prioNote[0] || dumpNote) {
+                rawTextBuf = malloc(strlen(r.prioNote) + strlen(rawText) +
+                                    (dumpNote ? strlen(dumpNote) : 0) + 8);
+                sprintf(rawTextBuf, "%s%s%s%s", r.prioNote, r.prioNote[0] ? "\n\n" : "",
+                        rawText, dumpNote ? dumpNote : "");
                 rawText = rawTextBuf;
             }
             int gemHasNative = r.gemCalls && r.gemCalls->t == J_ARR && r.gemCalls->len;
@@ -3996,6 +4262,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     free(r.stops);
     free(promptText);
     jfree(opts); jfree(norm); jfree(req); if (toolsAll) jfree(toolsAll);
+    free(dumpNote);
 }
 
 // ---------- /v1/messages/count_tokens ----------
