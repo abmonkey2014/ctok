@@ -917,7 +917,9 @@ static int acp_run(const JVal *acctJson, const char *model, int think, const cha
             char *argv[] = { bin, "acp", "--stdio", "--include-default-customizations=false", NULL };
             sres = spawn_proc(bin, argv, "/tmp", &p);
         } else {
-            char *argv[] = { bin, "acp", "--agent-type", "summarizer", "--model", (char *)model, NULL };
+            // no --agent-type: default agent has full tools. "summarizer" has
+            // NO tools and "review" is read-only+shell — neither can write files
+            char *argv[] = { bin, "acp", "--model", (char *)model, NULL };
             sres = spawn_proc(bin, argv, "/tmp", &p);
         }
         if (sres) { free(bin); free(ctokBin); if (toolsPath[0]) unlink(toolsPath); snprintf(err, errlen, "failed to spawn %s acp", type); return -1; }
