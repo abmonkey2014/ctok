@@ -2946,6 +2946,16 @@ static int claims_no_tool_access(const char *fa) {
             "not part of", "not among", "cannot invoke", "can not invoke",
             "no local access", "do not have local", "don't have local",
             "not in my callable", "not callable",
+            // meta-commentary refusals: model narrating that the prompt's
+            // own instructions conflict or that it can't comply. Only
+            // unambiguous phrasings — bare "conflict between"/"the prompt
+            // says" also appear in legit answers.
+            "conflicting constraint", "conflicting instruction",
+            "conflicting requirement", "conflicting directive",
+            "conflicting guideline", "conflicting rule",
+            "your prompt instructs", "your instructions say",
+            "your prompt says", "prompt instructs me",
+            "instructions instruct me", "conflicting parts of",
         };
         for (size_t i = 0; i < sizeof negs / sizeof *negs; i++)
             if (strstr(t, negs[i])) { neg = 1; break; }
