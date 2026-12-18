@@ -109,34 +109,30 @@ static const char *PROMPT_NOTHINK =
 "- Never call Task or Agent tools; do the work yourself.\n"
 "- If a reply of yours was rejected before, it wasn't in this tag format — wrap your output in the tags.\n";
 
-// Dump mode: requests carrying tools get NO tool-call DSL at all. The model
-// emits <file>/<run> blocks inside <final_answer>; proxy.c executes them all
-// after the response completes and appends an automated status footer.
-static const char *DUMP_PROMPT =
-"You reply by wrapping your whole answer in one <final_answer>...</final_answer> block.\n"
-"\n"
-"This task needs real work on the user's machine: writing files and running shell commands. "
-"You do NOT have a tool-call API — instead the user's system scans your answer and executes "
-"special blocks automatically:\n"
-"\n"
-"<file path=\"path/relative/to/project/file.ext\">\n"
-"...the COMPLETE file contents, verbatim...\n"
-"</file>\n"
-"\n"
-"<run>\n"
-"shell command to run (configure, build, test...)\n"
-"</run>\n"
-"\n"
-"Rules:\n"
-"- Put every <file> and <run> block INSIDE your <final_answer>.\n"
-"- Emit ALL files first, then <run> blocks last (configure before build, build before test).\n"
-"- Paths are relative to the project directory unless they start with / or ~.\n"
-"- File contents are written byte-for-byte — no escaping, no markdown fences, no commentary inside the tags.\n"
-"- Do not hold back: write every file completely in this one response.\n"
-"- After the blocks, add a short plain-text summary of what you created and ran.\n"
-"- An automated status footer is appended by the system — do not write one yourself.\n"
-"- Never say you cannot write files or run commands — the blocks above ARE how you do it, and they really execute.\n"
-"- If a previous automated footer reported failures, fix them and re-emit the corrected files/commands.\n";
+// Dump mode is only for snake_case toolsets (Antigravity/gemini-cli style:
+// run_command, write_file, ...). PascalCase client tools (Claude Code's
+// Read/Write/Bash, MCP's mcp__*) keep the <tool_call> DSL so they still
+// surface to the client as real tool_use blocks.
+static int tools_snake_case(const JVal *tools) {
+    if (!tools || tools->t != J_ARR) return 0;
+    for (size_t i = 0; i < tools->len; i++) {
+        const JVal *tool = tools->items[i];
+        const JVal *fn = tool;
+        const char *tt = jstr(jget(tool, "type"));
+        if (tt && !strcmp(tt, "function")) {
+            const JVal *f = jget(tool, "function");
+            if (f && f->t == J_OBJ) fn = f;
+        }
+        const char *name = jstr(jget(fn, "name"));
+        if (!name || !*name || !strncmp(name, "mcp__", 5)) continue;
+        if (strchr(name, '_')) return 1;
+    }
+    return 0;
+}
+
+// snake_case tool calls are executed proxy-side by an agent backend (agy) —
+// proxy.c uses this to decide whether to translate+delegate vs emit tool_use
+int tagged_dump_mode(const JVal *tools) { return tools_snake_case(tools); }
 
 // ---------- helpers ----------
 static int parse_tool_block_raw(JVal *payload, int single, JVal *outCalls, char *err, size_t errlen);
@@ -253,29 +249,6 @@ static char *first_tool_name(const JVal *tools) {
     }
     return NULL;
 }
-
-// Dump mode is only for snake_case toolsets (Antigravity/gemini-cli style:
-// run_command, write_file, ...). PascalCase client tools (Claude Code's
-// Read/Write/Bash, MCP's mcp__*) keep the <tool_call> DSL so they still
-// surface to the client as real tool_use blocks.
-static int tools_snake_case(const JVal *tools) {
-    if (!tools || tools->t != J_ARR) return 0;
-    for (size_t i = 0; i < tools->len; i++) {
-        const JVal *tool = tools->items[i];
-        const JVal *fn = tool;
-        const char *tt = jstr(jget(tool, "type"));
-        if (tt && !strcmp(tt, "function")) {
-            const JVal *f = jget(tool, "function");
-            if (f && f->t == J_OBJ) fn = f;
-        }
-        const char *name = jstr(jget(fn, "name"));
-        if (!name || !*name || !strncmp(name, "mcp__", 5)) continue;
-        if (strchr(name, '_')) return 1;
-    }
-    return 0;
-}
-
-int tagged_dump_mode(const JVal *tools) { return tools_snake_case(tools); }
 
 static char *prompt_with_example(const char *tmpl, const JVal *tools) {
     static const char ph[] = "__EX_TOOL__";
@@ -457,20 +430,10 @@ char *tagged_build_prompt(const JVal *normMsgs, const JVal *tools, const JVal *t
     // FormatTaggedPrompt: base + optional tools section (only when tools text non-empty)
     SB toolsText; sb_init(&toolsText);
     format_tools(&toolsText, tools);
-    int dumpMode = toolsText.n > 0 && tools_snake_case(tools);
-    char *prompt;
-    if (dumpMode) {
-        SB dp; sb_init(&dp);
-        if (allowThink)
-            sb_puts(&dp, "You may open with a brief <think>...</think> block, then your <final_answer>.\n\n");
-        sb_puts(&dp, DUMP_PROMPT);
-        prompt = sb_steal(&dp);
-    } else {
-        prompt = prompt_with_example(allowThink ? PROMPT_PARALLEL : PROMPT_NOTHINK, tools);
-    }
+    char *prompt = prompt_with_example(allowThink ? PROMPT_PARALLEL : PROMPT_NOTHINK, tools);
     sb_puts(&parts, prompt);
     free(prompt);
-    if (toolsText.n && !dumpMode) {
+    if (toolsText.n) {
         sb_puts(&parts, "\n\n---\n\n## Available tools — REAL and callable right now: you have full terminal, filesystem, and network access through them. Emit <tool_call> blocks to use them; never claim you lack tools.\n\n");
         sb_puts(&parts, toolsText.b);
         sb_ch(&parts, '\n');
@@ -499,15 +462,11 @@ char *tagged_build_prompt(const JVal *normMsgs, const JVal *tools, const JVal *t
         }
         sb_puts(&parts, "\n\n");
     }
-    if (!dumpMode) {
-        char *tci = tool_choice_instruction(toolChoice);
-        sb_puts(&parts, tci); free(tci);
-        // recency reminder: the tag rules are dozens of lines above a potentially
-        // huge conversation — restate the one rule that matters most last
-        sb_puts(&parts, "\n\nReminder: your entire reply must be wrapped in <think>, <tool_call>, or <final_answer> tags — plain prose outside the tags is rejected and wasted.\n");
-    } else {
-        sb_puts(&parts, "\n\nReminder: put every <file> and <run> block inside your <final_answer>, files first then commands.\n");
-    }
+    char *tci = tool_choice_instruction(toolChoice);
+    sb_puts(&parts, tci); free(tci);
+    // recency reminder: the tag rules are dozens of lines above a potentially
+    // huge conversation — restate the one rule that matters most last
+    sb_puts(&parts, "\n\nReminder: your entire reply must be wrapped in <think>, <tool_call>, or <final_answer> tags — plain prose outside the tags is rejected and wasted.\n");
     return sb_steal(&parts);
 }
 

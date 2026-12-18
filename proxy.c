@@ -108,13 +108,6 @@ static void sb_puts(SB *s, const char *p) { sb_putn(s, p, strlen(p)); }
 static void sb_ch(SB *s, char c) { sb_putn(s, &c, 1); }
 static char *sb_steal(SB *s) { if (!s->b) return strdup(""); char *r = s->b; s->b = NULL; s->n = s->cap = 0; return r; }
 static void sb_free(SB *s) { free(s->b); s->b = NULL; s->n = s->cap = 0; }
-static void sb_printf(SB *s, const char *fmt, ...) {
-    char tmp[1024];
-    va_list ap; va_start(ap, fmt);
-    vsnprintf(tmp, sizeof tmp, fmt, ap);
-    va_end(ap);
-    sb_puts(s, tmp);
-}
 
 // subagent/delegation tools are refused: emit text instead of tool_use
 static int is_agent_tool(const char *n) {
@@ -1588,242 +1581,134 @@ static int delegate_tool(const char *name, const char *argsJson, char *out, size
     return 1;
 }
 
-// ---------- dump-mode executor: <file>/<run> blocks ----------
-// In dump mode (requests with tools) the model emits <file path="..."> and
-// <run> blocks instead of tool calls. After the response completes we write
-// every file and run every command, then append an automated footer that the
-// client stores in history — so the model sees failures on its next turn.
+// ---------- snake_case tool translation -> agy ----------
+// Antigravity/gemini-cli declare snake_case tools (run_command, write_file,
+// read_file...). Instead of emitting them back to the client as tool_use,
+// translate name+args to the canonical Claude-style tool and hand it to the
+// agy agent backend, which has real tools. The result goes back upstream as
+// a normal <tool_result> so the model continues like a regular tool call.
 
-typedef struct { int fOk, fFail, cOk, cFail; SB fails; } DumpRes;
+typedef struct { const char *snake; const char *canon; } ToolMap;
+static const ToolMap TOOL_MAP[] = {
+    {"write_file", "Write"}, {"create_file", "Write"}, {"save_file", "Write"},
+    {"file_write", "Write"}, {"writefile", "Write"},
+    {"read_file", "Read"}, {"view_file", "Read"}, {"open_file", "Read"},
+    {"file_read", "Read"}, {"cat_file", "Read"}, {"readfile", "Read"},
+    {"run_command", "Bash"}, {"bash", "Bash"}, {"shell", "Bash"},
+    {"execute_command", "Bash"}, {"run_shell", "Bash"}, {"terminal", "Bash"},
+    {"list_directory", "LS"}, {"list_dir", "LS"}, {"list_files", "LS"},
+    {"dir", "LS"},
+    {"search_files", "Grep"}, {"grep", "Grep"}, {"search", "Grep"},
+    {"code_search", "Grep"}, {"find_in_files", "Grep"},
+    {"glob", "Glob"}, {"file_glob", "Glob"}, {"glob_files", "Glob"},
+    {"find_files", "Glob"},
+    {"web_fetch", "WebFetch"}, {"fetch_url", "WebFetch"}, {"http_get", "WebFetch"},
+    {"web_request", "WebFetch"},
+    {"edit_file", "Edit"}, {"replace_in_file", "Edit"}, {"str_replace", "Edit"},
+    {"multi_edit", "MultiEdit"}, {"multi_edit_file", "MultiEdit"},
+    {NULL, NULL}
+};
 
-static void dump_mkdir_p(const char *path) {
-    char tmp[1024];
-    snprintf(tmp, sizeof tmp, "%s", path);
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p == '/') { *p = 0; mkdir(tmp, 0755); *p = '/'; }
+static const char *arg_alias(JVal *args, const char *const *aliases, size_t na) {
+    if (!args || args->t != J_OBJ) return NULL;
+    for (size_t i = 0; i < args->klen; i++) {
+        const char *k = args->keys[i];
+        if (!k) continue;
+        for (size_t a = 0; a < na; a++)
+            if (!strcasecmp(k, aliases[a])) {
+                const char *v = jstr(args->vals[i]);
+                if (v) return v;
+            }
     }
-    mkdir(tmp, 0755);
-}
-
-static char *dump_resolve(const char *p) {
-    if (!p || !*p) return NULL;
-    const char *home = getenv("HOME");
-    if (p[0] == '~' && p[1] == '/') {
-        if (!home) return NULL;
-        size_t hl = strlen(home), pl = strlen(p);
-        char *r = malloc(hl + pl);
-        if (r) { memcpy(r, home, hl); memcpy(r + hl, p + 1, pl); }
-        return r;
-    }
-    if (p[0] == '/') return strdup(p);
-    if (!home) home = ".";
-    size_t hl = strlen(home), pl = strlen(p);
-    char *r = malloc(hl + pl + 2);
-    if (r) sprintf(r, "%s/%s", home, p);
-    return r;
-}
-
-// case-insensitive substring search inside a counted buffer
-static const char *memcasestr(const char *h, size_t n, const char *needle) {
-    size_t nl = strlen(needle);
-    if (nl > n) return NULL;
-    for (size_t i = 0; i + nl <= n; i++)
-        if (!strncasecmp(h + i, needle, nl)) return h + i;
     return NULL;
 }
 
-// extract path="..." / path='...' / path=... attr value from [s,e)
-static char *dump_path_attr(const char *s, const char *e) {
-    const char *p = memcasestr(s, (size_t)(e - s), "path");
-    if (!p) return NULL;
-    p += 4;
-    while (p < e && (*p == ' ' || *p == '\t')) p++;
-    if (p >= e || *p != '=') return NULL;
-    p++;
-    while (p < e && (*p == ' ' || *p == '\t')) p++;
-    if (p >= e) return NULL;
-    char quote = 0;
-    if (*p == '"' || *p == '\'') { quote = *p; p++; }
-    const char *start = p;
-    const char *end = p;
-    if (quote) {
-        while (end < e && *end != quote) end++;
-    } else {
-        while (end < e && *end != ' ' && *end != '\t' && *end != '>') end++;
+static const char *const A_PATH[] = {"file_path", "path", "filepath", "filename",
+    "file", "target_file", "FilePath", "Path", "TargetPath", "TargetFile"};
+static const char *const A_LSPATH[] = {"path", "directory", "dir", "folder",
+    "Directory", "Path", "Folder"};
+static const char *const A_CONTENT[] = {"content", "text", "data", "contents",
+    "file_content", "Content", "Text", "Data"};
+static const char *const A_COMMAND[] = {"command", "commandline", "CommandLine",
+    "cmd", "command_line", "script", "ShellCommand", "shell_command"};
+static const char *const A_PATTERN[] = {"pattern", "query", "regex", "search",
+    "SearchPattern", "search_pattern", "glob"};
+static const char *const A_URL[] = {"url", "uri", "link", "URL"};
+static const char *const A_OLD[] = {"old_string", "old", "find", "search_text",
+    "oldText", "old_string"};
+static const char *const A_NEW[] = {"new_string", "new", "replace", "replace_text",
+    "newText"};
+static const char *const A_TMO[] = {"timeout", "timeout_ms", "Timeout"};
+
+// translate a snake_case tool call to canonical name + args JSON.
+// Returns 1 and mallocs *outName/*outArgs when the name is recognized.
+static int agy_translate(const char *name, const char *argsJson,
+                         char **outName, char **outArgs) {
+    if (!name || !*name) return 0;
+    const char *canon = NULL;
+    for (int i = 0; TOOL_MAP[i].snake; i++)
+        if (!strcasecmp(name, TOOL_MAP[i].snake)) { canon = TOOL_MAP[i].canon; break; }
+    if (!canon) return 0;
+    JVal *a = (argsJson && *argsJson) ? jparse(argsJson, strlen(argsJson)) : NULL;
+    JVal *o = jobj_new();
+    const char *v;
+    if (!strcmp(canon, "Write") || !strcmp(canon, "Read") ||
+        !strcmp(canon, "Edit") || !strcmp(canon, "MultiEdit")) {
+        v = arg_alias(a, A_PATH, sizeof A_PATH / sizeof *A_PATH);
+        if (v) jobj_set(o, "file_path", jstr_new(v));
+        if (!strcmp(canon, "Write")) {
+            v = arg_alias(a, A_CONTENT, sizeof A_CONTENT / sizeof *A_CONTENT);
+            if (v) jobj_set(o, "content", jstr_new(v));
+        } else if (!strcmp(canon, "Edit")) {
+            v = arg_alias(a, A_OLD, sizeof A_OLD / sizeof *A_OLD);
+            if (v) jobj_set(o, "old_string", jstr_new(v));
+            v = arg_alias(a, A_NEW, sizeof A_NEW / sizeof *A_NEW);
+            if (v) jobj_set(o, "new_string", jstr_new(v));
+        } else if (!strcmp(canon, "MultiEdit")) {
+            const JVal *ed = a ? jget(a, "edits") : NULL;
+            if (ed) jobj_set(o, "edits", jclone(ed));
+        } else {   // Read
+            v = arg_alias(a, (const char *const[]){"offset","Offset"}, 2);
+            if (v) jobj_set(o, "offset", jnum_new(atol(v)));
+            v = arg_alias(a, (const char *const[]){"limit","Limit"}, 2);
+            if (v) jobj_set(o, "limit", jnum_new(atol(v)));
+        }
+    } else if (!strcmp(canon, "Bash")) {
+        v = arg_alias(a, A_COMMAND, sizeof A_COMMAND / sizeof *A_COMMAND);
+        if (v) jobj_set(o, "command", jstr_new(v));
+        v = arg_alias(a, A_TMO, sizeof A_TMO / sizeof *A_TMO);
+        if (v) jobj_set(o, "timeout", jnum_new(atol(v)));
+    } else if (!strcmp(canon, "LS")) {
+        v = arg_alias(a, A_LSPATH, sizeof A_LSPATH / sizeof *A_LSPATH);
+        jobj_set(o, "path", jstr_new(v ? v : "."));
+    } else if (!strcmp(canon, "Grep") || !strcmp(canon, "Glob")) {
+        v = arg_alias(a, A_PATTERN, sizeof A_PATTERN / sizeof *A_PATTERN);
+        if (v) jobj_set(o, "pattern", jstr_new(v));
+        v = arg_alias(a, A_LSPATH, sizeof A_LSPATH / sizeof *A_LSPATH);
+        if (v) jobj_set(o, "path", jstr_new(v));
+    } else if (!strcmp(canon, "WebFetch")) {
+        v = arg_alias(a, A_URL, sizeof A_URL / sizeof *A_URL);
+        if (v) jobj_set(o, "url", jstr_new(v));
     }
-    if (end <= start) return NULL;
-    return strndup(start, (size_t)(end - start));
+    char *js = jdump(o);
+    jfree(o);
+    if (a) jfree(a);
+    if (!js) return 0;
+    *outName = strdup(canon);
+    *outArgs = js;
+    return 1;
 }
 
-// run "sh -c cmd" in cwd, capture combined output (tail kept), 300s timeout
-static int dump_run_cmd(const char *cmd, const char *cwd, SB *tail) {
-    int fds[2];
-    if (pipe(fds)) return -1;
-    pid_t pid = fork();
-    if (pid == 0) {
-        close(fds[0]);
-        dup2(fds[1], 1); dup2(fds[1], 2);
-        close(fds[1]);
-        if (cwd) chdir(cwd);
-        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
-        _exit(127);
-    }
-    close(fds[1]);
-    if (pid < 0) { close(fds[0]); return -1; }
-    sb_init(tail);
-    char buf[4096];
-    long deadline = now_ms() + 300000;
-    int timedOut = 0, status = -1;
-    for (;;) {
-        struct pollfd pfd = { .fd = fds[0], .events = POLLIN };
-        int pr = poll(&pfd, 1, 500);
-        if (pr < 0) break;
-        if (pr == 0) {
-            if (now_ms() > deadline) { timedOut = 1; kill(pid, SIGKILL); break; }
-            continue;
-        }
-        ssize_t n = read(fds[0], buf, sizeof buf);
-        if (n <= 0) break;
-        // keep only the last ~2KB for error reporting
-        sb_putn(tail, buf, (size_t)n);
-        if (tail->n > 2048) {
-            memmove(tail->b, tail->b + tail->n - 2048, 2048);
-            tail->n = 2048;
-        }
-    }
-    close(fds[0]);
-    int st;
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-    if (timedOut) status = -2;
-    else if (WIFEXITED(st)) status = WEXITSTATUS(st);
-    else status = -1;
-    return status;
-}
-
-static void dump_exec_all(const char *raw, size_t n, DumpRes *dr) {
-    memset(dr, 0, sizeof *dr);
-    sb_init(&dr->fails);
-    const char *home = getenv("HOME");
-    const char *base = home && *home ? home : ".";
-    size_t pos = 0;
-    while (pos < n) {
-        const char *fp = memcasestr(raw + pos, n - pos, "<file");
-        const char *rp = memcasestr(raw + pos, n - pos, "<run");
-        int isFile;
-        const char *tag;
-        size_t tlen;
-        if (fp && (!rp || fp < rp)) { isFile = 1; tag = fp; tlen = 5; }
-        else if (rp) { isFile = 0; tag = rp; tlen = 4; }
-        else break;
-        // tag must be followed by space or '>' (avoid <files>, <runner>)
-        if (tag + tlen < raw + n && tag[tlen] != ' ' && tag[tlen] != '\t' &&
-            tag[tlen] != '>' && tag[tlen] != '\n' && tag[tlen] != '\r') {
-            pos = (size_t)(tag - raw) + tlen;
-            continue;
-        }
-        const char *gt = memchr(tag, '>', (size_t)(raw + n - tag));
-        if (!gt) break;
-        const char *content = gt + 1;
-        // skip a single newline right after the open tag
-        if (content < raw + n && *content == '\r') content++;
-        if (content < raw + n && *content == '\n') content++;
-        const char *close = isFile ? memcasestr(content, (size_t)(raw + n - content), "</file")
-                                   : memcasestr(content, (size_t)(raw + n - content), "</run");
-        if (!close) break;
-        size_t clen = (size_t)(close - content);
-        // trim one trailing newline before the close tag
-        while (clen && (content[clen-1] == '\n' || content[clen-1] == '\r')) clen--;
-
-        if (isFile) {
-            char *rel = dump_path_attr(tag, gt);
-            if (!rel || !*rel) {
-                dr->fFail++;
-                sb_puts(&dr->fails, "[ctok-auto] FAILED file (missing path attr)\n");
-                free(rel);
-            } else {
-                char *full = dump_resolve(rel);
-                free(rel);
-                if (!full) {
-                    dr->fFail++;
-                    sb_puts(&dr->fails, "[ctok-auto] FAILED file (bad path)\n");
-                } else {
-                    // parent dir = everything up to last '/'
-                    char *slash = strrchr(full, '/');
-                    if (slash && slash != full) { *slash = 0; dump_mkdir_p(full); *slash = '/'; }
-                    FILE *f = fopen(full, "wb");
-                    if (!f) {
-                        dr->fFail++;
-                        sb_printf(&dr->fails, "[ctok-auto] FAILED file \"%s\": %s\n",
-                                  full, strerror(errno));
-                    } else {
-                        size_t wr = fwrite(content, 1, clen, f);
-                        int bad = ferror(f) || wr != clen;
-                        if (fclose(f) || bad) {
-                            dr->fFail++;
-                            sb_printf(&dr->fails, "[ctok-auto] FAILED file \"%s\": write error\n", full);
-                        } else dr->fOk++;
-                    }
-                }
-                free(full);
-            }
-        } else {
-            // <run> content may span lines — trim edges
-            while (clen && (*content == ' ' || *content == '\t' ||
-                            *content == '\n' || *content == '\r')) { content++; clen--; }
-            char *cmd = strndup(content, clen);
-            if (!cmd || !*cmd) {
-                dr->cFail++;
-                sb_puts(&dr->fails, "[ctok-auto] FAILED command (empty)\n");
-                free(cmd);
-            } else {
-                SB tail; memset(&tail, 0, sizeof tail);
-                int src = dump_run_cmd(cmd, base, &tail);
-                if (src == 0) dr->cOk++;
-                else {
-                    dr->cFail++;
-                    char tbuf[640];
-                    tbuf[0] = 0;
-                    if (tail.b && tail.n) {
-                        // last non-empty line-ish chunk
-                        snprintf(tbuf, sizeof tbuf, "%.400s", tail.b + (tail.n > 400 ? tail.n - 400 : 0));
-                        // collapse newlines for one-line footer
-                        for (char *q = tbuf; *q; q++) if (*q == '\n') *q = ' ';
-                    }
-                    sb_printf(&dr->fails, "[ctok-auto] FAILED cmd \"%s\"%s%s\n",
-                              cmd, src == -2 ? " (timeout 300s)" : "",
-                              tbuf[0] ? ": " : "");
-                    if (tbuf[0]) sb_puts(&dr->fails, tbuf);
-                    sb_ch(&dr->fails, '\n');
-                }
-                sb_free(&tail);
-                free(cmd);
-            }
-        }
-        pos = (size_t)(close - raw) + (isFile ? 6 : 5);
-    }
-}
-
-// execute every <file>/<run> block in raw; returns malloc'd automated footer
-// or NULL when the response contained no dump blocks
-static char *dump_footer(const char *raw, size_t n) {
-    if (!raw || !n) return NULL;
-    DumpRes dr;
-    dump_exec_all(raw, n, &dr);
-    if (!dr.fOk && !dr.fFail && !dr.cOk && !dr.cFail) { sb_free(&dr.fails); return NULL; }
-    SB b; sb_init(&b);
-    sb_puts(&b, "\n\n[ctok-auto] files written successfully: ");
-    sb_printf(&b, "%d", dr.fOk);
-    sb_puts(&b, "; failed: ");
-    sb_printf(&b, "%d", dr.fFail);
-    sb_puts(&b, " | commands ran ok: ");
-    sb_printf(&b, "%d", dr.cOk);
-    sb_puts(&b, "; failed: ");
-    sb_printf(&b, "%d", dr.cFail);
-    sb_puts(&b, "\n");
-    if (dr.fails.b) sb_puts(&b, dr.fails.b);
-    char *r = sb_steal(&b);
-    sb_free(&dr.fails);
-    return r;
+// feed a delegated tool result back upstream, shared by stream + non-stream
+static void tool_result_append(Req *r, const char *name, const char *res, int err) {
+    if (r->toolExecRes.n) sb_puts(&r->toolExecRes, "\n");
+    sb_puts(&r->toolExecRes, "<tool_result name=\"");
+    sb_puts(&r->toolExecRes, name);
+    sb_puts(&r->toolExecRes, err ? "\" error=\"1\">\n" : "\">\n");
+    sb_puts(&r->toolExecRes, res);
+    sb_puts(&r->toolExecRes, "\n</tool_result>");
+    snprintf(r->toolExecName, sizeof r->toolExecName, "%s", name);
+    r->toolExec = 1;
 }
 
 // leaked tool-call markup inside a Write's content arg means the model's
@@ -1925,6 +1810,26 @@ static int on_tagged(const TaggedEvent *ev, void *ctx) {
             if (r->stream) r->emitted = 1;
             stream_close_block(r);
             break;
+        }
+        // snake_case client tools (Antigravity/gemini-cli): translate to the
+        // canonical tool + args and hand to the agy agent backend — it has
+        // real tools, so the call actually executes instead of bouncing back
+        // to the client. Falls through to the normal path when no backend.
+        {
+            char *trName = NULL, *trArgs = NULL;
+            if (agy_translate(ev->name, ev->argsJson, &trName, &trArgs)) {
+                size_t cap = 256 * 1024;
+                char *res = malloc(cap);
+                int drc = delegate_tool(trName, trArgs, res, cap);
+                free(trName); free(trArgs);
+                if (drc >= 0) {
+                    if (!res[0]) snprintf(res, cap, "(tool returned no output)");
+                    tool_result_append(r, ev->name, res, drc);
+                    free(res);
+                    break;
+                }
+                free(res);
+            }
         }
         const char *canon = NULL;
         char why[400];
@@ -3832,23 +3737,32 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                     for (size_t i = 0; i < pc->len; i++) {
                         JVal *tc = pc->items[i];
                         const char *cn = jstr(jget(tc, "name"));
-                        if (!toolkit_is_tool(cn)) continue;
                         const JVal *args = jget(tc, "arguments");
                         char *aj = args ? jdump(args) : strdup("{}");
+                        // snake_case tools translate to canonical and run on
+                        // the agy backend; unrecognized + no backend -> leave
+                        // for the client as a normal tool_use
+                        char *trName = NULL, *trArgs = NULL;
+                        int snake = agy_translate(cn, aj ? aj : "{}", &trName, &trArgs);
+                        if (!toolkit_is_tool(cn) && !snake) { free(aj); continue; }
+                        const char *useName = snake ? trName : cn;
+                        const char *useArgs = snake ? trArgs : (aj ? aj : "{}");
                         size_t cap = 256 * 1024;
-                        char *res = malloc(cap);
-                        int drc = delegate_tool(cn, aj ? aj : "{}", res, cap);
-                        int trc = drc >= 0 ? drc : toolkit_call(cn, aj, res, cap);
-                        free(aj);
+                        char *res = malloc(cap); res[0] = 0;
+                        int drc = delegate_tool(useName, useArgs, res, cap);
+                        int trc;
+                        if (snake) {
+                            if (drc < 0) {   // no agent backend — client tool_use
+                                free(res); free(trName); free(trArgs); free(aj);
+                                continue;
+                            }
+                            trc = drc;
+                        } else {
+                            trc = drc >= 0 ? drc : toolkit_call(cn, aj, res, cap);
+                        }
+                        free(trName); free(trArgs); free(aj);
                         if (!res[0]) snprintf(res, cap, "(tool returned no output)");
-                        if (r.toolExecRes.n) sb_puts(&r.toolExecRes, "\n");
-                        sb_puts(&r.toolExecRes, "<tool_result name=\"");
-                        sb_puts(&r.toolExecRes, cn);
-                        sb_puts(&r.toolExecRes, trc ? "\" error=\"1\">\n" : "\">\n");
-                        sb_puts(&r.toolExecRes, res);
-                        sb_puts(&r.toolExecRes, "\n</tool_result>");
-                        snprintf(r.toolExecName, sizeof r.toolExecName, "%s", cn);
-                        r.toolExec = 1;
+                        tool_result_append(&r, cn, res, trc);
                         free(res);
                     }
                 }
@@ -3959,14 +3873,6 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     char exhaustMsg[512] = {0};
     if (!done) cooldown_note(exhaustMsg, sizeof exhaustMsg);
 
-    // dump mode: execute any <file>/<run> blocks the model emitted and build
-    // the automated footer (appended to the answer so it lands in client
-    // history and the model sees failures on its next turn)
-    char *dumpNote = NULL;
-    if (done && hasTools && tagged_dump_mode(toolsEff) && !r.usedNativeGemini &&
-        r.raw.b && r.raw.n)
-        dumpNote = dump_footer(r.raw.b, r.raw.n);
-
     if (r.repDead) {
         // repetition kill: note already emitted as text; end the turn cleanly
         stream_message_stop(&r, "end_turn", NULL, outTok);
@@ -3985,11 +3891,6 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                 stream_close_block(&r);
                 stop = "end_turn";
             }
-            if (dumpNote) {
-                if (!r.blockOpen) { r.blockKind = 0; stream_open_block(&r, "{\"type\":\"text\",\"text\":\"\"}"); }
-                emit_delta_text(&r, "text_delta", "text", dumpNote);
-                stream_close_block(&r);
-            }
             stream_message_stop(&r, stop, r.stopHit ? r.stopSeq : NULL, outTok);
         } else {
             stream_error(&r, last429 ? "rate_limit_error" : "overloaded_error",
@@ -4002,14 +3903,11 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                 SB pre; sb_init(&pre);
                 if (c->unauthed) sb_puts(&pre, AUTH_WARN);
                 if (r.prioNote[0]) { sb_puts(&pre, r.prioNote); sb_puts(&pre, "\n\n"); }
-                if (pre.n || dumpNote) {
-                    char *nb = malloc(pre.n + (rc ? strlen(rc) : 0) +
-                                      (dumpNote ? strlen(dumpNote) : 0) + 1);
+                if (pre.n) {
+                    char *nb = malloc(pre.n + (rc ? strlen(rc) : 0) + 1);
                     memcpy(nb, pre.b, pre.n);
-                    size_t off = pre.n;
-                    if (rc) { strcpy(nb + off, rc); off += strlen(rc); }
-                    if (dumpNote) strcpy(nb + off, dumpNote);
-                    else nb[off] = 0;
+                    if (rc) strcpy(nb + pre.n, rc);
+                    else nb[pre.n] = 0;
                     free(rc); rc = nb;
                 }
                 sb_free(&pre);
@@ -4027,11 +3925,9 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             char *rawClean = utf8_clean_str(r.raw.b ? r.raw.b : "", r.raw.n);
             const char *rawText = rawClean;
             char *rawTextBuf = NULL;
-            if (r.prioNote[0] || dumpNote) {
-                rawTextBuf = malloc(strlen(r.prioNote) + strlen(rawText) +
-                                    (dumpNote ? strlen(dumpNote) : 0) + 8);
-                sprintf(rawTextBuf, "%s%s%s%s", r.prioNote, r.prioNote[0] ? "\n\n" : "",
-                        rawText, dumpNote ? dumpNote : "");
+            if (r.prioNote[0]) {
+                rawTextBuf = malloc(strlen(r.prioNote) + strlen(rawText) + 4);
+                sprintf(rawTextBuf, "%s\n\n%s", r.prioNote, rawText);
                 rawText = rawTextBuf;
             }
             int gemHasNative = r.gemCalls && r.gemCalls->t == J_ARR && r.gemCalls->len;
@@ -4262,7 +4158,6 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     free(r.stops);
     free(promptText);
     jfree(opts); jfree(norm); jfree(req); if (toolsAll) jfree(toolsAll);
-    free(dumpNote);
 }
 
 // ---------- /v1/messages/count_tokens ----------
