@@ -19,6 +19,7 @@ char *prompt_pass(const char *prompt);
 
 // Derive 64-byte key from passphrase+salt.
 void pool_derive(const char *pass, const unsigned char *salt, unsigned char dk[64]);
+void pool_derive_bound(const char *pass, const unsigned char *salt, unsigned char dk[64]);
 
 // Import an addon-exported .tok (pass = its password) into the pool.
 // Returns 0 ok; err filled on failure. Uses pass as the pool password too.
@@ -32,13 +33,19 @@ JVal *pool_load_dk(const unsigned char dk[64], char *err, size_t errlen);
 int pool_save_dk(const unsigned char dk[64], JVal *pool, char *err, size_t errlen);
 // Unlock: verify pass against pool.tok, cache derived key. Returns 0 ok.
 int pool_unlock(const char *pass, char *err, size_t errlen);
+int pool_create(const char *pass, char *err, size_t errlen);  // fresh empty pool, no .tok needed
 void pool_lock(void);                   // remove cached key
 int pool_is_unlocked(void);
 
 // helpers over pool JSON
 JVal *pool_accounts(JVal *pool);
 JVal *acct_by_id(JVal *pool, const char *id);
-const char *acctj_type(const JVal *acct);     // "claude" (default), "gemini", "agy", "devin", "chatgpt", "oauth"
+const char *acctj_type(const JVal *acct);     // "claude" (default), "gemini", "agy", "devin", "chatgpt", "oauth", "openai"
+
+// Add/update a generic OpenAI-compatible provider account.
+int pool_upsert_openai(JVal *pool, const char *providerId, const char *apiKey,
+                       const char *accountId, const char *baseUrlOverride,
+                       const char *name, char *err, size_t errlen);
 const char *acctj_session_key(JVal *acct);   // "sessionKey" field
 long acctj_cd(JVal *acct);                   // cooldown-until ms, 0 = ready
 int acctj_ready(JVal *acct);
@@ -53,6 +60,13 @@ int pool_upsert_oauth(JVal *pool, const char *token, const char *name, char *err
 // cred is either a bare accessToken or a "name=value; name=value" cookie header.
 int pool_upsert_chatgpt(JVal *pool, const char *cred, const char *email, const char *name,
                         char *err, size_t errlen);
+// cred is a "name=value; name=value" cookie header for gemini.google.com.
+int pool_upsert_gemini_web(JVal *pool, const char *cred, const char *email,
+                           const char *name, char *err, size_t errlen);
+// cred is a "name=value; name=value" cookie header for google.com (AI Mode).
+int pool_upsert_aimode(JVal *pool, const char *cred, const char *email,
+                       const char *name, const char *bridge,
+                       char *err, size_t errlen);
 
 // sessionKey extraction from addon sessions object is done in pool_import.
 

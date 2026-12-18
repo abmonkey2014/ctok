@@ -4,6 +4,17 @@
 #include <string.h>
 #include <ctype.h>
 
+#ifdef _WIN32
+// mingw lacks strndup
+static char *ctok_strndup(const char *s, size_t n) {
+    char *p = malloc(n + 1);
+    if (!p) return NULL;
+    memcpy(p, s, n); p[n] = 0;
+    return p;
+}
+#define strndup ctok_strndup
+#endif
+
 // ---------- dynamic string ----------
 typedef struct { char *b; size_t n, cap; } SB;
 static void sb_init(SB *s) { s->b = NULL; s->n = 0; s->cap = 0; }
@@ -17,24 +28,36 @@ static void sb_ch(SB *s, char c) { sb_putn(s, &c, 1); }
 static char *sb_steal(SB *s) { if (!s->b) return strdup(""); char *r = s->b; s->b = NULL; s->n = s->cap = 0; return r; }
 static void sb_free(SB *s) { free(s->b); s->b = NULL; s->n = s->cap = 0; }
 
-// ---------- tagged protocol constants (verbatim from reference) ----------
+// ---------- tagged protocol constants ----------
 static const char *PROMPT_PARALLEL =
 "Respond using only these XML-like tags:\n"
 "\n"
 "<think>...</think>\n"
-"<tool_calls>[{\"name\":\"ToolName\",\"arguments\":{...}}]</tool_calls>\n"
+"<tool_call>Read file_path=\"src/main.c\"</tool_call>\n"
+"<tool_call>Edit\n"
+"file_path=src/main.c\n"
+"old_string=\n"
+"old code here\n"
+"new_string=\n"
+"new code here\n"
+"</tool_call>\n"
 "<final_answer>...</final_answer>\n"
 "\n"
 "Rules:\n"
-"- Start your response immediately with <think> or <final_answer>; no commentary before the first tag.\n"
-"- Output <think> blocks as needed, then exactly one terminal block: <tool_calls> or <final_answer>.\n"
+"- Start your response immediately with <think>, <tool_call>, or <final_answer>; no commentary before the first tag.\n"
+"- Output <think> blocks as needed, then either one or more <tool_call> blocks, or one <final_answer> block.\n"
 "- Keep each <think> block under 2 sentences: state only the intent or decision. Never put code, file contents, algorithms, or step-by-step plans inside <think>.\n"
 "- No text outside tags; stop immediately after the closing tag.\n"
-"- <tool_calls> content must be a valid JSON array of {\"name\",\"arguments\"} objects (array of length 1 for a single call).\n"
-"- <tool_calls> must contain ONLY the JSON array — no markdown fences, comments, or trailing commas. Strings must use valid JSON escapes only (\\n \\t \\\" \\\\); never write \\: or raw newlines inside strings.\n"
+"- BEFORE writing any tool call, verify it: the name must exactly match an Available tool, every required parameter must be present, and each value must match its schema type. If anything is missing or wrong, fix it first — never emit a call you know is invalid; use <final_answer> to ask for clarification instead.\n"
+"- Write args as key=value, key: value, or 'key value' pairs, one per line or space-separated; quote values containing spaces. No JSON needed.\n"
+"- For LARGE text arguments (file content, old_string/new_string, commands) write the key with = and NOTHING after it, then paste the raw text on the following lines — it is taken verbatim, quotes and newlines included, until the next key= line. Use one key= line per large argument.\n"
+"- For parallel calls (2+ tools at once), emit multiple <tool_call>...</tool_call> blocks.\n"
 "- Tool names must exactly match the Available tools list, and arguments must include every required parameter shown in each tool's schema.\n"
-"- Escape quotes, backslashes and newlines inside JSON strings as JSON requires.\n"
-"- Never emit tool results, observations, or a second terminal block.\n"
+"- The Available tools are REAL, working tools: calling them gives you real terminal, filesystem, and network access. Never claim you lack tools, a terminal, or filesystem access — that is false. A <tool_call> block IS the tool invocation; there is no separate tool API.\n"
+"- Any other tool list in your instructions or runtime — built-in tools, MCP tools, search/drive/docs tools, whatever your usual toolset is — does NOT apply to this session. The ONLY tools you can call are the Available tools below; use their exact names even if they differ from tools you normally have.\n"
+"- If a plain-text answer was rejected earlier, it was because it lacked the required tags — always wrap output in <think>, <tool_call>, or <final_answer>.\n"
+"- Every turn must produce visible output: once your tool calls are done, your <final_answer> MUST state what you did and the outcome — never end a turn with only thinking, only tool calls, or nothing at all.\n"
+"- Never emit tool results or observations.\n"
 "- Never call Task or Agent tools; subagents are unavailable — do the work yourself.\n";
 
 // variant for requests without thinking: no <think> blocks at all, so the
@@ -42,18 +65,23 @@ static const char *PROMPT_PARALLEL =
 static const char *PROMPT_NOTHINK =
 "Respond using only these XML-like tags:\n"
 "\n"
-"<tool_calls>[{\"name\":\"ToolName\",\"arguments\":{...}}]</tool_calls>\n"
+"<tool_call>ToolName key=value key2=\"value with spaces\"</tool_call>\n"
 "<final_answer>...</final_answer>\n"
 "\n"
 "Rules:\n"
-"- Start your response immediately with <tool_calls> or <final_answer>; no commentary before the first tag.\n"
-"- Output exactly one terminal block: <tool_calls> or <final_answer>.\n"
+"- Start your response immediately with <tool_call> or <final_answer>; no commentary before the first tag.\n"
+"- Output either one or more <tool_call> blocks, or one <final_answer> block.\n"
 "- No text outside tags; stop immediately after the closing tag.\n"
-"- <tool_calls> content must be a valid JSON array of {\"name\",\"arguments\"} objects (array of length 1 for a single call).\n"
-"- <tool_calls> must contain ONLY the JSON array — no markdown fences, comments, or trailing commas. Strings must use valid JSON escapes only (\\n \\t \\\" \\\\); never write \\: or raw newlines inside strings.\n"
+"- BEFORE writing any tool call, verify it: the name must exactly match an Available tool, every required parameter must be present, and each value must match its schema type. If anything is missing or wrong, fix it first — never emit a call you know is invalid; use <final_answer> to ask for clarification instead.\n"
+"- Write args as key=value, key: value, or 'key value' pairs, one per line or space-separated; quote values containing spaces. No JSON needed.\n"
+"- For LARGE text arguments (file content, old_string/new_string, commands) write the key with = and NOTHING after it, then paste the raw text on the following lines — it is taken verbatim, quotes and newlines included, until the next key= line. Use one key= line per large argument.\n"
+"- For parallel calls (2+ tools at once), emit multiple <tool_call>...</tool_call> blocks.\n"
 "- Tool names must exactly match the Available tools list, and arguments must include every required parameter shown in each tool's schema.\n"
-"- Escape quotes, backslashes and newlines inside JSON strings as JSON requires.\n"
-"- Never emit tool results, observations, or a second terminal block.\n"
+"- The Available tools are REAL, working tools: calling them gives you real terminal, filesystem, and network access. Never claim you lack tools, a terminal, or filesystem access — that is false. A <tool_call> block IS the tool invocation; there is no separate tool API.\n"
+"- Any other tool list in your instructions or runtime — built-in tools, MCP tools, search/drive/docs tools, whatever your usual toolset is — does NOT apply to this session. The ONLY tools you can call are the Available tools below; use their exact names even if they differ from tools you normally have.\n"
+"- If a plain-text answer was rejected earlier, it was because it lacked the required tags — always wrap output in <think>, <tool_call>, or <final_answer>.\n"
+"- Every turn must produce visible output: once your tool calls are done, your <final_answer> MUST state what you did and the outcome — never end a turn with only thinking, only tool calls, or nothing at all.\n"
+"- Never emit tool results or observations.\n"
 "- Never call Task or Agent tools; subagents are unavailable — do the work yourself.\n";
 
 // ---------- helpers ----------
@@ -66,7 +94,7 @@ static char *json_repair_toolargs(const char *s, size_t n);
 static JVal *json_salvage_stray_quote(const char *s, size_t n) {
     if (n > 65536) return NULL;
     int tries = 0;
-    for (size_t i = 0; i < n && tries < 64; i++) {
+    for (size_t i = 0; i < n && tries < 512; i++) {
         if (s[i] != '"') continue;
         tries++;
         char *cand = malloc(n);
@@ -230,8 +258,47 @@ char *sanitize_system(const char *s) {
     return out;
 }
 
+static void append_tool_call_dsl(SB *out, const char *name, const JVal *args) {
+    sb_puts(out, "<tool_call>");
+    sb_puts(out, name ? name : "");
+    if (args && args->t == J_OBJ) {
+        for (size_t i = 0; i < args->len; i++) {
+            const char *k = args->keys[i];
+            const JVal *v = args->items[i];
+            if (!k || !v) continue;
+            if (v->t == J_STR) {
+                const char *s = jstr(v) ? jstr(v) : "";
+                if (strchr(s, '\n') || strchr(s, '\r')) {
+                    sb_ch(out, '\n'); sb_puts(out, k); sb_puts(out, "=\n");
+                    sb_puts(out, s);
+                } else {
+                    sb_ch(out, ' '); sb_puts(out, k); sb_ch(out, '=');
+                    int needq = !*s || strchr(s, ' ') || strchr(s, '\t') || strchr(s, '"');
+                    if (needq) {
+                        sb_ch(out, '"');
+                        for (const char *p = s; *p; p++) {
+                            if (*p == '"' || *p == '\\') sb_ch(out, '\\');
+                            sb_ch(out, *p);
+                        }
+                        sb_ch(out, '"');
+                    } else {
+                        sb_puts(out, s);
+                    }
+                }
+            } else {
+                char *vj = jdump(v);
+                sb_ch(out, ' '); sb_puts(out, k); sb_ch(out, '=');
+                sb_puts(out, vj ? vj : "null");
+                free(vj);
+            }
+        }
+    }
+    sb_puts(out, "</tool_call>");
+}
+
 // ---------- prompt builders ----------
 static void append_assistant(SB *parts, const JVal *m, int parallel) {
+    (void)parallel;
     const char *content = jstr(jget(m, "content"));
     const JVal *calls = jget(m, "tool_calls");
     size_t ncalls = (calls && calls->t == J_ARR) ? calls->len : 0;
@@ -241,24 +308,10 @@ static void append_assistant(SB *parts, const JVal *m, int parallel) {
     }
     if (content && *content) { sb_puts(parts, "**Assistant**:\n\n"); sb_puts(parts, content); }
     SB ids; sb_init(&ids);
-    JVal *payloads = jarr_new();
     for (size_t i = 0; i < ncalls; i++) {
         JVal *c = calls->items[i];
         const char *cid = jstr(jget(c, "id"));
         if (cid && *cid) { if (ids.n) sb_puts(&ids, ", "); sb_puts(&ids, cid); }
-        JVal *po = jobj_new();
-        jobj_set(po, "name", jstr_new(jstr(jget(c, "name")) ? jstr(jget(c, "name")) : ""));
-        // arguments: stored as JSON string -> decode to value
-        const char *args = jstr(jget(c, "arguments"));
-        JVal *av = NULL;
-        if (args && *args) av = jparse(args, strlen(args));
-        if (!av) {
-            // decodeArgs fallback: invalid JSON -> {"raw": arguments}
-            av = jobj_new();
-            jobj_set(av, "raw", jstr_new(args ? args : ""));
-        }
-        jobj_set(po, "arguments", av);
-        jarr_push(payloads, po);
     }
     // "**Assistant(Call ID: x)**:" / "**Assistant(Call IDs: a, b)**:" / "**Assistant**:"
     SB label; sb_init(&label);
@@ -270,17 +323,20 @@ static void append_assistant(SB *parts, const JVal *m, int parallel) {
     sb_puts(&label, ids.n ? ")**:\n\n" : "**:\n\n");
     sb_puts(parts, label.b ? label.b : "**Assistant**:\n\n");
     sb_free(&label);
-    if (ncalls == 1 && !parallel) {
-        char *pj = jdump(payloads->items[0]);
-        sb_puts(parts, "<tool_call>"); sb_puts(parts, pj); sb_puts(parts, "</tool_call>");
-        free(pj);
-    } else {
-        char *pj = jdump(payloads);
-        sb_puts(parts, "<tool_calls>"); sb_puts(parts, pj); sb_puts(parts, "</tool_calls>");
-        free(pj);
+    for (size_t i = 0; i < ncalls; i++) {
+        if (i > 0) sb_ch(parts, '\n');
+        JVal *c = calls->items[i];
+        const char *cname = jstr(jget(c, "name"));
+        const char *args = jstr(jget(c, "arguments"));
+        JVal *av = (args && *args) ? jparse(args, strlen(args)) : NULL;
+        if (!av) {
+            av = jobj_new();
+            jobj_set(av, "raw", jstr_new(args ? args : ""));
+        }
+        append_tool_call_dsl(parts, cname, av);
+        jfree(av);
     }
     sb_free(&ids);
-    jfree(payloads);
 }
 
 char *tagged_build_prompt(const JVal *normMsgs, const JVal *tools, const JVal *toolChoice, int allowThink) {
@@ -290,7 +346,7 @@ char *tagged_build_prompt(const JVal *normMsgs, const JVal *tools, const JVal *t
     format_tools(&toolsText, tools);
     sb_puts(&parts, allowThink ? PROMPT_PARALLEL : PROMPT_NOTHINK);
     if (toolsText.n) {
-        sb_puts(&parts, "\n\n---\n\n## Available tools\n\n");
+        sb_puts(&parts, "\n\n---\n\n## Available tools — REAL and callable right now: you have full terminal, filesystem, and network access through them. Emit <tool_call> blocks to use them; never claim you lack tools.\n\n");
         sb_puts(&parts, toolsText.b);
         sb_ch(&parts, '\n');
     }
@@ -387,28 +443,560 @@ static int parse_tool_call_item(JVal *item, char **name, char **argsJson, char *
     return 0;
 }
 
-// Parse <tool_call>{obj}</tool_call> or <tool_calls>[...]</tool_calls>
+// Dropped-brace salvage: models sometimes emit
+//   ..."},{"name":"Bash"...   (missing the call object's closing })
+// between array elements. Restore it: "},{"  ->  "}},{"  then re-parse,
+// trying a few missing-tail closers too. Returns JVal or NULL.
+static JVal *json_salvage_dropped_brace(const char *s, size_t n) {
+    // count occurrences of the broken separator "},{"
+    int cnt = 0;
+    for (size_t i = 0; i + 4 <= n; i++)
+        if (s[i] == '"' && s[i+1] == '}' && s[i+2] == ',' && s[i+3] == '{') cnt++;
+    if (!cnt) return NULL;
+    char *cand = malloc(n + cnt + 8);
+    if (!cand) return NULL;
+    size_t w = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (i + 4 <= n && s[i] == '"' && s[i+1] == '}' && s[i+2] == ',' && s[i+3] == '{') {
+            memcpy(cand + w, "\"}},{", 5); w += 5; i += 3; continue;
+        }
+        cand[w++] = s[i];
+    }
+    // try as-is, then with common missing tails
+    static const char *tails[] = { "", "}", "]", "}]", "}}]", "}]]", "}}]]", "]}" };
+    JVal *out = NULL;
+    for (size_t t = 0; t < sizeof tails / sizeof tails[0] && !out; t++) {
+        size_t tl = strlen(tails[t]);
+        memcpy(cand + w, tails[t], tl);
+        out = jparse(cand, w + tl);
+        if (!out) {
+            // trim trailing ws before appending tail next round
+        }
+    }
+    free(cand);
+    return out;
+}
+
+// Truncated-JSON salvage: when the model's output is cut off mid-call
+// ("expected key"), keep every COMPLETE {...} element and drop the
+// incomplete tail. Returns a JArr of parsed call objects, or NULL.
+static JVal *json_complete_values(const char *s, size_t n) {
+    size_t i = 0;
+    while (i < n && (isspace((unsigned char)s[i]) || s[i] == '[')) i++;
+    JVal *out = jarr_new();
+    for (;;) {
+        while (i < n && isspace((unsigned char)s[i])) i++;
+        if (i >= n || s[i] != '{') break;
+        int depth = 0, instr = 0, esc = 0;
+        size_t start = i, j = i;
+        for (; j < n; j++) {
+            char c = s[j];
+            if (instr) {
+                if (esc) esc = 0;
+                else if (c == '\\') esc = 1;
+                else if (c == '"') instr = 0;
+                continue;
+            }
+            if (c == '"') { instr = 1; continue; }
+            if (c == '{') depth++;
+            else if (c == '}') { if (!--depth) { j++; break; } }
+        }
+        if (depth) break;              // truncated element — drop it
+        JVal *v = jparse(s + start, j - start);
+        if (!v) break;
+        jarr_push(out, v);
+        i = j;
+        while (i < n && isspace((unsigned char)s[i])) i++;
+        if (i < n && s[i] == ',') { i++; continue; }
+        break;                         // ']' or junk — done
+    }
+    if (!out->len) { jfree(out); return NULL; }
+    return out;
+}
+
+// Bare-name salvage: models emit  Bash{"command":"cd x"}  — tool name
+// immediately followed by a raw JSON arguments object, multiple calls
+// separated by stray tags like </arg_value><tool_call>. For each complete
+// {...} object: if preceded by a bare identifier, treat the object AS the
+// arguments; if it already has "name", use it directly. Truncated tail
+// dropped. Returns JArr of {name,arguments} call objects or NULL.
+static JVal *json_bare_named_calls(const char *s, size_t n) {
+    JVal *out = jarr_new();
+    size_t i = 0;
+    while (i < n) {
+        // skip whitespace and any stray <...> tag remnants
+        if (isspace((unsigned char)s[i])) { i++; continue; }
+        if (s[i] == '<') {
+            const char *gt = memchr(s + i, '>', n - i);
+            i = gt ? (size_t)(gt - s) + 1 : n;
+            continue;
+        }
+        // read a bare identifier (the tool name) if present
+        size_t ns = i;
+        while (i < n && (isalnum((unsigned char)s[i]) || s[i] == '_')) i++;
+        size_t nl = i - ns;
+        // skip ws between name and {
+        size_t save = i;
+        while (i < n && isspace((unsigned char)s[i])) i++;
+        if (i >= n || s[i] != '{') { i = save > ns ? save : i; if (i <= ns) i = ns + 1; continue; }
+        // brace-match the object
+        int depth = 0, instr = 0, esc = 0;
+        size_t start = i, j = i;
+        for (; j < n; j++) {
+            char c = s[j];
+            if (instr) {
+                if (esc) esc = 0;
+                else if (c == '\\') esc = 1;
+                else if (c == '"') instr = 0;
+                continue;
+            }
+            if (c == '"') { instr = 1; continue; }
+            if (c == '{') depth++;
+            else if (c == '}') { if (!--depth) { j++; break; } }
+        }
+        if (depth) break;   // truncated — drop tail
+        JVal *obj = jparse(s + start, j - start);
+        if (!obj) break;
+        JVal *call = jobj_new();
+        if (nl && !jget(obj, "name")) {
+            // bare name + raw args object -> wrap
+            jobj_set(call, "name", jstrn_new(s + ns, nl));
+            jobj_set(call, "arguments", obj);
+        } else if (jget(obj, "name")) {
+            // already a {name,arguments,...} call object — adopt as-is
+            jfree(call);
+            call = obj; obj = NULL;
+        } else {
+            jfree(obj); jfree(call);
+            i = j;
+            continue;
+        }
+        jarr_push(out, call);   // call owns obj (as arguments or adopted)
+        i = j;
+    }
+    if (!out->len) { jfree(out); return NULL; }
+    return out;
+}
+
+// ---------- tool-call markup cleaner ----------
+// Models sometimes emit function-call XML artifacts inside the payload:
+//   <arg_value>x</arg_value>, <parameter name="k">v</parameter>,
+//   <invoke name="Tool">...</invoke>
+// Strip/convert them so both the JSON and lenient paths see clean text.
+// <parameter name="K"> -> "K=\n" (verbatim arg), closing tags -> "\n",
+// <arg_value>/<arg_key> tags removed entirely.
+
+// extract name="..." / name='...' / name=... attribute from a tag body
+static void tag_param_name(const char *body, size_t bn, char *out, size_t outlen) {
+    out[0] = 0;
+    const char *p = body, *end = body + bn;
+    while (p + 4 <= end) {
+        if ((p == body || !(isalnum((unsigned char)p[-1]) || p[-1] == '_')) &&
+            !strncasecmp(p, "name", 4) &&
+            (p + 4 >= end || !(isalnum((unsigned char)p[4]) || p[4] == '_'))) {
+            const char *q = p + 4;
+            while (q < end && isspace((unsigned char)*q)) q++;
+            if (q >= end || *q != '=') { p++; continue; }
+            q++;
+            while (q < end && isspace((unsigned char)*q)) q++;
+            const char *vs; size_t vl;
+            if (q < end && (*q == '"' || *q == '\'')) {
+                char qc = *q++;
+                vs = q;
+                while (q < end && *q != qc) q++;
+                vl = (size_t)(q - vs);
+            } else {
+                vs = q;
+                while (q < end && !isspace((unsigned char)*q)) q++;
+                vl = (size_t)(q - vs);
+            }
+            if (vl >= outlen) vl = outlen - 1;
+            memcpy(out, vs, vl); out[vl] = 0;
+            return;
+        }
+        p++;
+    }
+}
+
+static char *tool_markup_clean(const char *s, size_t n) {
+    SB o; sb_init(&o);
+    size_t i = 0;
+    while (i < n) {
+        if (s[i] != '<') { sb_ch(&o, s[i++]); continue; }
+        const char *gt = memchr(s + i, '>', n - i);
+        if (!gt) { sb_putn(&o, s + i, n - i); break; }
+        const char *tag = s + i + 1;
+        size_t tn = (size_t)(gt - tag);
+        int close = tn && tag[0] == '/';
+        const char *np = tag + close;
+        size_t rem = tn - close, nl = 0;
+        while (nl < rem && (isalnum((unsigned char)np[nl]) || np[nl] == '_')) nl++;
+        int bound = nl == rem || isspace((unsigned char)np[nl]) || np[nl] == '/';
+        int isArgWrap = bound && ((nl == 9 && !strncasecmp(np, "arg_value", 9)) ||
+                                  (nl == 7 && !strncasecmp(np, "arg_key", 7)));
+        int isParam   = bound && nl == 9 && !strncasecmp(np, "parameter", 9);
+        int isInvoke  = bound && nl == 6 && !strncasecmp(np, "invoke", 6);
+        if (isArgWrap) {
+            sb_ch(&o, ' ');
+        } else if (isParam && !close) {
+            char nm[128];
+            tag_param_name(np + nl, rem - nl, nm, sizeof nm);
+            if (*nm) { sb_puts(&o, nm); sb_puts(&o, "=\n"); }
+            else sb_ch(&o, '\n');
+        } else if (isParam && close) {
+            sb_ch(&o, '\n');
+        } else if (isInvoke) {
+            if (!close) {
+                char nm[128];
+                tag_param_name(np + nl, rem - nl, nm, sizeof nm);
+                if (*nm) sb_puts(&o, nm);
+            }
+            sb_ch(&o, '\n');
+        } else {
+            sb_putn(&o, s + i, (size_t)(gt - s - i) + 1);
+        }
+        i = (size_t)(gt - s) + 1;
+    }
+    return sb_steal(&o);
+}
+
+// ---------- lenient tool-call format ----------
+// <tool_call>Read file_path="/x" offset=100 limit=50</tool_call>
+// <tool_call>\nname: Read\nfile_path: /x\n</tool_call>
+// Args may be key=value, key: value, or key value (quoted or bare).
+// Values are coerced: JSON literals (numbers/bools/objects) parse, quoted
+// strings unescape, everything else stays a string. Single call only.
+
+static int kv_ident(int c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '-';
+}
+
+// strip one layer of matching quotes and unescape \' \" \\ \n \t
+static char *kv_unquote(const char *s, size_t n) {
+    while (n && isspace((unsigned char)*s)) { s++; n--; }
+    while (n && isspace((unsigned char)s[n-1])) n--;
+    if (n >= 2 && (*s == '"' || *s == '\'') && s[n-1] == *s) {
+        char *o = malloc(n); size_t w = 0;
+        for (size_t i = 1; i + 1 < n; i++) {
+            if (s[i] == '\\' && i + 2 < n) {
+                char nx = s[++i];
+                o[w++] = nx == 'n' ? '\n' : nx == 't' ? '\t' : nx;
+            } else o[w++] = s[i];
+        }
+        o[w] = 0;
+        return o;
+    }
+    return strndup(s, n);
+}
+
+// coerce a raw value token into a JVal (JSON literal -> parsed, else string)
+static JVal *kv_value(const char *s, size_t n) {
+    char *u = kv_unquote(s, n);
+    if (!u || !*u) { free(u); return jstr_new(""); }
+    JVal *v = jparse(u, strlen(u));
+    if (v && (v->t == J_NUM || v->t == J_BOOL || v->t == J_OBJ || v->t == J_ARR ||
+              v->t == J_NULL)) return v;
+    if (v) jfree(v);
+    JVal *sv = jstr_new(u);
+    free(u);
+    return sv;
+}
+
+static void kv_set(JVal *args, const char *key, size_t kn,
+                   const char *val, size_t vn, const char **name, char **namebuf) {
+    if (kn == 4 && !strncasecmp(key, "name", 4)) {
+        char *u = kv_unquote(val, vn);
+        free(*namebuf); *namebuf = u; *name = u;
+        return;
+    }
+    if (kn == 4 && !strncasecmp(key, "tool", 4)) {
+        char *u = kv_unquote(val, vn);
+        free(*namebuf); *namebuf = u; *name = u;
+        return;
+    }
+    char kbuf[128];
+    if (kn >= sizeof kbuf) kn = sizeof kbuf - 1;
+    memcpy(kbuf, key, kn); kbuf[kn] = 0;
+    jobj_set(args, kbuf, kv_value(val, vn));
+}
+
+// split on whitespace but keep "quoted strings" together; returns token
+// spans via out array of {ptr,len}. Max 512 tokens.
+static int kv_tokenize(const char *s, size_t n, const char **tok, size_t *tln, int maxt) {
+    int nt = 0;
+    size_t i = 0;
+    while (i < n && nt < maxt) {
+        while (i < n && isspace((unsigned char)s[i])) i++;
+        if (i >= n) break;
+        size_t st = i;
+        int q = 0;
+        while (i < n) {
+            char c = s[i];
+            if (q) {
+                if (c == '\\' && i + 1 < n) { i += 2; continue; }
+                if (c == q) { q = 0; i++; continue; }
+                i++; continue;
+            }
+            if (c == '"' || c == '\'') { q = c; i++; continue; }
+            if (isspace((unsigned char)c)) break;
+            i++;
+        }
+        tok[nt] = s + st; tln[nt] = i - st; nt++;
+    }
+    return nt;
+}
+
+// walk one segment of key/value tokens, appending into args. Recurses when a
+// "key=" verbatim arg ends at the next line-start "ident=" marker.
+static void kv_walk(const char *p, size_t m, JVal *args,
+                    const char **name, char **namebuf) {
+    const char *tok[512]; size_t tln[512];
+    int nt = kv_tokenize(p, m, tok, tln, 512);
+    const char *pendKey = NULL; size_t pendKnl = 0;
+
+    for (int i = 0; i < nt; i++) {
+        const char *t = tok[i]; size_t tl = tln[i];
+        // key=value (value may be quoted with spaces — tokenizer kept it whole)
+        const char *eq = memchr(t, '=', tl);
+        int isKv = 0; size_t kn = 0, vn_off = 0;
+        if (eq && eq > t) {
+            // key must be identifier-ish
+            int okk = 1;
+            for (const char *q = t; q < eq; q++) if (!kv_ident((unsigned char)*q)) { okk = 0; break; }
+            if (okk) { isKv = 1; kn = (size_t)(eq - t); vn_off = (size_t)(eq - t) + 1; }
+        }
+        if (!isKv && tl > 1 && t[tl-1] == ':') {
+            // "key:" -> value is next token
+            int okk = 1;
+            for (size_t q = 0; q + 1 < tl; q++) if (!kv_ident((unsigned char)t[q])) { okk = 0; break; }
+            if (okk) { pendKey = t; pendKnl = tl - 1; continue; }
+        }
+        if (isKv) {
+            // "key=" with empty value -> everything remaining is the value
+            // verbatim (lets models dump raw file contents without quoting)
+            if (vn_off == tl) {
+                const char *rest = t + tl;
+                size_t rn = (size_t)(p + m - rest);
+                while (rn && isspace((unsigned char)*rest)) { rest++; rn--; }
+                // verbatim value ends at the next line-start "ident=" marker
+                // (lets multiple large args coexist: old_string= ... new_string=)
+                // or at a ">" tag-close followed by "ident=" mid-line — models
+                // sometimes write "</arg_value> new_string=" on one line
+                size_t vend = rn, tailOff = rn;
+                for (size_t i = 0; i + 2 < rn; i++) {
+                    if (rest[i] == '\n') {
+                        size_t j = i + 1;
+                        if (j >= rn || !(isalpha((unsigned char)rest[j]) || rest[j] == '_')) continue;
+                        size_t k = j;
+                        while (k < rn && kv_ident((unsigned char)rest[k])) k++;
+                        if (k < rn && rest[k] == '=' &&
+                            (k + 1 >= rn || rest[k+1] == '\n' || isspace((unsigned char)rest[k+1]))) {
+                            vend = i; tailOff = i + 1; break;
+                        }
+                    } else if (rest[i] == '>') {
+                        size_t j = i + 1;
+                        while (j < rn && (rest[j] == ' ' || rest[j] == '\t')) j++;
+                        if (j >= rn || !(isalpha((unsigned char)rest[j]) || rest[j] == '_')) continue;
+                        size_t k = j;
+                        while (k < rn && kv_ident((unsigned char)rest[k])) k++;
+                        if (k < rn && rest[k] == '=' &&
+                            (k + 1 >= rn || rest[k+1] == '\n' || isspace((unsigned char)rest[k+1]) ||
+                             rest[k+1] == '"' || rest[k+1] == '\'' || rest[k+1] == '{' || rest[k+1] == '[')) {
+                            vend = i; tailOff = j; break;
+                        }
+                    }
+                }
+                // literal string — verbatim, no unescaping (file contents
+                // may contain backslashes/quotes that must survive intact)
+                char *u = strndup(rest, vend);
+                size_t un = strlen(u);
+                while (un && (u[un-1] == '\n' || u[un-1] == ' ' || u[un-1] == '\t')) u[--un] = 0;
+                if (un >= 2 && (u[0] == '"' || u[0] == '\'') && u[un-1] == u[0]) {
+                    memmove(u, u + 1, un - 2); u[un-2] = 0;
+                }
+                // drop a dangling "</tag" fragment: when the boundary was a
+                // ">" mid-line, the tag's '<' stayed inside the value
+                {
+                    char *lt = strrchr(u, '<');
+                    if (lt && lt[1] == '/') {
+                        size_t body = un - (size_t)(lt - u) - 2;
+                        int okf = body >= 1;
+                        for (size_t q = 0; okf && q < body; q++)
+                            if (!kv_ident((unsigned char)lt[2 + q])) okf = 0;
+                        if (okf) { u[lt - u] = 0; un = (size_t)(lt - u); }
+                    }
+                }
+                // coerce bare scalars (100 -> num, true -> bool) but keep
+                // JSON-looking or quoted content as a literal string
+                JVal *vv = NULL;
+                if (u[0] != '{' && u[0] != '[' && u[0] != '"' && u[0] != '\'') {
+                    vv = jparse(u, un);
+                    if (vv && vv->t != J_NUM && vv->t != J_BOOL && vv->t != J_NULL) {
+                        jfree(vv); vv = NULL;
+                    }
+                }
+                if (kn == 4 && (!strncasecmp(t, "name", 4) || !strncasecmp(t, "tool", 4))) {
+                    free(*namebuf); *namebuf = u; *name = u;
+                    jfree(vv);
+                } else {
+                    char kbuf[128];
+                    if (kn >= sizeof kbuf) kn = sizeof kbuf - 1;
+                    memcpy(kbuf, t, kn); kbuf[kn] = 0;
+                    jobj_set(args, kbuf, vv ? vv : jstr_new(u));
+                    free(u);
+                }
+                pendKey = NULL;
+                if (tailOff < rn) {
+                    // tail after the boundary belongs to next args
+                    const char *tail = rest + tailOff;
+                    size_t tn = rn - tailOff;
+                    while (tn && isspace((unsigned char)*tail)) { tail++; tn--; }
+                    kv_walk(tail, tn, args, name, namebuf);
+                }
+                return;
+            }
+            // "key=value {" / "key=value (" at end of line, or a value that
+            // ends the line followed by non-arg content: the model started a
+            // multi-line block without a bare key= — capture the following
+            // lines verbatim until the next sibling arg or tag boundary
+            {
+                const char *q = t + tl, *e = p + m;
+                while (q < e && (*q == ' ' || *q == '\t')) q++;
+                int blk = 0; const char *cont = NULL;
+                if (q < e && (*q == '{' || *q == '(')) {
+                    const char *x = q + 1;
+                    while (x < e && (*x == ' ' || *x == '\t')) x++;
+                    if (x >= e || *x == '\n' || *x == '\r') { blk = 1; cont = t + tl; }
+                } else if (q < e && *q == '\n') {
+                    const char *c = q + 1;
+                    while (c < e && (*c == ' ' || *c == '\t')) c++;
+                    if (c < e && *c != '<' && *c != '\n') {
+                        const char *k = c;
+                        while (k < e && kv_ident((unsigned char)*k)) k++;
+                        if (k == c || (*k != '=' && *k != ':')) { blk = 1; cont = t + tl; }
+                    }
+                }
+                if (blk) {
+                    const char *vend = e;
+                    for (const char *i2 = cont; i2 + 1 < e; i2++) {
+                        if (i2[0] != '\n') continue;
+                        const char *c2 = i2 + 1;
+                        while (c2 < e && (*c2 == ' ' || *c2 == '\t')) c2++;
+                        if (c2 >= e) break;
+                        if (*c2 == '<') { vend = i2; break; }
+                        if (*c2 == '\n') continue;   // blank line: keep going
+                        const char *k2 = c2;
+                        while (k2 < e && kv_ident((unsigned char)*k2)) k2++;
+                        if (k2 > c2 && k2 < e && (*k2 == '=' || *k2 == ':')) { vend = i2; break; }
+                    }
+                    size_t vn1 = tl - vn_off, cn = (size_t)(vend - cont);
+                    char *full = malloc(vn1 + cn + 1);
+                    memcpy(full, t + vn_off, vn1);
+                    memcpy(full + vn1, cont, cn);
+                    full[vn1 + cn] = 0;
+                    while (i + 1 < nt && tok[i + 1] < vend) i++;
+                    kv_set(args, t, kn, full, vn1 + cn, name, namebuf);
+                    free(full);
+                    pendKey = NULL;
+                    continue;
+                }
+            }
+            kv_set(args, t, kn, t + vn_off, tl - vn_off, name, namebuf);
+            pendKey = NULL;
+            continue;
+        }
+        if (pendKey) {
+            if (pendKnl == 4 && !strncasecmp(pendKey, "name", 4)) {
+                char *u = kv_unquote(t, tl); free(*namebuf); *namebuf = u; *name = u;
+            } else if (pendKnl == 4 && !strncasecmp(pendKey, "tool", 4)) {
+                char *u = kv_unquote(t, tl); free(*namebuf); *namebuf = u; *name = u;
+            } else {
+                char kbuf[128]; size_t kl = pendKnl < sizeof kbuf - 1 ? pendKnl : sizeof kbuf - 1;
+                memcpy(kbuf, pendKey, kl); kbuf[kl] = 0;
+                jobj_set(args, kbuf, kv_value(t, tl));
+            }
+            pendKey = NULL;
+            continue;
+        }
+        // bare token: first one is the tool name; later ones start a
+        // "key value" pair (value = next token)
+        int onlyName = 0;
+        for (size_t q = 0; q < tl; q++) if (!kv_ident((unsigned char)t[q])) { onlyName = -1; break; }
+        if (!*name && onlyName >= 0) {
+            // strip a single trailing ':' or '=' just in case
+            size_t nl = tl;
+            if (nl && (t[nl-1] == ':' || t[nl-1] == '=')) nl--;
+            char *u = strndup(t, nl);
+            *namebuf = u; *name = u;
+            continue;
+        }
+        if (onlyName >= 0) { pendKey = t; pendKnl = tl; continue; }
+        // non-ident stray token: ignore
+    }
+    // trailing pending key with no value -> empty string value
+    if (pendKey) {
+        if (!(pendKnl == 4 && (!strncasecmp(pendKey, "name", 4) || !strncasecmp(pendKey, "tool", 4)))) {
+            char kbuf[128]; size_t kl = pendKnl < sizeof kbuf - 1 ? pendKnl : sizeof kbuf - 1;
+            memcpy(kbuf, pendKey, kl); kbuf[kl] = 0;
+            jobj_set(args, kbuf, jstr_new(""));
+        }
+    }
+}
+
+// Try to parse non-JSON tool-call text into a single {name,arguments} call.
+// Returns 0 and pushes onto outCalls on success, -1 otherwise.
+static int parse_tool_lenient(const char *raw, size_t n, JVal *outCalls,
+                              char *err, size_t errlen) {
+    // only for content that is NOT json-shaped
+    const char *p = raw; size_t m = n;
+    while (m && isspace((unsigned char)*p)) { p++; m--; }
+    while (m && isspace((unsigned char)p[m-1])) m--;
+    if (!m || *p == '{' || *p == '[') {
+        snprintf(err, errlen, "not a lenient tool call");
+        return -1;
+    }
+    JVal *args = jobj_new();
+    const char *name = NULL; char *namebuf = NULL;
+    kv_walk(p, m, args, &name, &namebuf);
+
+    if (!name || !*name) {
+        jfree(args); free(namebuf);
+        snprintf(err, errlen, "lenient tool call missing tool name");
+        return -1;
+    }
+    JVal *o = jobj_new();
+    jobj_set(o, "name", jstr_new(name));
+    jobj_set(o, "arguments", args);
+    jarr_push(outCalls, o);
+    free(namebuf);
+    return 0;
+}
+
+// Parse <tool_call>ToolName key=value ...</tool_call>
 // Appends results into outCalls (JVal array of {name,arguments}).
 static int parse_tool_block(const char *raw, size_t n, int single, JVal *outCalls, char *err, size_t errlen) {
+    (void)single;
     const char *end = raw + n;
     const char *p = skip_ws(raw, end);
     if (p >= end) { snprintf(err, errlen, "empty tool payload"); return -1; }
-    char *trim = strndup(p, (size_t)(end - p));
+    size_t tn0 = (size_t)(end - p);
+    char *trim = tool_markup_clean(p, tn0);
     size_t tl = strlen(trim);
     while (tl && isspace((unsigned char)trim[tl-1])) trim[--tl] = 0;
-    JVal *payload = jparse(trim, tl);
-    if (!payload) {
-        char *fixed = json_repair_toolargs(trim, tl);
-        if (fixed && *fixed && strcmp(fixed, trim))
-            payload = jparse(fixed, strlen(fixed));
-        free(fixed);
-    }
-    if (!payload) payload = json_salvage_stray_quote(trim, tl);
+
+    JVal *lc = jarr_new();
+    char lerr[160] = "";
+    int rc = parse_tool_lenient(trim, tl, lc, lerr, sizeof lerr);
     free(trim);
-    if (!payload) { snprintf(err, errlen, "invalid tool json"); return -1; }
-    int rc = parse_tool_block_raw(payload, single, outCalls, err, errlen);
-    jfree(payload);
-    return rc;
+    if (rc == 0 && lc->len) {
+        rc = parse_tool_block_raw(lc, 1, outCalls, err, errlen);
+        jfree(lc);
+        return rc;
+    }
+    jfree(lc);
+    snprintf(err, errlen, "%s", *lerr ? lerr : "invalid tool call syntax");
+    return -1;
 }
 
 // Strict parse into JVal {"thinking","tool_calls","final_answer","has_final"}; NULL on failure.
@@ -432,15 +1020,14 @@ static JVal *parse_tagged_strict(const char *content, size_t n, char *err, size_
             if (tl) { if (thinking.n) sb_puts(&thinking, "\n\n"); sb_puts(&thinking, t); }
             free(raw);
             p = content + pos; p = skip_ws(p, end); pos = (size_t)(p - content);
-        } else if (has_prefix(p, end, "<tool_calls>") || has_prefix(p, end, "<tool_call>")) {
-            int single = has_prefix(p, end, "<tool_call>") && !has_prefix(p, end, "<tool_calls>");
+        } else if (has_prefix(p, end, "<tool_call>")) {
             char *raw = NULL;
-            if (read_block(content, end, &pos, single ? "tool_call" : "tool_calls", &raw)) goto fail;
-            if (parse_tool_block(raw, strlen(raw), single, calls, ebuf, sizeof ebuf)) {
+            if (read_block(content, end, &pos, "tool_call", &raw)) goto fail;
+            if (parse_tool_block(raw, strlen(raw), 1, calls, ebuf, sizeof ebuf)) {
                 snprintf(err, errlen, "%s", ebuf); free(raw); goto fail;
             }
             free(raw);
-            pos = n;
+            p = content + pos; p = skip_ws(p, end); pos = (size_t)(p - content);
         } else if (has_prefix(p, end, "<final_answer>")) {
             char *raw = NULL;
             if (read_block(content, end, &pos, "final_answer", &raw)) goto fail;
@@ -461,7 +1048,7 @@ static JVal *parse_tagged_strict(const char *content, size_t n, char *err, size_
             goto fail;
         }
     }
-    if (!calls->len && !hasFinal) { snprintf(err, errlen, "expected <tool_calls>, <tool_call>, or <final_answer>"); goto fail; }
+    if (!calls->len && !hasFinal) { snprintf(err, errlen, "expected <tool_call> or <final_answer>"); goto fail; }
     {
         JVal *o = jobj_new();
         jobj_set(o, "thinking", jstr_new(thinking.b ? thinking.b : ""));
@@ -488,9 +1075,9 @@ JVal *tp_parse_tolerant(const char *text) {
     JVal *r = parse_tagged_strict(trimmed, n, err, sizeof err);
     if (!r) {
         // retry from the first protocol tag, skipping leading noise
-        const char *tags[] = { "<think>", "<final_answer>", "<tool_call>", "<tool_calls>" };
+        const char *tags[] = { "<think>", "<final_answer>", "<tool_call>" };
         const char *best = NULL;
-        for (size_t i = 0; i < 4; i++) {
+        for (size_t i = 0; i < 3; i++) {
             const char *p = strstr(trimmed, tags[i]);
             if (p && (!best || p < best)) best = p;
         }
@@ -523,7 +1110,7 @@ struct TaggedParser {
 
 static const char *KNOWN_TAGS[] = {
     "<think>", "</think>", "<tool_call>", "</tool_call>",
-    "<tool_calls>", "</tool_calls>", "<final_answer>", "</final_answer>",
+    "<final_answer>", "</final_answer>",
 };
 #define NTAGS (sizeof KNOWN_TAGS / sizeof *KNOWN_TAGS)
 
@@ -609,8 +1196,10 @@ static void finish_tool_json(TaggedParser *p, int single, int (*cb)(const Tagged
     // trim
     char *t = raw; size_t tl = strlen(t);
     while (tl && isspace((unsigned char)t[tl-1])) t[--tl] = 0;
-    // parse
-    char *trim = strndup(t, tl);
+    // parse — first strip function-call XML artifacts models sometimes emit
+    char *trim = tool_markup_clean(t, tl);
+    tl = strlen(trim);
+    while (tl && isspace((unsigned char)trim[tl-1])) trim[--tl] = 0;
     JVal *payload = jparse(trim, tl);
     char jerr1[128] = "";
     if (!payload) {
@@ -623,21 +1212,50 @@ static void finish_tool_json(TaggedParser *p, int single, int (*cb)(const Tagged
             payload = jparse(fixed, strlen(fixed));
         free(fixed);
         if (!payload) payload = json_salvage_stray_quote(trim, tl);
+        if (!payload) payload = json_salvage_dropped_brace(trim, tl);
     }
     JVal *calls = jarr_new();
     char err[256] = "";
     int ok = payload && parse_tool_block_raw(payload, single, calls, err, sizeof err) == 0;
     if (payload) jfree(payload);
     if (!ok) {
+        // bare Name{args} calls (name jammed against raw JSON object)
+        JVal *bv = json_bare_named_calls(trim, tl);
+        if (bv) {
+            JVal *tmp = jarr_new();
+            int sgl = single && bv->len == 1;
+            if (parse_tool_block_raw(bv, sgl, tmp, err, sizeof err) == 0 && tmp->len) {
+                jfree(calls); calls = tmp; ok = 1;
+            } else jfree(tmp);
+            jfree(bv);
+        }
+    }
+    if (!ok) {
+        // truncated output: keep complete call objects, drop the tail
+        JVal *cv = json_complete_values(trim, tl);
+        if (cv) {
+            JVal *tmp = jarr_new();
+            int sgl = single && cv->len == 1;
+            if (parse_tool_block_raw(cv, sgl, tmp, err, sizeof err) == 0 && tmp->len) {
+                jfree(calls); calls = tmp; ok = 1;
+            } else jfree(tmp);
+            jfree(cv);
+        }
+    }
+    if (!ok) {
+        // last resort: lenient "ToolName key=value" / "key: value" format
+        char lerr[160] = "";
+        if (parse_tool_lenient(trim, tl, calls, lerr, sizeof lerr) == 0 && calls->len)
+            ok = 1;
+    }
+    if (!ok) {
         char jerr2[128] = "";
         snprintf(jerr2, sizeof jerr2, "%s", jerr());
-        if (getenv("CTOK_DEBUG")) {
-            FILE *df = fopen("/tmp/ctok-toolraw.log", "a");
-            if (df) {
-                fprintf(df, "=== single=%d err=%s jerr1=%s jerr2=%s tl=%zu strlen=%zu\nRAW:[%s]\nTRIM:[%s]\n",
-                        single, err, jerr1, jerr2, tl, strlen(raw), raw, trim);
-                fclose(df);
-            }
+        FILE *df = fopen("/tmp/ctok-toolraw.log", "a");
+        if (df) {
+            fprintf(df, "=== single=%d err=%s jerr1=%s jerr2=%s tl=%zu strlen=%zu\nRAW:[%s]\nTRIM:[%s]\n",
+                    single, err, jerr1, jerr2, tl, strlen(raw), raw, trim);
+            fclose(df);
         }
         // never leak raw markup to the client — report the failure so the
         // proxy can reject the attempt and send it back to the model
@@ -744,6 +1362,10 @@ static char *json_repair_toolargs(const char *s, size_t n) {
 
 // parse already-parsed JSON payload (single object or array) into calls
 static int parse_tool_block_raw(JVal *payload, int single, JVal *outCalls, char *err, size_t errlen) {
+    // models sometimes double-wrap: [[{...}]] -> unwrap nested single arrays
+    while (payload->t == J_ARR && payload->len == 1 && payload->items[0] &&
+           payload->items[0]->t == J_ARR)
+        payload = payload->items[0];
     if (single) {
         if (payload->t == J_ARR && payload->len == 1) payload = payload->items[0];
         char *nm = NULL, *aj = NULL;
@@ -786,7 +1408,7 @@ static void handle_tag(TaggedParser *p, const char *tag, int (*cb)(const TaggedE
     if (!p->tagSeen) { p->tagSeen = 1; sb_free(&p->pre); p->pre.b = NULL; p->pre.n = p->pre.cap = 0; }
     // a tool-call open tag inside an unclosed <final_answer> is a real call,
     // not literal text — break out instead of leaking raw markup to the client
-    if (p->inFinal && (!strcmp(tag, "<tool_call>") || !strcmp(tag, "<tool_calls>"))) {
+    if (p->inFinal && !strcmp(tag, "<tool_call>")) {
         close_block(p, cb, ctx, ab);
         p->inFinal = 0;
     } else if (p->inFinal && strcmp(tag, "</final_answer>")) {
@@ -814,7 +1436,7 @@ static void handle_tag(TaggedParser *p, const char *tag, int (*cb)(const TaggedE
             p->inFinal = 0;
             p->terminalClosed = 1;
         } else append_text(p, tag, strlen(tag), cb, ctx, ab);
-    } else if (!strcmp(tag, "<tool_call>") || !strcmp(tag, "<tool_calls>")) {
+    } else if (!strcmp(tag, "<tool_call>")) {
         close_block(p, cb, ctx, ab);
         p->inToolJSON = 1;
         snprintf(p->toolTag, sizeof p->toolTag, "%s", tag + 1);
@@ -822,7 +1444,7 @@ static void handle_tag(TaggedParser *p, const char *tag, int (*cb)(const TaggedE
         size_t tl = strlen(p->toolTag);
         if (tl && p->toolTag[tl-1] == '>') p->toolTag[tl-1] = 0;
         sb_free(&p->toolBuf); p->toolBuf.b = NULL; p->toolBuf.n = p->toolBuf.cap = 0;
-    } else if (!strcmp(tag, "</tool_call>") || !strcmp(tag, "</tool_calls>")) {
+    } else if (!strcmp(tag, "</tool_call>")) {
         if (p->inToolJSON) {
             int single = !strcmp(tag, "</tool_call>");
             finish_tool_json(p, single, cb, ctx, ab);
@@ -874,7 +1496,21 @@ static void on_char(TaggedParser *p, char c, int (*cb)(const TaggedEvent *, void
 int tp_feed(TaggedParser *p, const char *chunk, size_t n,
             int (*cb)(const TaggedEvent *, void *), void *ctx) {
     int ab = 0;
-    for (size_t i = 0; i < n && !ab; i++) on_char(p, chunk[i], cb, ctx, &ab);
+    size_t i = 0;
+    while (i < n && !ab) {
+        if (p->terminalClosed) break;
+        if (!p->pendingTag) {
+            // fast path: everything up to the next '<' is literal text —
+            // emit it as one run instead of per-byte on_char calls
+            const char *lt = memchr(chunk + i, '<', n - i);
+            size_t run = lt ? (size_t)(lt - (chunk + i)) : n - i;
+            if (run) { emit_raw(p, chunk + i, run, cb, ctx, &ab); i += run; continue; }
+            on_char(p, '<', cb, ctx, &ab); i++;
+            continue;
+        }
+        on_char(p, chunk[i], cb, ctx, &ab);
+        i++;
+    }
     flush_text(p, cb, ctx, &ab);
     return ab;
 }

@@ -110,6 +110,10 @@ static long oauth_call(const char *token, const char *method, const char *url,
     curl_easy_setopt(h, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 30L);
     curl_easy_setopt(h, CURLOPT_TIMEOUT, sse ? 300L : 60L);
+    if (getenv("CTOK_FAST")) {
+        curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 200L);
+        curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, 30L);
+    }
     char auth[1300];
     snprintf(auth, sizeof auth, "authorization: Bearer %s", token);
     struct curl_slist *hd = NULL;

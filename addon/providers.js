@@ -1,0 +1,27 @@
+// Provider catalog for the click-to-export addon. Hosts/base URLs come only
+// from the config the user supplied (no guessed dashboard URLs, no card data).
+const CTOK_PROVIDERS = [
+  { id: "kilo_gateway", name: "Kilo Gateway", baseUrl: "https://api.kilo.ai/api/gateway", hosts: ["api.kilo.ai", "kilo.ai"], env: null, patterns: [] },
+  { id: "groq", name: "Groq", baseUrl: "https://api.groq.com/openai/v1", hosts: ["api.groq.com", "groq.com"], env: "GROQ_API_KEY", patterns: ["gsk_[A-Za-z0-9]{20,}"] },
+  { id: "google_ai_studio", name: "Google AI Studio", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai/", hosts: ["aistudio.google.com", "generativelanguage.googleapis.com"], env: "GEMINI_API_KEY", patterns: ["AIza[0-9A-Za-z_\\-]{30,50}"] },
+  { id: "requesty_free", name: "Requesty Free", baseUrl: "https://router.requesty.ai/v1", hosts: ["router.requesty.ai", "requesty.ai"], env: "REQUESTY_API_KEY", patterns: ["[A-Za-z0-9_\\-]{32,}"] },
+  { id: "nvidia_nim", name: "NVIDIA NIM", baseUrl: "https://integrate.api.nvidia.com/v1", hosts: ["integrate.api.nvidia.com", "build.nvidia.com", "nvidia.com"], env: "NVIDIA_API_KEY", patterns: ["nvapi-[A-Za-z0-9_\\-]{20,}"] },
+  { id: "openrouter_free", name: "OpenRouter Free", baseUrl: "https://openrouter.ai/api/v1", hosts: ["openrouter.ai"], env: "OPENROUTER_API_KEY", patterns: ["sk-or-[A-Za-z0-9_\\-]{20,}"] },
+  { id: "sambanova", name: "SambaNova", baseUrl: "https://api.sambanova.ai/v1", hosts: ["api.sambanova.ai", "sambanova.ai"], env: "SAMBANOVA_API_KEY", patterns: [] },
+  { id: "zhipu_zai", name: "Zhipu ZAI", baseUrl: "https://open.bigmodel.cn/api/paas/v4", hosts: ["open.bigmodel.cn", "bigmodel.cn"], env: "ZHIPU_API_KEY", patterns: ["[A-Za-z0-9]{20,}\\.[A-Za-z0-9]{10,}"] },
+  { id: "siliconflow", name: "SiliconFlow", baseUrl: "https://api.siliconflow.cn/v1", hosts: ["api.siliconflow.cn", "siliconflow.cn"], env: "SILICONFLOW_API_KEY", patterns: ["sk-[A-Za-z0-9]{20,}"] },
+  { id: "modelscope", name: "ModelScope", baseUrl: "https://api-inference.modelscope.cn/v1", hosts: ["api-inference.modelscope.cn", "modelscope.cn"], env: "MODELSCOPE_API_KEY", patterns: [] },
+  { id: "mistral_experiment", name: "Mistral Experiment", baseUrl: "https://api.mistral.ai/v1", hosts: ["api.mistral.ai", "mistral.ai"], env: "MISTRAL_API_KEY", patterns: [] },
+  { id: "cloudflare_workers_ai", name: "Cloudflare Workers AI", baseUrl: "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/ai/v1", hosts: ["api.cloudflare.com", "dash.cloudflare.com", "cloudflare.com"], env: "CLOUDFLARE_API_TOKEN", patterns: [] },
+  { id: "ovhcloud_ai", name: "OVHcloud AI", baseUrl: "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1", hosts: ["oai.endpoints.kepler.ai.cloud.ovh.net", "ovh.net", "ovhcloud.com"], env: "OVH_AI_TOKEN", patterns: [] },
+  { id: "gonka_broker", name: "Gonka Broker", baseUrl: "https://proxy.gonkabroker.com/v1", hosts: ["proxy.gonkabroker.com", "gonkabroker.com"], env: "GONKA_API_KEY", patterns: [] },
+  { id: "inpherio", name: "Inpherio", baseUrl: "https://inpherio.co.uk/v1", hosts: ["inpherio.co.uk"], env: "INPHERIO_API_KEY", patterns: [] },
+  { id: "axforge", name: "Axforge", baseUrl: "https://api.axforge.ai/v1", hosts: ["api.axforge.ai", "axforge.ai"], env: "AXFORGE_API_KEY", patterns: [] },
+  { id: "cohere_trial", name: "Cohere Trial", baseUrl: "https://api.cohere.ai/compatibility/v1", hosts: ["api.cohere.ai", "cohere.ai", "cohere.com"], env: "COHERE_API_KEY", patterns: [] },
+  { id: "chutes_ai", name: "Chutes AI", baseUrl: "https://llm.chutes.ai/v1", hosts: ["llm.chutes.ai", "chutes.ai"], env: "CHUTES_API_KEY", patterns: ["cpk_[A-Za-z0-9_.-]{20,}"] },
+  { id: "glhf_chat", name: "GLHF Chat", baseUrl: "https://glhf.chat/api/openai/v1", hosts: ["glhf.chat"], env: "GLHF_API_KEY", patterns: [] },
+  { id: "llm7_anon", name: "llm7 Anonymous", baseUrl: "https://api.llm7.io/v1", hosts: ["api.llm7.io", "llm7.io"], env: null, patterns: [] },
+  { id: "pollinations_anon", name: "Pollinations Anonymous", baseUrl: "https://text.pollinations.ai/openai", hosts: ["text.pollinations.ai", "pollinations.ai"], env: null, patterns: [] },
+  { id: "ai_horde", name: "AI Horde", baseUrl: "https://aihorde.net/api/v2/openai", hosts: ["aihorde.net"], env: "AI_HORDE_KEY", patterns: [] },
+  { id: "ollama_local", name: "Ollama Local", baseUrl: "http://localhost:11434/v1", hosts: ["localhost", "127.0.0.1"], env: null, patterns: [] },
+];

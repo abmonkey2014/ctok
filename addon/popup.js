@@ -1,5 +1,5 @@
-// ctok pool exporter — collects credentials from the current site and
-// exports them as a CTK1-encrypted .tok bundle for `ctok import`.
+// ctok pool exporter — auto-capture does the work in the background;
+// this popup just lists stored accounts and exports the .tok bundle.
 
 const $ = (id) => document.getElementById(id);
 const store = {
@@ -16,149 +16,9 @@ async function shaId(prefix, seed) {
   return prefix + "-" + h.slice(0, 12);
 }
 
-// strip browser.cookies objects down to what pool_import reads
-function slimCookies(cookies) {
-  return cookies.map(c => ({
-    name: c.name, value: c.value, domain: c.domain,
-    path: c.path || "/", secure: !!c.secure,
-  }));
-}
-
 async function currentTab() {
   const tabs = await browser.tabs.query({ active: true, currentWindow: true });
   return tabs.length ? tabs[0] : null;
-}
-async function currentHost() {
-  const t = await currentTab();
-  return t && t.url ? new URL(t.url).hostname : "";
-}
-
-async function addClaude() {
-  const host = await currentHost();
-  if (!/(^|\.)claude\.ai$/.test(host)) { msg("Open claude.ai first."); return; }
-  const raw = await browser.cookies.getAll({ domain: "claude.ai" });
-  const cookies = slimCookies(raw);
-  if (!cookies.some(c => c.name === "sessionKey")) { msg("No sessionKey cookie — log in to claude.ai first."); return; }
-  const st = await store.get();
-  const email = $("email").value.trim();
-  const id = email || await shaId("claude", cookies.find(c => c.name === "sessionKey").value);
-  st.accounts = st.accounts.filter(a => a.id !== id);
-  st.accounts.push({
-    id, type: "claude", uuid: "", email, name: $("label").value.trim() || "claude",
-    cd: 0, cds: 0, cdSrc: "", usage: null, nc: 0,
-  });
-  st.sessions[id] = { cookies };
-  await store.set(st);
-  msg(`Claude account added (${id}).`);
-  render();
-}
-
-async function addChatGPT() {
-  const host = await currentHost();
-  if (!/(^|\.)chatgpt\.com$/.test(host)) { msg("Open chatgpt.com first."); return; }
-  const raw = await browser.cookies.getAll({ domain: "chatgpt.com" });
-  const cookies = slimCookies(raw);
-  const st = await store.get();
-  let email = $("email").value.trim(), name = $("label").value.trim() || "chatgpt", accessToken = "";
-  try {
-    const r = await fetch("https://chatgpt.com/api/auth/session", { credentials: "include" });
-    const j = await r.json();
-    if (j && j.accessToken) accessToken = j.accessToken;
-    if (j && j.user) { email = email || j.user.email || ""; name = j.user.name || name; }
-  } catch (e) { /* cookie-only account still works; token refreshes lazily */ }
-  if (!cookies.length && !accessToken) { msg("No chatgpt.com cookies found — log in first."); return; }
-  const id = email || await shaId("chatgpt", cookies.map(c => c.name + "=" + c.value).join(";"));
-  st.accounts = st.accounts.filter(a => a.id !== id);
-  const acct = {
-    id, type: "chatgpt", uuid: "", email, name,
-    cd: 0, cds: 0, cdSrc: "", usage: null, nc: 0,
-  };
-  if (accessToken) acct.accessToken = accessToken;
-  st.accounts.push(acct);
-  if (cookies.length) st.sessions[id] = { cookies };
-  await store.set(st);
-  msg(`ChatGPT account added (${id}).`);
-  render();
-}
-
-// try to pull Gemini API keys out of the current page (AI Studio renders
-// them in the DOM); falls back to whatever is in the key field.
-async function extractGeminiKeys() {
-  const host = await currentHost();
-  if (!/(^|\.)aistudio\.google\.com$/.test(host)) return [];
-  const tab = await currentTab();
-  try {
-    const res = await browser.tabs.sendMessage(tab.id, { type: "ctok:findGeminiKeys" });
-    return (res && res.keys) || [];
-  } catch (e) { return []; }
-}
-
-// gemini.google.com web session -> cookies; aistudio.google.com -> API keys
-async function addGeminiWeb() {
-  const host = await currentHost();
-  if (!/(^|\.)gemini\.google\.com$/.test(host)) { msg("Open gemini.google.com first."); return; }
-  const raw = await browser.cookies.getAll({ domain: "google.com" });
-  const cookies = slimCookies(raw.filter(c =>
-    /(^|\.)google\.com$/.test(c.domain) || c.domain === ".google.com"));
-  if (!cookies.some(c => /PSID|SID$/.test(c.name))) {
-    msg("No Google session cookies — log in to gemini.google.com first.");
-    return;
-  }
-  const st = await store.get();
-  const email = $("email").value.trim();
-  const id = email || await shaId("gemini", cookies.map(c => c.name + "=" + c.value).join(";"));
-  st.accounts = st.accounts.filter(a => a.id !== id);
-  st.accounts.push({
-    id, type: "gemini", uuid: "", email, name: $("label").value.trim() || "gemini-web",
-    cd: 0, cds: 0, cdSrc: "", usage: null, nc: 0,
-  });
-  st.sessions[id] = { cookies };
-  await store.set(st);
-  msg(`Gemini web account added (${id}).`);
-  render();
-}
-
-async function addGemini() {
-  const host = await currentHost();
-  if (/(^|\.)gemini\.google\.com$/.test(host)) return addGeminiWeb();
-  let keys = [];
-  try { keys = await extractGeminiKeys(); } catch (e) {}
-  const manual = $("gemkey").value.trim();
-  if (manual) keys.push(manual);
-  keys = [...new Set(keys.filter(k => /^AIza[0-9A-Za-z_\-]{20,}$/.test(k)))];
-  if (!keys.length) {
-    msg("No Gemini key found — open gemini.google.com (web session) or aistudio.google.com, or paste a key.");
-    return;
-  }
-  const st = await store.get();
-  for (const k of keys) {
-    const id = await shaId("gemini", k);
-    st.accounts = st.accounts.filter(a => a.id !== id);
-    st.accounts.push({
-      id, type: "gemini", uuid: "", email: "gemini:" + k.slice(0, 8) + "..." + k.slice(-6),
-      name: $("label").value.trim() || "gemini", apiKey: k,
-      cd: 0, cds: 0, cdSrc: "", usage: null, nc: 0,
-    });
-  }
-  await store.set(st);
-  msg(`Added ${keys.length} Gemini key(s).`);
-  render();
-}
-
-async function addOAuth() {
-  const t = $("oauthtok").value.trim();
-  if (!t) { msg("Paste a Claude OAuth token (sk-ant-oat01-…) in the field."); return; }
-  const st = await store.get();
-  const id = await shaId("oauth", t);
-  st.accounts = st.accounts.filter(a => a.id !== id);
-  st.accounts.push({
-    id, type: "oauth", uuid: "", email: "oauth:" + t.slice(0, 10) + "..." + t.slice(-4),
-    name: $("label").value.trim() || "claude-oauth", token: t,
-    cd: 0, cds: 0, cdSrc: "", usage: null, nc: 0,
-  });
-  await store.set(st);
-  msg("OAuth token added (used as last-resort fallback).");
-  render();
 }
 
 async function remove(id) {
@@ -190,12 +50,11 @@ async function doExport() {
   const pass = $("pass").value;
   if (!pass) { msg("Enter an export passphrase."); return; }
   const st = await store.get();
-  if (!st.accounts.length) { msg("No accounts yet."); return; }
+  if (!st.accounts.length) { msg("No accounts yet — visit a supported site first."); return; }
   msg("Encrypting… (PBKDF2 250k iterations)");
   try {
     const payload = { v: 1, accounts: st.accounts, sessions: st.sessions };
     const bytes = await ctokEncrypt(payload, pass);
-    // anchor download — blob URLs don't work with browser.downloads in a popup
     const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
     const a = document.createElement("a");
     a.href = url; a.download = "ctok-export.tok";
@@ -207,9 +66,72 @@ async function doExport() {
   }
 }
 
-$("b-claude").onclick = () => addClaude().catch(fail);
-$("b-chatgpt").onclick = () => addChatGPT().catch(fail);
-$("b-gemini").onclick = () => addGemini().catch(fail);
+function providerById(id) {
+  return (typeof CTOK_PROVIDERS !== "undefined" ? CTOK_PROVIDERS : []).find(p => p.id === id) || null;
+}
+
+function initProviders() {
+  const sel = $("provider");
+  if (!sel || typeof CTOK_PROVIDERS === "undefined") return;
+  sel.innerHTML = "";
+  for (const p of CTOK_PROVIDERS) {
+    const opt = document.createElement("option");
+    opt.value = p.id;
+    opt.textContent = `${p.name} (${p.id})`;
+    sel.appendChild(opt);
+  }
+}
+
+async function addOpenAIProvider() {
+  const p = providerById($("provider") ? $("provider").value : "");
+  if (!p) { msg("Select a provider."); return; }
+  const key = $("openai-key").value.trim();
+  if (!key && p.env) { msg(`Paste an API key for ${p.name}.`); return; }
+  const st = await store.get();
+  const id = await shaId(p.id, key || `${p.id}|manual`);
+  const acct = {
+    id, type: "openai", providerId: p.id, baseUrl: p.baseUrl,
+    uuid: "", email: p.env ? `${p.id}:key` : `${p.id}:anon`,
+    name: p.name,
+    cd: 0, cds: 0, cdSrc: "", usage: null, nc: 0,
+  };
+  if (key) acct.apiKey = key;
+  if (p.defaultModel) acct.defaultModel = p.defaultModel;
+  st.accounts = st.accounts.filter(a => a.id !== id);
+  st.accounts.push(acct);
+  await store.set(st);
+  msg(`${p.name} added (${id}).`);
+  render();
+}
+
+async function addOAuth() {
+  const t = $("oauthtok").value.trim();
+  if (!t) { msg("Paste a Claude OAuth token (sk-ant-oat01-…)."); return; }
+  const st = await store.get();
+  const id = await shaId("oauth", t);
+  st.accounts = st.accounts.filter(a => a.id !== id);
+  st.accounts.push({
+    id, type: "oauth", uuid: "", email: "oauth:" + t.slice(0, 10) + "..." + t.slice(-4),
+    name: "claude-oauth", token: t,
+    cd: 0, cds: 0, cdSrc: "", usage: null, nc: 0,
+  });
+  await store.set(st);
+  msg("OAuth token added (used as last-resort fallback).");
+  render();
+}
+
+$("b-capture").onclick = async () => {
+  const tab = await currentTab();
+  if (!tab) { msg("No active tab."); return; }
+  msg("Capturing…");
+  try {
+    await browser.tabs.sendMessage(tab.id, { type: "ctok:captureNow" });
+    setTimeout(render, 800);
+    msg("Capture requested — check Accounts below.");
+  } catch (e) { msg("This page can't be captured (not a supported site)."); }
+};
+$("b-add-provider").onclick = () => addOpenAIProvider().catch(fail);
 $("b-oauth").onclick = () => addOAuth().catch(fail);
 $("b-export").onclick = () => doExport().catch(fail);
+initProviders();
 render();

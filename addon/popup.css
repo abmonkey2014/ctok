@@ -14,3 +14,6 @@ ul { list-style: none; padding: 0; margin: 0; max-height: 160px; overflow: auto;
 li { display: flex; justify-content: space-between; padding: 2px 0; border-bottom: 1px solid #333; }
 li button { background: #833; color: #fff; padding: 0 6px; font-size: 10px; }
 #msg { margin-top: 6px; color: #fd6; white-space: pre-wrap; }
+.hint { color: #888; font-size: 11px; margin-bottom: 6px; }
+details { margin: 8px 0; }
+summary { color: #aaa; cursor: pointer; }

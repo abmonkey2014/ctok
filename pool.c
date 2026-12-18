@@ -1,9 +1,12 @@
 #include "pool.h"
+#include "guard.h"
 #include "tok.h"
 #include "gemini.h"
 #include "acp.h"
 #include "oauth.h"
 #include "chatgpt.h"
+#include "openai.h"
+#include "aimode.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +15,7 @@
 #include <sys/stat.h>
 #include <termios.h>
 #include <pthread.h>
+#include <stdint.h>
 
 static char g_home[1200];
 
@@ -110,6 +114,30 @@ void pool_derive(const char *pass, const unsigned char *salt, unsigned char dk[6
     tok_derive(pass, salt, 16, dk);
 }
 
+// fold the machine id into the derived key so pool.tok only decrypts on
+// the machine that created it (machine-id isn't secret — it just binds)
+static void machine_fold(unsigned char dk[64]) {
+    char mid[128] = {0};
+    guard_machine_id(mid, sizeof mid - 1);
+    uint64_t s = 1469598103934665603ULL;
+    for (const unsigned char *p = (const unsigned char *)mid; *p; p++) {
+        s ^= *p; s *= 1099511628211ULL;
+    }
+    for (int i = 0; i < 64; i += 8) {
+        s += 0x9E3779B97F4A7C15ULL;
+        uint64_t z = s;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        z ^= z >> 31;
+        for (int j = 0; j < 8 && i + j < 64; j++) dk[i + j] ^= (unsigned char)(z >> (8 * j));
+    }
+}
+
+void pool_derive_bound(const char *pass, const unsigned char *salt, unsigned char dk[64]) {
+    pool_derive(pass, salt, dk);
+    machine_fold(dk);
+}
+
 // ---------- canonical pool payload ----------
 static long now_ms(void) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); return ts.tv_sec * 1000L + ts.tv_nsec / 1000000; }
 
@@ -158,11 +186,17 @@ int pool_import(const char *tokpath, const char *pass, char *err, size_t errlen)
     // load or create pool
     unsigned char salt[16];
     pool_ensure_salt(salt);
-    unsigned char dk[64];
-    pool_derive(pass, salt, dk);
+    unsigned char dk[64], dkU[64];
+    pool_derive_bound(pass, salt, dk);   // writes + key cache are machine-bound
+    pool_derive(pass, salt, dkU);        // legacy unbound fallback for old files
 
     char *pp = pool_file(POOL_TOK);
     JVal *pool = tok_read_dk(pp, dk, err, errlen);   // may not exist yet
+    if (!pool) {
+        char err2[256];
+        pool = tok_read_dk(pp, dkU, err2, sizeof err2);  // pre-binding pool.tok
+        if (!pool) snprintf(err, errlen, "%s", err2);
+    }
     if (!pool) {
         struct stat st;
         if (stat(pp, &st) == 0) {
@@ -214,6 +248,11 @@ int pool_import(const char *tokpath, const char *pass, char *err, size_t errlen)
             hasCred = (ak && *ak) || (gck && gck->t == J_ARR && gck->len > 0);
         }
         else if (!strcmp(tp, "oauth")) hasCred = jstr(jget(a, "token")) != NULL;
+        else if (!strcmp(tp, "openai")) {
+            const OpenProvider *op = openai_provider(jstr(jget(a, "providerId")));
+            hasCred = jstr(jget(a, "apiKey")) != NULL || (op && !op->authEnv) ||
+                      (op && op->authEnv && getenv(op->authEnv) != NULL);
+        }
         else hasCred = (cookies && cookies->t == J_ARR && cookies->len > 0) ||
                        jstr(jget(a, "accessToken")) != NULL;
         if (!hasCred) continue;
@@ -241,6 +280,15 @@ int pool_import(const char *tokpath, const char *pass, char *err, size_t errlen)
         if (otok) jobj_set(t, "token", jstr_new(otok));
         const char *cat = jstr(jget(a, "accessToken"));
         if (cat) jobj_set(t, "accessToken", jstr_new(cat));
+        // generic OpenAI-compatible provider fields
+        const char *pid = jstr(jget(a, "providerId"));
+        if (pid) jobj_set(t, "providerId", jstr_new(pid));
+        const char *bu = jstr(jget(a, "baseUrl"));
+        if (bu) jobj_set(t, "baseUrl", jstr_new(bu));
+        const char *aid = jstr(jget(a, "accountId"));
+        if (aid) jobj_set(t, "accountId", jstr_new(aid));
+        const char *dm = jstr(jget(a, "defaultModel"));
+        if (dm) jobj_set(t, "defaultModel", jstr_new(dm));
         // keep the full cookie set for the upstream jar
         if (cookies && cookies->t == J_ARR) {
             JVal *cp = jarr_new();
@@ -344,14 +392,30 @@ int pool_unlock(const char *pass, char *err, size_t errlen) {
     if (n < 24 || memcmp(buf, "CTK1", 4)) { snprintf(err, errlen, "corrupt pool.tok"); free(buf); return -1; }
     uint32_t saltlen = (uint32_t)buf[8] | ((uint32_t)buf[9] << 8) | ((uint32_t)buf[10] << 16) | ((uint32_t)buf[11] << 24);
     if (saltlen > 4096 || 12 + saltlen > n) { snprintf(err, errlen, "corrupt pool.tok"); free(buf); return -1; }
-    unsigned char dk[64];
+    unsigned char dk[64], dkU[64];
     tok_derive(pass, buf + 12, saltlen, dk);
+    machine_fold(dk);
+    tok_derive(pass, buf + 12, saltlen, dkU);
     free(buf);
-    // verify by attempting load
+    // verify by attempting load — machine-bound first, legacy unbound second
     char *pp2 = pool_file(POOL_TOK);
     JVal *v = tok_read_dk(pp2, dk, err, errlen);
+    int legacy = 0;
+    if (!v) {
+        char err2[256];
+        v = tok_read_dk(pp2, dkU, err2, sizeof err2);
+        legacy = v != NULL;
+        if (!v) { free(pp2); return -1; }
+    }
     free(pp2);
-    if (!v) return -1;
+    // migrate a legacy unbound pool.tok to the machine-bound key
+    if (legacy) {
+        JVal *pv = tok_read_dk(pool_file(POOL_TOK), dkU, err, errlen);
+        if (pv) {
+            pool_save_dk(dk, pv, err, errlen);
+            jfree(pv);
+        }
+    }
     jfree(v);
     // cache dk
     char kb[128]; b64enc(dk, 64, kb);
@@ -366,6 +430,39 @@ void pool_lock(void) {
     char *kp = pool_file(POOL_KEY);
     unlink(kp);
     free(kp);
+}
+
+// create a fresh empty pool (no .tok import) with the given passphrase;
+// writes pool.tok and caches the derived key so the proxy can serve at once
+int pool_create(const char *pass, char *err, size_t errlen) {
+    if (!pass || !*pass) { snprintf(err, errlen, "empty passphrase"); return -1; }
+    char *pp = pool_file(POOL_TOK);
+    if (access(pp, F_OK) == 0) {
+        snprintf(err, errlen, "pool already exists at %s", pp);
+        free(pp);
+        return -1;
+    }
+    free(pp);
+    unsigned char salt[16];
+    pool_ensure_salt(salt);
+    unsigned char dk[64];
+    pool_derive_bound(pass, salt, dk);
+    JVal *pool = jobj_new();
+    pool_accounts(pool);
+    jobj_set(pool, "v", jnum_new(1));
+    jobj_set(pool, "app", jstr_new("claude-pool"));
+    pool_touch(pool);
+    int rc = pool_save_dk(dk, pool, err, errlen);
+    if (rc == 0) {
+        char kb[128];
+        b64enc(dk, 64, kb);
+        char *kp = pool_file(POOL_KEY);
+        write_atomic(kp, kb, strlen(kb), 0600);
+        free(kp);
+    }
+    memset(dk, 0, sizeof dk);
+    jfree(pool);
+    return rc;
 }
 
 int pool_is_unlocked(void) {
@@ -392,6 +489,43 @@ int pool_upsert_gemini(JVal *pool, const char *apiKey, const char *name, char *e
     jobj_set(t, "status", jstr_new("active"));
     int inv = 0;
     if (gemini_refresh_models(t, &inv, err, errlen)) {
+        if (!ex) jfree(t);
+        return -1;
+    }
+    if (!ex) jarr_push(accs, t);
+    return 0;
+}
+
+int pool_upsert_openai(JVal *pool, const char *providerId, const char *apiKey,
+                       const char *accountId, const char *baseUrlOverride,
+                       const char *name, char *err, size_t errlen) {
+    const OpenProvider *p = openai_provider(providerId);
+    if (!p) { snprintf(err, errlen, "unknown provider: %s", providerId ? providerId : ""); return -1; }
+    unsigned long h = 1469598103934665603UL;
+    for (const unsigned char *s = (const unsigned char *)(apiKey ? apiKey : providerId); *s; s++) {
+        h ^= *s; h *= 1099511628211UL;
+    }
+    char id[80], label[96];
+    snprintf(id, sizeof id, "%s-%08lx", providerId, (unsigned long)(h & 0xffffffffUL));
+    snprintf(label, sizeof label, "%s:%s", providerId, apiKey && *apiKey ? "key" : "anon");
+    JVal *accs = pool_accounts(pool);
+    JVal *ex = acct_by_id(pool, id);
+    JVal *t = ex ? ex : jobj_new();
+    jobj_set(t, "type", jstr_new("openai"));
+    jobj_set(t, "id", jstr_new(id));
+    jobj_set(t, "providerId", jstr_new(providerId));
+    jobj_set(t, "baseUrl", jstr_new(baseUrlOverride && *baseUrlOverride ? baseUrlOverride : p->baseUrl));
+    jobj_set(t, "apiKey", jstr_new(apiKey ? apiKey : ""));
+    if (accountId && *accountId) jobj_set(t, "accountId", jstr_new(accountId));
+    if (p->defaultModel) jobj_set(t, "defaultModel", jstr_new(p->defaultModel));
+    jobj_set(t, "email", jstr_new(label));
+    jobj_set(t, "name", jstr_new(name && *name ? name : providerId));
+    jobj_set(t, "plan", jstr_new("openai-compatible"));
+    jobj_set(t, "cd", jnum_new(0));
+    jobj_set(t, "cds", jnum_new(0));
+    jobj_set(t, "cdSrc", jstr_new(""));
+    jobj_set(t, "status", jstr_new("active"));
+    if (openai_refresh_models(t, err, errlen)) {
         if (!ex) jfree(t);
         return -1;
     }
@@ -510,6 +644,110 @@ int pool_upsert_chatgpt(JVal *pool, const char *cred, const char *email, const c
     // best-effort model refresh; lazy refresh happens at pick time anyway
     char merr[256] = {0};
     chatgpt_refresh_models(t, merr, sizeof merr);   // failure tolerated
+    if (!ex) jarr_push(accs, t);
+    return 0;
+}
+
+// gemini.google.com web session: cred is a "name=value; name=value" cookie
+// header (document.cookie + HttpOnly values pasted from DevTools). Cookies
+// land on the account's "cookies" array which geminiweb.c seeds its jar from.
+int pool_upsert_gemini_web(JVal *pool, const char *cred, const char *email,
+                           const char *name, char *err, size_t errlen) {
+    if (!cred || !*cred) { snprintf(err, errlen, "empty credential"); return -1; }
+    if (!strchr(cred, '=') || !strchr(cred, ';')) {
+        snprintf(err, errlen, "expected 'name=value; name=value' cookie header");
+        return -1;
+    }
+    char id[48];
+    hash_id(cred, id, sizeof id, "geminiweb");
+    JVal *accs = pool_accounts(pool);
+    JVal *ex = acct_by_id(pool, id);
+    JVal *t = ex ? ex : jobj_new();
+    jobj_set(t, "type", jstr_new("gemini"));
+    jobj_set(t, "id", jstr_new(id));
+    jobj_set(t, "email", jstr_new((email && *email) ? email : "gemini-web"));
+    jobj_set(t, "name", jstr_new((name && *name) ? name : "gemini-web"));
+    jobj_set(t, "plan", jstr_new("gemini-web"));
+    jobj_set(t, "cd", jnum_new(0));
+    jobj_set(t, "cdSrc", jstr_new(""));
+    jobj_set(t, "status", jstr_new("active"));
+    JVal *ck = jarr_new();
+    char *copy = strdup(cred), *save = NULL;
+    for (char *part = strtok_r(copy, ";", &save); part; part = strtok_r(NULL, ";", &save)) {
+        while (*part == ' ') part++;
+        char *eq = strchr(part, '=');
+        if (!eq) continue;
+        *eq = 0;
+        char *val = eq + 1;
+        while (*val == ' ') val++;
+        char *end = val + strlen(val);
+        while (end > val && (end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
+        if (!*part || !*val) continue;
+        JVal *c = jobj_new();
+        jobj_set(c, "name", jstr_new(part));
+        jobj_set(c, "value", jstr_new(val));
+        jobj_set(c, "domain", jstr_new(".google.com"));
+        jobj_set(c, "path", jstr_new("/"));
+        jobj_set(c, "secure", jbool_new(1));
+        jarr_push(ck, c);
+    }
+    free(copy);
+    if (!ck->len) { jfree(ck); snprintf(err, errlen, "no cookies parsed"); return -1; }
+    jobj_set(t, "cookies", ck);
+    if (!ex) jarr_push(accs, t);
+    return 0;
+}
+
+// google.com AI Mode (udm=50) web session: same cookie-header shape as
+// gemini_web but a distinct account type routed to the aimode provider.
+int pool_upsert_aimode(JVal *pool, const char *cred, const char *email,
+                       const char *name, const char *bridge,
+                       char *err, size_t errlen) {
+    if (!cred || !*cred) { snprintf(err, errlen, "empty credential"); return -1; }
+    if (!strchr(cred, '=') || !strchr(cred, ';')) {
+        snprintf(err, errlen, "expected 'name=value; name=value' cookie header");
+        return -1;
+    }
+    char id[48];
+    hash_id(cred, id, sizeof id, "aimode");
+    JVal *accs = pool_accounts(pool);
+    JVal *ex = acct_by_id(pool, id);
+    JVal *t = ex ? ex : jobj_new();
+    jobj_set(t, "type", jstr_new("aimode"));
+    jobj_set(t, "id", jstr_new(id));
+    jobj_set(t, "email", jstr_new((email && *email) ? email : "aimode"));
+    jobj_set(t, "name", jstr_new((name && *name) ? name : "aimode"));
+    jobj_set(t, "plan", jstr_new("aimode-web"));
+    if (bridge && *bridge) jobj_set(t, "bridge", jstr_new(bridge));
+    jobj_set(t, "cd", jnum_new(0));
+    jobj_set(t, "cdSrc", jstr_new(""));
+    jobj_set(t, "status", jstr_new("active"));
+    JVal *ck = jarr_new();
+    char *copy = strdup(cred), *save = NULL;
+    for (char *part = strtok_r(copy, ";", &save); part; part = strtok_r(NULL, ";", &save)) {
+        while (*part == ' ') part++;
+        char *eq = strchr(part, '=');
+        if (!eq) continue;
+        *eq = 0;
+        char *val = eq + 1;
+        while (*val == ' ') val++;
+        char *end = val + strlen(val);
+        while (end > val && (end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
+        if (!*part || !*val) continue;
+        JVal *c = jobj_new();
+        jobj_set(c, "name", jstr_new(part));
+        jobj_set(c, "value", jstr_new(val));
+        jobj_set(c, "domain", jstr_new(".google.com"));
+        jobj_set(c, "path", jstr_new("/"));
+        jobj_set(c, "secure", jbool_new(1));
+        jarr_push(ck, c);
+    }
+    free(copy);
+    if (!ck->len) { jfree(ck); snprintf(err, errlen, "no cookies parsed"); return -1; }
+    jobj_set(t, "cookies", ck);
+    // best-effort bootstrap warms the shell-page token cache + validates session
+    char merr[256] = {0};
+    aimode_refresh_models(t, merr, sizeof merr);   // failure tolerated
     if (!ex) jarr_push(accs, t);
     return 0;
 }

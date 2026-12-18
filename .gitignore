@@ -1,2 +1,4 @@
 ctok
 *.o
+flashwatch
+.DS_Store

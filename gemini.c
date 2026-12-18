@@ -114,6 +114,10 @@ static CURL *gemini_curl(const char *url) {
     curl_easy_setopt(h, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 30L);
     curl_easy_setopt(h, CURLOPT_TIMEOUT, 300L);
+    if (getenv("CTOK_FAST")) {
+        curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 200L);
+        curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, 30L);
+    }
     if (g_share) curl_easy_setopt(h, CURLOPT_SHARE, g_share);
     return h;
 }
@@ -418,11 +422,11 @@ static int probe_model(const char *key, const char *id) {
     return st == 200 ? 1 : 0;
 }
 
-char *gemini_best_model(JVal *acctJson, char *err, size_t errlen) {
+// Probe the top-ranked candidates without mutating acctJson. Safe to run on a
+// snapshot tree from the background prewarm thread.
+char *gemini_best_probe(const JVal *acctJson, char *err, size_t errlen) {
     if (err && errlen) err[0] = 0;
     if (geminiweb_is_web(acctJson)) return NULL;
-    const char *cached = jstr(jget(acctJson, "bestModel"));
-    if (cached && *cached) return strdup(cached);
     const char *key = jstr(jget(acctJson, "apiKey"));
     if (!key || !*key) { if (err && errlen) snprintf(err, errlen, "missing apiKey"); return NULL; }
     const JVal *models = jget(acctJson, "models");
@@ -451,11 +455,15 @@ char *gemini_best_model(JVal *acctJson, char *err, size_t errlen) {
     for (size_t i = 0; i < cn; i++) free(cands[i].id);
     free(cands);
 
-    if (!winner) {
-        if (err && errlen) snprintf(err, errlen, "no gemini model probe succeeded");
-        return NULL;
-    }
-    jobj_set(acctJson, "bestModel", jstr_new(winner));
+    if (!winner && err && errlen) snprintf(err, errlen, "no gemini model probe succeeded");
+    return winner;
+}
+
+char *gemini_best_model(JVal *acctJson, char *err, size_t errlen) {
+    const char *cached = jstr(jget(acctJson, "bestModel"));
+    if (cached && *cached) return strdup(cached);
+    char *winner = gemini_best_probe(acctJson, err, errlen);
+    if (winner) jobj_set(acctJson, "bestModel", jstr_new(winner));
     return winner;
 }
 
@@ -549,6 +557,45 @@ static char *flatten_sys(const JVal *sys) {
 }
 
 typedef struct { char id[96]; char name[96]; } ToolIdMap;
+
+// JSON-schema numeric keywords must be JSON numbers for the Gemini API —
+// agy/other clients sometimes emit them as strings ("maxItems":"8"), which
+// generativelanguage rejects with HTTP 400. Coerce numeric strings in place.
+static int schema_num_key(const char *k) {
+    static const char *keys[] = {
+        "maxItems", "minItems", "maxLength", "minLength",
+        "maximum", "minimum", "multipleOf",
+        "maxProperties", "minProperties",
+        "maxContains", "minContains",
+        "maxUniqueItems", "minUniqueItems",
+        "exclusiveMinimum", "exclusiveMaximum",
+    };
+    for (size_t i = 0; i < sizeof keys / sizeof *keys; i++)
+        if (!strcmp(k, keys[i])) return 1;
+    return 0;
+}
+
+static void schema_fix(JVal *v) {
+    if (!v) return;
+    if (v->t == J_ARR) {
+        for (size_t i = 0; i < v->len; i++) schema_fix(v->items[i]);
+        return;
+    }
+    if (v->t != J_OBJ) return;
+    for (size_t i = 0; i < v->klen; i++) {
+        JVal *val = v->vals[i];
+        if (val->t == J_STR && schema_num_key(v->keys[i]) && val->str) {
+            char *end = NULL;
+            double d = strtod(val->str, &end);
+            if (end && *end == 0 && end != val->str) {
+                jfree(val);
+                v->vals[i] = jnum_new(d);
+                val = v->vals[i];
+            }
+        }
+        schema_fix(val);
+    }
+}
 
 static const char *lookup_tool_name(const ToolIdMap *map, size_t n, const char *id) {
     if (!id) return "tool";
@@ -731,6 +778,7 @@ static char *build_gemini_body(const JVal *req, int wantThink, const char *think
             if (desc && *desc) jobj_set(fd, "description", jstr_new(desc));
             if (schema) {
                 JVal *sc = jclone(schema);
+                if (sc) schema_fix(sc);
                 jobj_set(fd, "parametersJsonSchema", sc ? sc : jobj_new());
             }
             jarr_push(fdecls, fd);
@@ -820,16 +868,24 @@ static char *build_gemini_body(const JVal *req, int wantThink, const char *think
 }
 
 int gemini_complete(const JVal *acctJson, const char *model, int wantThink, const char *thinkLevel,
-                    const JVal *anthReq, GeminiCB *cb, char *err, size_t errlen,
+                    const JVal *anthReq, const char *promptText, GeminiCB *cb, char *err, size_t errlen,
                     long *http_status, long *retryAfterMs, int *invalid_key) {
     if (http_status) *http_status = 0;
     if (retryAfterMs) *retryAfterMs = 0;
     if (invalid_key) *invalid_key = 0;
     if (geminiweb_is_web((JVal *)acctJson))
         return geminiweb_complete((JVal *)acctJson, model, wantThink, thinkLevel,
-                                  anthReq, cb, err, errlen, http_status, retryAfterMs);
+                                  anthReq, promptText, cb, err, errlen, http_status, retryAfterMs);
     const char *key = jstr(jget(acctJson, "apiKey"));
     if (!key || !*key) { snprintf(err, errlen, "missing gemini apiKey"); return -1; }
+
+    // catalog still lists ids Google has retired for generation
+    // (gemini-4-argon -> HTTP 404 "use gemini-4-carbon")
+    char modelbuf[128];
+    if (!strncmp(model, "gemini-4-argon", 14)) {
+        snprintf(modelbuf, sizeof modelbuf, "gemini-4-carbon");
+        model = modelbuf;
+    }
 
     char url[512];
     snprintf(url, sizeof url, GEMINI_BASE "/models/%s:streamGenerateContent?alt=sse&key=%s", model, key);
