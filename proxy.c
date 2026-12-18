@@ -2911,8 +2911,9 @@ static int str_blank(const char *s) {
 
 // ---------- API keys ----------
 // Valid keys live one-per-line in ~/.claude-pool/apikeys.txt (0600).
-// Warn mode (default): keyless requests still work but get a scary warning
-// prepended to the response. Require mode (CTOK_REQUIRE_KEY=1): 401.
+// API keys are REQUIRED by default: keyless inference requests get a 401.
+// Deprecated warn mode (CTOK_ALLOW_KEYLESS=1): requests pass but get a
+// scary warning prepended to the response.
 static char g_keyblob[16384];
 static int apikey_ok(const char *key) {
     if (!key || !*key) return 0;
@@ -2955,8 +2956,8 @@ static int apikey_ok(const char *key) {
 }
 
 static int auth_required(void) {
-    const char *e = getenv("CTOK_REQUIRE_KEY");
-    return e && *e && strcmp(e, "0");
+    const char *e = getenv("CTOK_ALLOW_KEYLESS");
+    return !(e && *e && !strcmp(e, "1"));
 }
 
 #define AUTH_WARN \
@@ -4592,9 +4593,10 @@ static void gemini_models_serve(Client *c) {
 // this is the route table it dispatches to.
 static void proxy_route(Client *c, const char *method, const char *path,
                         const char *body, size_t blen) {
-    // API key gate on inference endpoints. Warn mode (default): keyless
-    // requests pass but get AUTH_WARN prepended to the response. Require
-    // mode (CTOK_REQUIRE_KEY=1): 401 before any upstream work.
+    // API key gate on inference endpoints. Keys are required: keyless
+    // requests get a 401 before any upstream work. Deprecated warn mode
+    // (CTOK_ALLOW_KEYLESS=1): keyless requests pass but get AUTH_WARN
+    // prepended to the response.
     int inference = !strcmp(method, "POST") &&
         (!strncmp(path, "/v1/messages", 12) || !strncmp(path, "/v1beta/models/", 14));
     c->unauthed = !apikey_ok(c->apikey);

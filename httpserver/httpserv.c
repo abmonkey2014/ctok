@@ -154,7 +154,8 @@ static void *conn_thread(void *arg) {
         if (!strncasecmp(p, "content-length:", 15)) contentLength = atol(p + 15);
         if (!strncasecmp(p, "transfer-encoding:", 18) && strstr(p, "chunked")) chunked = 1;
         if (!strncasecmp(p, "x-ctok-shim:", 12)) c.shim = 1;
-        if (!strncasecmp(p, "x-api-key:", 10) || !strncasecmp(p, "authorization:", 14)) {
+        if (!strncasecmp(p, "x-api-key:", 10) || !strncasecmp(p, "authorization:", 14) ||
+            !strncasecmp(p, "x-goog-api-key:", 15)) {
             const char *v = strchr(p, ':');
             v = v ? v + 1 : p + 10;
             while (*v == ' ' || *v == '\t') v++;

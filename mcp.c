@@ -46,6 +46,36 @@ static size_t resp_write(char *ptr, size_t size, size_t nmemb, void *ud) {
     return size * nmemb;
 }
 
+// API key for authenticated proxy requests: $CTOK_API_KEY, else first key
+// in ~/.claude-pool/apikeys.txt. Returns NULL when none is available.
+static const char *mcp_key(void) {
+    static char key[256];
+    static int tried;
+    if (tried) return key[0] ? key : NULL;
+    tried = 1;
+    const char *e = getenv("CTOK_API_KEY");
+    if (e && *e) { snprintf(key, sizeof key, "%s", e); return key; }
+    const char *home = getenv("HOME");
+    if (!home) return NULL;
+    char path[1200];
+    snprintf(path, sizeof path, "%s/.claude-pool/apikeys.txt", home);
+    FILE *f = fopen(path, "r");
+    if (!f) return NULL;
+    char line[256];
+    while (fgets(line, sizeof line, f)) {
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        size_t l = strlen(s);
+        while (l && (s[l-1] == '\n' || s[l-1] == '\r' || s[l-1] == ' ' || s[l-1] == '\t')) s[--l] = 0;
+        if (!*s || *s == '#') continue;
+        if (l >= sizeof key) l = sizeof key - 1;
+        memcpy(key, s, l); key[l] = 0;
+        break;
+    }
+    fclose(f);
+    return key[0] ? key : NULL;
+}
+
 // POST /v1/messages with "raw":true -> text/plain body. Returns malloc'd
 // string or NULL on transport error.
 static char *proxy_raw_call(int port, const char *model, const char *prompt,
@@ -69,6 +99,12 @@ static char *proxy_raw_call(int port, const char *model, const char *prompt,
     if (!h) { free(body); snprintf(err, errlen, "curl init failed"); return NULL; }
     struct curl_slist *hdr = NULL;
     hdr = curl_slist_append(hdr, "content-type: application/json");
+    const char *mkey = mcp_key();
+    if (mkey) {
+        char kh[300];
+        snprintf(kh, sizeof kh, "x-api-key: %s", mkey);
+        hdr = curl_slist_append(hdr, kh);
+    }
     curl_easy_setopt(h, CURLOPT_URL, url);
     curl_easy_setopt(h, CURLOPT_POSTFIELDS, body);
     curl_easy_setopt(h, CURLOPT_POSTFIELDSIZE, (long)strlen(body));

@@ -66,6 +66,36 @@ static int write_all(int fd, const char *p, size_t n) {
     return 0;
 }
 
+// API key for authenticated requests: $CTOK_API_KEY, else first key in
+// ~/.claude-pool/apikeys.txt. Returns NULL when none is available.
+static const char *aitool_key(void) {
+    static char key[256];
+    static int tried;
+    if (tried) return key[0] ? key : NULL;
+    tried = 1;
+    const char *e = getenv("CTOK_API_KEY");
+    if (e && *e) { snprintf(key, sizeof key, "%s", e); return key; }
+    const char *home = getenv("HOME");
+    if (!home) return NULL;
+    char path[1200];
+    snprintf(path, sizeof path, "%s/.claude-pool/apikeys.txt", home);
+    FILE *f = fopen(path, "r");
+    if (!f) return NULL;
+    char line[256];
+    while (fgets(line, sizeof line, f)) {
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        size_t l = strlen(s);
+        while (l && (s[l-1] == '\n' || s[l-1] == '\r' || s[l-1] == ' ' || s[l-1] == '\t')) s[--l] = 0;
+        if (!*s || *s == '#') continue;
+        if (l >= sizeof key) l = sizeof key - 1;
+        memcpy(key, s, l); key[l] = 0;
+        break;
+    }
+    fclose(f);
+    return key[0] ? key : NULL;
+}
+
 // send request, read status line + headers; returns fd, or -1.
 // *code gets the HTTP status; *pre gets any body bytes already received
 // past the header terminator (may be empty). Caller reads the rest.
@@ -76,6 +106,8 @@ static int http_open(const char *host, int port, const char *method, const char 
     SB h; sb_init(&h);
     sb_printf(&h, "%s %s HTTP/1.1\r\nhost: %s\r\nuser-agent: ctok-aitool/%s\r\n"
                   "accept: */*\r\n", method, path, host, AITOOL_VERSION);
+    const char *key = aitool_key();
+    if (key) sb_printf(&h, "x-api-key: %s\r\n", key);
     if (body) {
         sb_printf(&h, "content-type: application/json\r\ncontent-length: %zu\r\n", blen);
     }
