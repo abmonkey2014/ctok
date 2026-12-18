@@ -4,7 +4,7 @@ ifeq ($(UNAME),Darwin)
 CC = clang
 CFLAGS = -O2 -Wall -Wextra -std=gnu11 -D_DARWIN_C_SOURCE -fPIC
 CPPFLAGS = -I/opt/homebrew/include -I.
-LDFLAGS = -L/opt/homebrew/lib -lcurl-impersonate -lpthread
+LDFLAGS = -L/opt/homebrew/lib -lcurl-impersonate -lpthread -lssl -lcrypto -Wl,-rpath,/opt/homebrew/lib
 SHLIB_EXT = dylib
 SHLIB_FLAGS = -dynamiclib -Wl,-install_name,@rpath/$(notdir $@)
 RPATH_FLAGS = -Wl,-rpath,@loader_path/src -Wl,-rpath,@loader_path

@@ -31,6 +31,120 @@ static int dbg(void) {
     return v;
 }
 
+// ---------- TLS (OpenSSL) ----------
+// HTTPS is auto-detected per connection: a leading 0x16 byte (TLS
+// ClientHello) upgrades the socket to TLS; anything else stays plain
+// HTTP, so one port serves both. Cert: ~/.claude-pool/tls/{cert,key}.pem —
+// self-signed, auto-generated with openssl on first use.
+// Clients must skip verification (-k / NODE_TLS_REJECT_UNAUTHORIZED=0).
+#if defined(__APPLE__) || defined(__linux__)
+#include <openssl/ssl.h>
+#include <openssl/err.h>
+
+static SSL_CTX *g_sslctx;
+
+static void tls_cert_paths(char *cert, size_t ccap, char *key, size_t kcap) {
+    const char *home = getenv("HOME");
+    char dir[1200];
+    snprintf(dir, sizeof dir, "%s/.claude-pool/tls", home ? home : "/tmp");
+    snprintf(cert, ccap, "%s/cert.pem", dir);
+    snprintf(key, kcap, "%s/key.pem", dir);
+}
+
+// generate a self-signed PEM pair via openssl if missing; returns 1 when usable
+static int tls_ensure_cert(const char *cert, const char *key) {
+    if (access(cert, R_OK) == 0 && access(key, R_OK) == 0) return 1;
+    char dir[1200];
+    snprintf(dir, sizeof dir, "%s", cert);
+    char *sl = strrchr(dir, '/');
+    if (sl) *sl = 0; else snprintf(dir, sizeof dir, ".");
+    const char *ossl = access("/opt/homebrew/bin/openssl", X_OK) == 0
+        ? "/opt/homebrew/bin/openssl"
+        : (access("/usr/bin/openssl", X_OK) == 0 ? "/usr/bin/openssl" : "openssl");
+    char cmd[3072];
+    snprintf(cmd, sizeof cmd,
+        "mkdir -p '%s' && "
+        "%s req -x509 -newkey rsa:2048 -keyout '%s' "
+        "-out '%s' -days 3650 -nodes -subj '/CN=ctok.local' "
+        ">/dev/null 2>&1",
+        dir, ossl, key, cert);
+    if (system(cmd) != 0 || access(cert, R_OK) || access(key, R_OK)) {
+        fprintf(stderr, "[ctok] TLS cert generation failed — HTTPS disabled\n");
+        return 0;
+    }
+    return 1;
+}
+
+static void tls_init(void) {
+    char cert[1300], key[1300];
+    tls_cert_paths(cert, sizeof cert, key, sizeof key);
+    if (!tls_ensure_cert(cert, key)) return;
+    g_sslctx = SSL_CTX_new(TLS_server_method());
+    if (!g_sslctx) return;
+    if (SSL_CTX_use_certificate_chain_file(g_sslctx, cert) != 1 ||
+        SSL_CTX_use_PrivateKey_file(g_sslctx, key, SSL_FILETYPE_PEM) != 1 ||
+        SSL_CTX_check_private_key(g_sslctx) != 1) {
+        fprintf(stderr, "[ctok] TLS cert load failed — HTTPS disabled\n");
+        SSL_CTX_free(g_sslctx);
+        g_sslctx = NULL;
+        return;
+    }
+    SSL_CTX_set_min_proto_version(g_sslctx, TLS1_2_VERSION);
+    SSL_CTX_set_max_proto_version(g_sslctx, TLS1_3_VERSION);
+    fprintf(stderr, "[ctok] HTTPS enabled (self-signed %s)\n", cert);
+}
+
+static int tls_accept(Client *c) {
+    SSL *s = SSL_new(g_sslctx);
+    if (!s) return -1;
+    SSL_set_fd(s, c->fd);
+    if (SSL_accept(s) != 1) {
+        SSL_free(s);
+        return -1;
+    }
+    c->ssl = (void *)s;
+    return 0;
+}
+
+static void tls_drop(Client *c) {
+    if (!c->ssl) return;
+    SSL_shutdown((SSL *)c->ssl);
+    SSL_free((SSL *)c->ssl);
+    c->ssl = NULL;
+}
+
+// read exactly like recv() but through TLS when c->ssl is set
+static ssize_t cread(Client *c, void *buf, size_t n) {
+    if (!c->ssl) return recv(c->fd, buf, n, 0);
+    int r = SSL_read((SSL *)c->ssl, buf, (int)n);
+    return r > 0 ? (ssize_t)r : -1;
+}
+
+// write up to n bytes; returns count or -1 (blocks until all written on TLS)
+static int cwrite(Client *c, const char *p, size_t n) {
+    if (!c->ssl) {
+        ssize_t w = send(c->fd, p, n, MSG_NOSIGNAL);
+        return w < 0 ? -1 : (int)w;
+    }
+    size_t done = 0;
+    while (done < n) {
+        int w = SSL_write((SSL *)c->ssl, p + done, (int)(n - done));
+        if (w <= 0) return done ? (int)done : -1;
+        done += (size_t)w;
+    }
+    return (int)done;
+}
+#else
+static void tls_init(void) {}
+#endif
+
+#if !defined(__APPLE__) && !defined(__linux__)
+static ssize_t cread(Client *c, void *buf, size_t n) {
+    (void)c;
+    return recv(c->fd, buf, n, 0);
+}
+#endif
+
 // ---------- client IO ----------
 // one mutex serializes every socket write so SSE comment pings can never
 // land in the middle of an event frame
@@ -40,7 +154,11 @@ int csend(Client *c, const char *p, size_t n) {
     int bad = 0;
     pthread_mutex_lock(&g_wmu);
     while (n) {
+#if defined(__APPLE__) || defined(__linux__)
+        int w = cwrite(c, p, n);
+#else
         ssize_t w = send(c->fd, p, n, MSG_NOSIGNAL);
+#endif
         if (w <= 0) { c->dead = 1; bad = 1; break; }
         p += w; n -= (size_t)w;
     }
@@ -128,18 +246,39 @@ static CtRoute g_route;
 static void *conn_thread(void *arg) {
     int fd = (int)(intptr_t)arg;
     Client c = { .fd = fd };
+#if defined(__APPLE__) || defined(__linux__)
+    // TLS ClientHello starts with 0x16 — anything else is plain HTTP
+    if (g_sslctx) {
+        unsigned char b = 0;
+        if (recv(fd, &b, 1, MSG_PEEK) == 1 && b == 0x16 &&
+            tls_accept(&c) != 0) {
+            close(fd);
+            return NULL;
+        }
+    }
+#endif
     SB hdr; sb_init(&hdr);
     char tmp[8192];
     size_t hlen = 0;
     while (hlen < 65536) {
-        ssize_t n = recv(fd, tmp, sizeof tmp, 0);
-        if (n <= 0) { sb_free(&hdr); close(fd); return NULL; }
+        ssize_t n = cread(&c, tmp, sizeof tmp);
+        if (n <= 0) {
+#if defined(__APPLE__) || defined(__linux__)
+            tls_drop(&c);
+#endif
+            sb_free(&hdr); close(fd); return NULL;
+        }
         sb_putn(&hdr, tmp, (size_t)n);
         hlen += (size_t)n;
         if (strstr(hdr.b ? hdr.b : "", "\r\n\r\n")) break;
     }
     char *hend = strstr(hdr.b ? hdr.b : "", "\r\n\r\n");
-    if (!hend) { sb_free(&hdr); close(fd); return NULL; }
+    if (!hend) {
+#if defined(__APPLE__) || defined(__linux__)
+        tls_drop(&c);
+#endif
+        sb_free(&hdr); close(fd); return NULL;
+    }
     size_t headLen = (size_t)(hend - hdr.b) + 4;
 
     char method[16] = {0}, path[512] = {0};
@@ -217,7 +356,7 @@ static void *conn_thread(void *arg) {
         while (!doneChunk && raw.b) {
             char *crlf = strstr(raw.b, "\r\n");
             while (!crlf) {
-                ssize_t n = recv(fd, tmp, sizeof tmp, 0);
+                ssize_t n = cread(&c, tmp, sizeof tmp);
                 if (n <= 0) goto chunk_done;
                 sb_putn(&raw, tmp, (size_t)n);
                 crlf = strstr(raw.b, "\r\n");
@@ -228,7 +367,7 @@ static void *conn_thread(void *arg) {
             char *cdata = raw.b + szline;
             if (sz <= 0) { doneChunk = 1; break; }
             while (raw.n < szline + (size_t)sz + 2) {
-                ssize_t n = recv(fd, tmp, sizeof tmp, 0);
+                ssize_t n = cread(&c, tmp, sizeof tmp);
                 if (n <= 0) goto chunk_done;
                 sb_putn(&raw, tmp, (size_t)n);
             }
@@ -250,7 +389,7 @@ static void *conn_thread(void *arg) {
         memcpy(body, hdr.b + headLen, got);
         size_t off = got;
         while (off < need) {
-            ssize_t n = recv(fd, body + off, need - off, 0);
+            ssize_t n = cread(&c, body + off, need - off);
             if (n <= 0) break;
             off += (size_t)n;
         }
@@ -264,6 +403,9 @@ static void *conn_thread(void *arg) {
         c.ping_on = 0;        // never send() on a recycled fd
         pthread_join(c.ping_tid, NULL);
     }
+#if defined(__APPLE__) || defined(__linux__)
+    tls_drop(&c);
+#endif
     close(fd);
     return NULL;
 }
@@ -285,6 +427,9 @@ int hs_serve(int port, const char *bindAddr, CtRoute route,
         snprintf(err, errlen, "bind %s:%d failed: %s", bindAddr, port, strerror(errno));
         close(fd); return -1;
     }
+#if defined(__APPLE__) || defined(__linux__)
+    tls_init();
+#endif
     fprintf(stderr, "ctok proxy listening on http://%s:%d\n", bindAddr, port);
     for (;;) {
         int c = accept(fd, NULL, NULL);

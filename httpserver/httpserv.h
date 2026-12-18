@@ -15,6 +15,7 @@ typedef struct {
     int unauthed;            // route marked this request as keyless
     volatile int ping_on;   // SSE keepalive thread active
     pthread_t ping_tid;
+    void *ssl;              // TLS connection (SecureTransport), NULL = plain
 } Client;
 
 int csend(Client *c, const char *p, size_t n);
