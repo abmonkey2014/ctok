@@ -110,8 +110,30 @@ static void print_accounts(JVal *pool, int verbose) {
     }
 }
 
-// kill any running proxy and relaunch it detached so it reloads pool state
+// restart the proxy. Prefer kicking the LaunchAgent: a detached
+// `serve --daemon` is unmanaged, so when self-protection kills it after a
+// binary swap nothing restarts it and the proxy stays dead. launchd's
+// KeepAlive (SuccessfulExit=false) revives the service on non-zero exits.
 static void restart_proxy(void) {
+    char cmd[300];
+    snprintf(cmd, sizeof cmd, "launchctl kickstart -k gui/%d/com.ctok.serve 2>/dev/null", (int)getuid());
+    if (system(cmd) == 0) {
+        // give launchd a moment to bind before callers proceed
+        for (int i = 0; i < 30; i++) {
+            struct sockaddr_in sa; memset(&sa, 0, sizeof sa);
+            sa.sin_family = AF_INET; sa.sin_port = htons(POOL_PORT);
+            sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            int s = socket(AF_INET, SOCK_STREAM, 0);
+            if (s >= 0) {
+                struct timeval tv = {0, 200000};
+                setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+                if (connect(s, (struct sockaddr *)&sa, sizeof sa) == 0) { close(s); return; }
+                close(s);
+            }
+            usleep(100000);
+        }
+        return;
+    }
     system("pkill -f 'ctok serve' 2>/dev/null");
     char self[1200];
     if (self_path(self, sizeof self)) {
@@ -120,9 +142,9 @@ static void restart_proxy(void) {
         char dep[1400];
         snprintf(dep, sizeof dep, "%s/.claude-pool/bin/ctok", home ? home : "");
         if (access(dep, X_OK) == 0) snprintf(self, sizeof self, "%s", dep);
-        char cmd[1700];
-        snprintf(cmd, sizeof cmd, "'%s' serve --daemon >/dev/null 2>&1 &", self);
-        system(cmd);
+        char cmd2[1700];
+        snprintf(cmd2, sizeof cmd2, "'%s' serve --daemon >/dev/null 2>&1 &", self);
+        system(cmd2);
     }
 }
 
