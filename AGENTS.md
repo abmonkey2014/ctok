@@ -304,3 +304,9 @@ Temporary Add-on → `manifest.json`).
 ## Repo
 
 Private: `github.com/abmonkey2014/ctok`
+
+## Commits
+
+- NEVER add attribution trailers to commits: no "Generated with …", no
+  "Co-Authored-By: …", no tool/agent branding of any kind. Plain subject +
+  body only.
