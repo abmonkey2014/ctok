@@ -2,3 +2,5 @@ ctok
 *.o
 flashwatch
 .DS_Store
+toolkit/*.dylib
+toolkit/*.so
