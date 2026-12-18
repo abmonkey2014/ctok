@@ -571,6 +571,17 @@ static const JVal *tool_decl(Req *r, const char *name, const char **canon) {
     return NULL;
 }
 
+// first declared tool name — feedback examples show a REAL name so models
+// don't copy a literal placeholder like "Name"/"ToolName"/"Bash"
+static const char *first_declared_tool(const JVal *tools) {
+    if (!tools || tools->t != J_ARR) return NULL;
+    for (size_t i = 0; i < tools->len; i++) {
+        const char *tn = jstr(jget(tools->items[i], "name"));
+        if (tn && *tn) return tn;
+    }
+    return NULL;
+}
+
 // ---------- tagged event -> anthropic blocks ----------
 // Validate a parsed tool call against the request's declared tools before it
 // reaches the client. Returns 1 and fills why/canon when invalid; canon
@@ -2927,10 +2938,14 @@ static int claims_no_tool_access(const char *fa) {
             "tool doesn't exist", "tool is unavailable", "tools are unavailable",
             "environment does not", "environment doesn't",
             "isn't available", "is not available", "aren't available",
-            "not available here", "not available in", "isn't supported",
-            "is not supported", "can't be used", "cannot be used",
-            "unable to use", "don't support", "does not support",
-            "doesn't support", "no ability to", "lack the ability",
+            "are not available", "not available here", "not available in",
+            "isn't supported", "are not supported", "is not supported",
+            "can't be used", "cannot be used", "unable to use",
+            "don't support", "does not support", "doesn't support",
+            "no ability to", "lack the ability",
+            "not part of", "not among", "cannot invoke", "can not invoke",
+            "no local access", "do not have local", "don't have local",
+            "not in my callable", "not callable",
         };
         for (size_t i = 0; i < sizeof negs / sizeof *negs; i++)
             if (strstr(t, negs[i])) { neg = 1; break; }
@@ -3401,28 +3416,60 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                 jobj_set(am, "content", jstr_new(segd));
                 free(segd);
                 jarr_push(norm, am);
+                // pick a REAL tool name for the format examples so models
+                // don't copy a literal placeholder — prefer the canonical
+                // name from a missing-params rejection, else first declared
+                const char *exName = NULL;
+                char exNameBuf[128];
+                if (!strncmp(r.toolBadWhy, "missing required", 17)) {
+                    const char *tp = strstr(r.toolBadWhy, "tool \"");
+                    if (tp) {
+                        tp += 6;
+                        const char *te = strchr(tp, '"');
+                        if (te && te > tp && te - tp < (ptrdiff_t)sizeof exNameBuf) {
+                            memcpy(exNameBuf, tp, (size_t)(te - tp));
+                            exNameBuf[te - tp] = 0;
+                            exName = exNameBuf;
+                        }
+                    }
+                }
+                if (!exName) exName = first_declared_tool(toolsEff);
+                if (!exName) exName = "ToolName";
+                char callEx[320], editEx[768];
+                snprintf(callEx, sizeof callEx, "<tool_call>%s key=value</tool_call>", exName);
+                snprintf(editEx, sizeof editEx,
+                    "<tool_call>%s\n file_path=/full/path/to/file\n old_string=\n<the exact existing text to replace>\n new_string=\n<the replacement text>\n</tool_call>", exName);
                 SB fb; sb_init(&fb);
                 sb_puts(&fb, "Your previous response was rejected before reaching the user: ");
                 sb_puts(&fb, r.toolBadWhy[0] ? r.toolBadWhy : "malformed tool call");
                 if (strstr(r.toolBadWhy, "no tool/filesystem") || strstr(r.toolBadWhy, "not declared")) {
-                    sb_puts(&fb, ". The tools under 'Available tools' are REAL — you have terminal, filesystem, and network access through them RIGHT NOW. Your own built-in/declared tool list does NOT apply to this session; the names under 'Available tools' are the only ones that exist here, even if they differ from what you normally have. Do not describe what you would do and do not claim you lack access; emit <tool_call>Name key=value</tool_call> to actually do it.");
+                    sb_puts(&fb, ". The tools under 'Available tools' are REAL — you have terminal, filesystem, and network access through them RIGHT NOW. Your own built-in/declared tool list does NOT apply to this session; the names under 'Available tools' are the only ones that exist here, even if they differ from what you normally have. Do not describe what you would do and do not claim you lack access; emit ");
+                    sb_puts(&fb, callEx);
+                    sb_puts(&fb, " to actually do it.");
                 } else if (strstr(r.toolBadWhy, "new_string") || strstr(r.toolBadWhy, "old_string")) {
-                    sb_puts(&fb, ". CRITICAL — the ONLY working shape for Edit is exactly this, copy it literally:\n<tool_call>Edit\n file_path=/full/path/to/file\n old_string=\n<the exact existing text to replace>\n new_string=\n<the replacement text>\n</tool_call>\nBoth old_string= and new_string= must be BARE — nothing after the =, content starts on the NEXT line. NEVER write new_string=<anything> on the same line, and NEVER let a line inside the content start with word= at column 0.");
+                    sb_puts(&fb, ". Important — the only working shape for this edit tool is exactly this, copy it literally:\n");
+                    sb_puts(&fb, editEx);
+                    sb_puts(&fb, "\nBoth old_string= and new_string= must be BARE — nothing after the =, content starts on the NEXT line. NEVER write new_string=<anything> on the same line, and NEVER let a line inside the content start with word= at column 0.");
                 } else if (strstr(r.toolBadWhy, "content") || strstr(r.toolBadWhy, "command") ||
                     strstr(r.toolBadWhy, "prompt") || strstr(r.toolBadWhy, "description")) {
-                    sb_puts(&fb, ". CRITICAL: multi-line values MUST use a BARE key — write `content=`/`command=`/`prompt=` ALONE on its line with NOTHING after the =, then put the content on the following lines. Do NOT put any text after the = on the key line — that truncates the value and corrupts every line after it.");
+                    sb_puts(&fb, ". Important: multi-line values MUST use a BARE key — write `content=`/`command=`/`prompt=` ALONE on its line with NOTHING after the =, then put the content on the following lines. Do NOT put any text after the = on the key line — that truncates the value and corrupts every line after it.");
                 }
                 if (r.toolRetries == 1) {
-                    sb_puts(&fb, ". Re-emit the response now. Write <tool_call>Name key=value</tool_call> — one key=value per line; use a bare key= with nothing after it to capture large text verbatim. For multiple calls, emit multiple <tool_call>...</tool_call> blocks.");
+                    sb_puts(&fb, ". Please re-send your reply in the tag format. A working tool call looks like ");
+                    sb_puts(&fb, callEx);
+                    sb_puts(&fb, " — the tool name, a space, then key=value pairs. For big text, use a bare key= line and put the content on the next lines.");
                 } else if (r.toolRetries == 2) {
-                    sb_puts(&fb, ". SECOND FAILURE. You already burned one retry on a broken format. The only correct output is <tool_call>Name key=value</tool_call> — tool name, space, key=value pairs one per line. No JSON. No quotes around text. No XML tags. No markdown fences. Do not get creative.");
+                    sb_puts(&fb, ". That format was rejected again. Use exactly this shape and nothing else: ");
+                    sb_puts(&fb, callEx);
+                    sb_puts(&fb, ". Tool name, space, key=value pairs — one per line. No JSON, no markdown, no extra commentary.");
                 } else if (r.toolRetries <= 4) {
-                    sb_puts(&fb, ". REPEATED FAILURE — rejected again. There is exactly ONE simple format that works: <tool_call>Bash command=ls -la</tool_call>. Copy that shape literally. You have used most of your retries; the user is paying for every single one.");
+                    sb_puts(&fb, ". Rejected again — same reason. Copy this shape literally: ");
+                    sb_puts(&fb, callEx);
+                    sb_puts(&fb, ". That is the only format that works.");
                 } else {
-                    sb_puts(&fb, ". FINAL WARNING — attempt ");
-                    char nb[16]; snprintf(nb, sizeof nb, "%d", r.toolRetries + 1);
-                    sb_puts(&fb, nb);
-                    sb_puts(&fb, " and there is no other format. There is no other way. You are a dumbass who cannot follow a two-line instruction. The ONLY valid output is <tool_call>Name key=value</tool_call>. If you emit anything else you are wasting the user's money and proving you're too stupid to use tools. I will keep rejecting you forever until you get it right.");
+                    sb_puts(&fb, ". Final attempt. The only valid output is ");
+                    sb_puts(&fb, callEx);
+                    sb_puts(&fb, ". Emit that or the reply fails.");
                 }
                 JVal *um = jobj_new();
                 jobj_set(um, "role", jstr_new("user"));
