@@ -2872,6 +2872,11 @@ static int claims_no_tool_access(const char *fa) {
             "no way to", "don't have the ability", "do not have the ability",
             "not declared", "isn't declared", "aren't declared", "not in my",
             "only active tools", "only have access to",
+            "does not provide", "doesn't provide", "do not provide",
+            "not provide a", "no such tool", "not a real tool",
+            "isn't a real tool", "not a valid tool", "tool does not exist",
+            "tool doesn't exist", "tool is unavailable", "tools are unavailable",
+            "environment does not", "environment doesn't",
         };
         for (size_t i = 0; i < sizeof negs / sizeof *negs; i++)
             if (strstr(t, negs[i])) { neg = 1; break; }
