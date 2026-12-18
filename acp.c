@@ -1030,10 +1030,13 @@ int acp_complete(const JVal *acctJson, const char *model, int think, const char 
         SB full; sb_init(&full);
         if (isAgy) {
             if (bridge) {
-                sb_puts(&full, "You have the client's tools available via the \"ctok-client-tools\" "
-                               "MCP server — call them for file, search, shell, and web operations "
-                               "instead of any built-in tools. If a needed operation has no matching "
-                               "tool, respond with plain text only.\n\n");
+                sb_puts(&full, "TOOLING NOTICE: The tools below are NOT your built-in tools — they are "
+                               "provided through an MCP bridge named \"ctok-client-tools\". They are real "
+                               "and fully functional: each call executes an actual file, shell, search, or "
+                               "web operation on the local machine. NEVER claim you lack filesystem, "
+                               "terminal, or shell access, and NEVER ask the user to run commands for you — "
+                               "call the matching tool by name instead. If a needed operation has no "
+                               "matching tool, respond with plain text only.\n\n");
             } else {
                 sb_puts(&full, "IMPORTANT: Do NOT invoke any built-in/editor/shell/browser tools. "
                                "Emit ONLY the requested text response.\n\n");
