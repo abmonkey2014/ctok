@@ -2887,6 +2887,11 @@ static int claims_no_tool_access(const char *fa) {
             "isn't a real tool", "not a valid tool", "tool does not exist",
             "tool doesn't exist", "tool is unavailable", "tools are unavailable",
             "environment does not", "environment doesn't",
+            "isn't available", "is not available", "aren't available",
+            "not available here", "not available in", "isn't supported",
+            "is not supported", "can't be used", "cannot be used",
+            "unable to use", "don't support", "does not support",
+            "doesn't support", "no ability to", "lack the ability",
         };
         for (size_t i = 0; i < sizeof negs / sizeof *negs; i++)
             if (strstr(t, negs[i])) { neg = 1; break; }
@@ -3015,6 +3020,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             wantThink = !tty || strcmp(tty, "disabled");
         } else wantThink = 1;
     }
+    if (seeThink) wantThink = 1;   // see-thinking=1 is meaningless if the model never thinks
 
     char *prompt;
     if (hasTools) {
