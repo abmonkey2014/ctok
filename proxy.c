@@ -2886,6 +2886,13 @@ static int claims_no_tool_access(const char *fa) {
 }
 
 #define NOACCESS_WHY "you claimed you have no tool/filesystem/terminal access or that the tools are not declared in your toolset — that is false: the tools under 'Available tools' are REAL and callable right now, even if their names differ from your usual built-in tools; emit a <tool_call> block to use them instead of describing or refusing"
+#define EMPTY_WHY "your previous response was empty: no answer text and no tool call. You MUST emit <final_answer> with the actual answer, or <tool_call> blocks to use tools — never end a turn with only thinking or nothing at all"
+
+static int str_blank(const char *s) {
+    if (!s) return 1;
+    for (; *s; s++) if (*s > ' ' || (unsigned char)*s >= 0x80) return 0;
+    return 1;
+}
 
 static void handle_messages(Client *c, const char *body, size_t blen) {
     long reqT0 = now_ms();
@@ -3161,7 +3168,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             // non-stream parses at response-build time — detect tool-call
             // failures now so they can be rejected and retried with feedback
             int gemHasNative = r.gemCalls && r.gemCalls->t == J_ARR && r.gemCalls->len;
-            if (!r.toolBad && !r.stream && hasTools &&
+            if (!r.toolBad && !r.stream &&
                 (!r.usedNativeGemini || !gemHasNative)) {
                 const char *seg = r.raw.b ? r.raw.b + rawBefore : "";
                 size_t sl = r.raw.n - rawBefore;
@@ -3199,9 +3206,15 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                     // access instead? reject + retry with feedback
                     if (!ncalls && !r.toolBad) {
                         const char *fa = jstr(jget(parsed, "final_answer"));
-                        if (claims_no_tool_access(fa)) {
+                        if (hasTools && claims_no_tool_access(fa)) {
                             r.toolBad = 1;
                             snprintf(r.toolBadWhy, sizeof r.toolBadWhy, "%s", NOACCESS_WHY);
+                        } else if (str_blank(fa)) {
+                            // thinking-only / literally empty turn — the
+                            // client hard-errors on responses with no text
+                            // or tool_use, so retry for real output
+                            r.toolBad = 1;
+                            snprintf(r.toolBadWhy, sizeof r.toolBadWhy, "%s", EMPTY_WHY);
                         }
                     }
                 }
@@ -3210,15 +3223,21 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             }
             // stream path: same check — the response is complete now, so
             // tolerant-parse the raw upstream text for a no-access claim
-            if (!r.toolBad && r.stream && hasTools && !r.stopTool) {
+            // or an empty (thinking-only / blank) turn
+            if (!r.toolBad && r.stream && !r.stopTool && !gemHasNative) {
                 const char *seg = r.raw.b ? r.raw.b + rawBefore : "";
                 JVal *sp = tp_parse_tolerant(seg);
                 const JVal *sc = jget(sp, "tool_calls");
                 int sn = (sc && sc->t == J_ARR) ? (int)sc->len : 0;
                 const char *fa = jstr(jget(sp, "final_answer"));
-                if (!sn && claims_no_tool_access(fa)) {
-                    r.toolBad = 1;
-                    snprintf(r.toolBadWhy, sizeof r.toolBadWhy, "%s", NOACCESS_WHY);
+                if (!sn) {
+                    if (hasTools && claims_no_tool_access(fa)) {
+                        r.toolBad = 1;
+                        snprintf(r.toolBadWhy, sizeof r.toolBadWhy, "%s", NOACCESS_WHY);
+                    } else if (str_blank(fa)) {
+                        r.toolBad = 1;
+                        snprintf(r.toolBadWhy, sizeof r.toolBadWhy, "%s", EMPTY_WHY);
+                    }
                 }
                 jfree(sp);
             }
