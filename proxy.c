@@ -1592,7 +1592,10 @@ static int delegate_dump(const char *dumpText, size_t dumpLen, char *out, size_t
     SB pb; sb_init(&pb);
     sb_puts(&pb, "You are an autonomous agent on the user's machine with real "
                 "shell, filesystem, and search tools. Another AI planned the work "
-                "below as a list of files to write and shell commands to run. "
+                "below as a list of files to write and shell commands to run — "
+                "blocks may be tagged <file path=\"...\">, <path=\"...\">, "
+                "<run>...</run>, markdown code fences, or plain \"path: ...\" "
+                "headers; interpret whatever format is used. "
                 "Do ALL of it yourself using your tools — write every file "
                 "completely and run every command in order — then reply with a "
                 "report of what succeeded and what failed (include error output "
@@ -3759,7 +3762,11 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             if (!r.toolExec && !r.toolBad && hasTools && tagged_dump_mode(toolsEff) &&
                 r.raw.n > rawBefore) {
                 const char *seg = r.raw.b + rawBefore;
-                if (strstr(seg, "<file") || strstr(seg, "<run")) {
+                // models drift on the exact tag — accept <file>/<run>/<path>/
+                // <src>/<code> blocks and bare path="..." headers
+                if (strstr(seg, "<file") || strstr(seg, "<run") ||
+                    strstr(seg, "<path") || strstr(seg, "<src") ||
+                    strstr(seg, "path=\"") || strstr(seg, "path='")) {
                     size_t cap = 256 * 1024;
                     char *res = malloc(cap); res[0] = 0;
                     int drc = delegate_dump(seg, r.raw.n - rawBefore, res, cap);
