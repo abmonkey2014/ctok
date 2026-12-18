@@ -21,6 +21,7 @@
 #include <strings.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <ctype.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <time.h>
@@ -116,6 +117,130 @@ static int is_agent_tool(const char *n) {
 }
 #define AGENT_REFUSAL "can't use sub-agents dumbass"
 
+// ---------- dump-mode display filter ----------
+// In dump mode the model's <file>/<run>/<path>/<src>/<code> blocks are work
+// orders for the delegate agent, not chat content. Hide them (and their
+// tags) from the client so only prose + the agent report show; r->raw keeps
+// the full text for delegate_dump. State persists across stream deltas.
+typedef struct {
+    int hide;          // inside a hidden block
+    int intag;         // inside the opening <...> tag of a hidden block
+    int noted;         // "executing" marker already emitted this attempt
+    char close[12];    // closing tag name being waited for (e.g. "file")
+    SB carry;          // undecided tail bytes (partial tag across deltas)
+} DumpFilt;
+
+static void df_reset(DumpFilt *f) {
+    f->hide = f->intag = f->noted = 0;
+    f->close[0] = 0;
+    sb_free(&f->carry); sb_init(&f->carry);
+}
+static void df_init(DumpFilt *f) { memset(f, 0, sizeof *f); sb_init(&f->carry); }
+static void df_free(DumpFilt *f) { sb_free(&f->carry); }
+
+// b[i] == '<': 1 = dump tag opens here (*nm set), 0 = no match, 2 = undecided
+static int df_match_open(const char *b, size_t m, size_t i, const char **nm) {
+    if (i + 1 >= m) return 2;
+    if (!isalpha((unsigned char)b[i + 1])) return 0;
+    static const char *tags[] = {"file", "run", "path", "src", "code"};
+    const char *tag = NULL;
+    for (size_t t = 0; t < sizeof(tags) / sizeof(tags[0]); t++)
+        if (b[i + 1] == tags[t][0]) { tag = tags[t]; break; }
+    if (!tag) return 0;
+    size_t l = strlen(tag), avail = m - i - 1;
+    if (avail < l)
+        return memcmp(b + i + 1, tag, avail) == 0 ? 2 : 0;
+    if (memcmp(b + i + 1, tag, l) != 0) return 0;
+    if (i + 1 + l >= m) return 2;                    // delimiter may arrive later
+    unsigned char d = (unsigned char)b[i + 1 + l];
+    if (isalnum(d) || d == '_') return 0;             // <filex etc — not ours
+    *nm = tag;
+    return 1;
+}
+
+// feed display text through the filter; visible bytes append to vis
+static void df_feed(DumpFilt *f, const char *txt, size_t n, SB *vis) {
+    if (!txt || !n) return;
+    sb_putn(&f->carry, txt, n);
+    char *b = f->carry.b;
+    size_t m = f->carry.n, i = 0;
+    while (i < m) {
+        if (f->intag) {                              // skipping opening tag
+            char *gt = memchr(b + i, '>', m - i);
+            if (!gt) { i = m; break; }
+            i = (size_t)(gt - b) + 1;
+            f->intag = 0; f->hide = 1;
+            if (!f->noted) {
+                f->noted = 1;
+                sb_puts(vis, "\n*[executing plan on your machine...]*\n");
+            }
+            continue;
+        }
+        if (f->hide) {                               // dropping block content
+            // only an exact "</close>" ends the block — everything else,
+            // including stray "</x>" or "a<b" inside file contents, is dropped
+            if (b[i] == '<' && i + 1 >= m) break;      // lone '<' — keep for next delta
+            if (b[i] == '<' && b[i + 1] == '/') {
+                size_t nl = strlen(f->close), rem = m - i, need = 2 + nl;
+                if (rem < need) {
+                    // partial "</clo..." at buffer end — keep for next delta
+                    int pm = 1;
+                    for (size_t q = 0; q < rem; q++) {
+                        char e = q < 2 ? "</"[q] : f->close[q - 2];
+                        if (b[i + q] != e) { pm = 0; break; }
+                    }
+                    if (pm) break;
+                } else if (!memcmp(b + i + 2, f->close, nl)) {
+                    size_t k = i + need;
+                    while (k < m && (b[k] == ' ' || b[k] == '\t' ||
+                                     b[k] == '\n' || b[k] == '\r')) k++;
+                    if (k == m) break;               // partial — keep from i
+                    if (b[k] == '>') {
+                        f->hide = 0;
+                        i = k + 1;
+                        continue;
+                    }
+                }
+            }
+            i++;
+            continue;
+        }
+        if (b[i] != '<') { sb_ch(vis, b[i]); i++; continue; }
+        const char *nm = NULL;
+        int mr = df_match_open(b, m, i, &nm);
+        if (mr == 2) break;                          // undecided tail — keep
+        if (mr == 1) {
+            snprintf(f->close, sizeof f->close, "%s", nm);
+            char *gt = memchr(b + i, '>', m - i);
+            if (!gt) { f->intag = 1; i = m; break; }
+            if (!f->noted) {
+                f->noted = 1;
+                sb_puts(vis, "\n*[executing plan on your machine...]*\n");
+            }
+            f->hide = 1;
+            i = (size_t)(gt - b) + 1;
+            continue;
+        }
+        sb_ch(vis, b[i]); i++;                        // literal '<'
+    }
+    if (i > 0) {
+        memmove(b, b + i, m - i);
+        f->carry.n = m - i;
+        if (f->carry.b) f->carry.b[f->carry.n] = 0;
+    }
+}
+
+// one-shot scrub for non-stream responses
+static char *dump_scrub_all(const char *in, size_t n) {
+    DumpFilt f; df_init(&f);
+    SB v; sb_init(&v);
+    df_feed(&f, in, n, &v);
+    if (f.carry.b && f.carry.n) sb_putn(&v, f.carry.b, f.carry.n);
+    char *r = sb_steal(&v);
+    df_free(&f);
+    return r;
+}
+
 // ---------- request state ----------
 typedef struct {
     Client *c;
@@ -179,6 +304,8 @@ typedef struct {
     int toolExecN;          // toolkit exec round-trips so far this request
     char toolExecName[96];  // toolkit tool that ran (for the result message)
     SB toolExecRes;         // accumulated toolkit tool results this attempt
+    int dumpMode;           // snake_case toolset — model emits <file>/<run> dump
+    DumpFilt df;            // hides dump blocks from client display
 } Req;
 
 // ---------- upstream SSE event -> display text ----------
@@ -1811,11 +1938,29 @@ static int on_tagged(const TaggedEvent *ev, void *ctx) {
                 return 1;
             }
         rep_ok:
-            if (r->blockKind == 1) emit_delta_text(r, "thinking_delta", "thinking", ev->text);
+            if (r->dumpMode && r->blockKind == 0 && ev->text && *ev->text) {
+                // dump mode: hide <file>/<run>/... blocks — they're agent work
+                // orders, not chat content
+                SB vis; sb_init(&vis);
+                df_feed(&r->df, ev->text, strlen(ev->text), &vis);
+                if (vis.b && vis.n)
+                    emit_delta_text(r, "text_delta", "text", vis.b);
+                sb_free(&vis);
+            } else if (r->blockKind == 1) emit_delta_text(r, "thinking_delta", "thinking", ev->text);
             else emit_delta_text(r, "text_delta", "text", ev->text);
         }
         break;
     case TE_BLOCK_END:
+        if (r->dumpMode) {
+            // flush any undecided tag tail + reset block state for next block
+            SB vis; sb_init(&vis);
+            if (r->df.carry.b && r->df.carry.n && !r->df.hide)
+                sb_putn(&vis, r->df.carry.b, r->df.carry.n);
+            df_reset(&r->df);
+            if (vis.b && vis.n)
+                emit_delta_text(r, "text_delta", "text", vis.b);
+            sb_free(&vis);
+        }
         if (r->suppThink) { r->suppThink = 0; break; }
         if (r->seeThinkBlk) {
             emit_delta_text(r, "text_delta", "text", "\n*end thinking*\n");
@@ -3445,6 +3590,8 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     Req r; memset(&r, 0, sizeof r);
     r.c = c; r.stream = stream; r.hasTools = hasTools; r.model = model; r.req = req;
     r.toolsAll = toolsAll;
+    r.dumpMode = hasTools && tagged_dump_mode(toolsEff);
+    df_init(&r.df);
     r.shim = c->shim;
     r.seeThink = seeThink;
     r.chatKey = ckey;
@@ -3534,6 +3681,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
         if (wantThink) think = 1;
         size_t rawBefore = r.raw.n;
         r.repDrop = 0; r.repN = 0;   // fresh repetition window per attempt
+        if (r.dumpMode) df_reset(&r.df);   // fresh dump-block filter per attempt
         int invalidKey = 0;
         int rc = try_complete(&r, ca, upModel, think, thinkLevel, promptText, opts, err, sizeof err, &invalidKey);
         free(upModel);
@@ -3952,6 +4100,10 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
         if (done) {
             if (rawOut) {
                 char *rc = utf8_clean_str(r.raw.b ? r.raw.b : "", r.raw.n);
+                if (rc && r.dumpMode) {
+                    char *sc = dump_scrub_all(rc, strlen(rc));
+                    free(rc); rc = sc;
+                }
                 SB pre; sb_init(&pre);
                 if (c->unauthed) sb_puts(&pre, AUTH_WARN);
                 if (r.prioNote[0]) { sb_puts(&pre, r.prioNote); sb_puts(&pre, "\n\n"); }
@@ -3975,6 +4127,10 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                 jarr_push(content, b);
             }
             char *rawClean = utf8_clean_str(r.raw.b ? r.raw.b : "", r.raw.n);
+            if (rawClean && r.dumpMode) {
+                char *sc = dump_scrub_all(rawClean, strlen(rawClean));
+                free(rawClean); rawClean = sc;
+            }
             const char *rawText = rawClean;
             char *rawTextBuf = NULL;
             if (r.prioNote[0]) {
@@ -4204,7 +4360,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     }
 
     if (r.tp) tp_free(r.tp);
-    sb_free(&r.raw); sb_free(&r.utf); sb_free(&r.pend); sb_free(&r.gemThink); sb_free(&r.jw); sb_free(&r.deltaOut); sb_free(&r.toolExecRes);
+    sb_free(&r.raw); sb_free(&r.utf); sb_free(&r.pend); sb_free(&r.gemThink); sb_free(&r.jw); sb_free(&r.deltaOut); sb_free(&r.toolExecRes); df_free(&r.df);
     if (r.gemCalls) jfree(r.gemCalls);
     for (int i = 0; i < r.nstops; i++) free(r.stops[i]);
     free(r.stops);
