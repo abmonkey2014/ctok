@@ -586,14 +586,17 @@ static int tool_call_check(Req *r, const char *name, const char *argsJson,
         if (args && args->t == J_OBJ) {
             // report ALL missing params at once — one-at-a-time feedback made
             // models play whack-a-mole (fix CommandLine, drop toolSummary...)
-            // and burn every retry
-            char list[384]; size_t lo = 0; int nmiss = 0;
-            for (size_t i = 0; i < req->len && lo + 48 < sizeof list; i++) {
+            // and burn every retry. Include each param's schema type so the
+            // model can emit a valid call on the first retry.
+            const JVal *props = jget(jget(decl, "input_schema"), "properties");
+            char list[512]; size_t lo = 0; int nmiss = 0;
+            for (size_t i = 0; i < req->len && lo + 64 < sizeof list; i++) {
                 const char *pn = jstr(jarr_at(req, i));
                 if (pn && !jget(args, pn)) {
                     nmiss++;
-                    lo += snprintf(list + lo, sizeof list - lo, "%s\"%s\"",
-                                   lo ? ", " : "", pn);
+                    const char *typ = props ? jstr(jget(jget(props, pn), "type")) : NULL;
+                    lo += snprintf(list + lo, sizeof list - lo, "%s\"%s\"%s",
+                                   lo ? ", " : "", pn, typ ? typ : "");
                 }
             }
             if (nmiss) {
@@ -3387,7 +3390,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
             // attempt and send the reason back to the model, then retry
             // upstream with the feedback appended. Safe mid-stream too —
             // the retry's thinking is suppressed so nothing duplicates.
-            if (r.toolBad && r.toolRetries < 3) {
+            if (r.toolBad && r.toolRetries < 4) {
                 if (now_ms() + 30000 > deadline) deadline = now_ms() + 30000;
                 r.toolRetries++;
                 if (r.stream) stream_close_block(&r);   // close any dangling block
