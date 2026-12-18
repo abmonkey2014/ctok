@@ -419,6 +419,9 @@ char *tagged_build_prompt(const JVal *normMsgs, const JVal *tools, const JVal *t
     }
     char *tci = tool_choice_instruction(toolChoice);
     sb_puts(&parts, tci); free(tci);
+    // recency reminder: the tag rules are dozens of lines above a potentially
+    // huge conversation — restate the one rule that matters most last
+    sb_puts(&parts, "\n\nReminder: your entire reply must be wrapped in <think>, <tool_call>, or <final_answer> tags — plain prose outside the tags is rejected and wasted.\n");
     return sb_steal(&parts);
 }
 
