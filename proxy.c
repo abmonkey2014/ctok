@@ -3453,7 +3453,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                 sb_puts(&fb, "Your previous response was rejected before reaching the user: ");
                 sb_puts(&fb, r.toolBadWhy[0] ? r.toolBadWhy : "malformed tool call");
                 if (strstr(r.toolBadWhy, "no tool/filesystem") || strstr(r.toolBadWhy, "not declared")) {
-                    sb_puts(&fb, ". The tools under 'Available tools' are REAL — you have terminal, filesystem, and network access through them RIGHT NOW. Your own built-in/declared tool list does NOT apply to this session; the names under 'Available tools' are the only ones that exist here, even if they differ from what you normally have. Do not describe what you would do and do not claim you lack access; emit ");
+                    sb_puts(&fb, ". The tools under 'Available tools' are REAL — you have terminal, filesystem, and network access through them RIGHT NOW. Your own built-in/declared tool list does NOT apply to this session; the names under 'Available tools' are the only ones that exist here, even if they differ from what you normally have. Google Drive, Any.do, Canva, Search and other Gemini built-ins are NOT available here — never mention them. Do not describe what you would do and do not claim you lack access; emit ");
                     sb_puts(&fb, callEx);
                     sb_puts(&fb, " to actually do it.");
                 } else if (strstr(r.toolBadWhy, "new_string") || strstr(r.toolBadWhy, "old_string")) {
