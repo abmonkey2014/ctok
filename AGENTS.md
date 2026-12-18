@@ -29,10 +29,17 @@ Accounts are stored encrypted and rotated when one hits its limit.
 
 ```sh
 cd ~/.ctok
-make                              # produces ./ctok
-cp ctok ~/.claude-pool/bin/ctok   # deploy
+make                              # produces ./ctok + src/libctok_*.dylib + libs/libctok_prov_*.dylib
+make calm                         # debug build: compiles out guard protections (-DCTOK_CALM)
+make install                      # deploys to ~/.claude-pool/bin/
 ./ctok refresh                    # reset account state + restart proxy
 ```
+
+## GitHub & Releases
+
+Always keep GitHub (`origin`) updated after making changes:
+- Commit and push changes to GitHub (`git push`).
+- For versioned releases, run `./release.sh vX.Y.Z` to tag, show commits, and push — this triggers the GitHub Actions workflow (`.github/workflows/release.yml`) which verifies zero-warning compilation and builds `.zip` artifacts for Windows (`x64`, `arm64`, `x86`), Linux (`x64`, `arm64`, `x86`), and macOS (`arm64`, `x64`).
 
 Requires curl-impersonate: `brew install curl-impersonate` (headers in
 `/opt/homebrew/include`, lib `-lcurl-impersonate`).
@@ -52,10 +59,12 @@ Requires curl-impersonate: `brew install curl-impersonate` (headers in
 | `ctok remove <idx\|id>` | Remove an account |
 | `ctok refresh` | Reset status/cooldowns/model cache on non-expired accounts, restart proxy |
 | `ctok unlock` / `lock` | Manage cached pool key (`.key`) |
-| `ctok serve [--port N] [--daemon]` | Run proxy (LaunchAgent runs this at login) |
+| `ctok serve [--port N] [--daemon] [--fast]` | Run proxy (LaunchAgent runs this at login); `--fast` sets `CTOK_FAST=1` |
+| `ctok onboard` | Guided setup: fresh-install detect → pool passphrase → service picker (gemini/openai-compat/agy/devin api keys + deprecated session providers) → platform picker runs the matching `setup-*` |
 | `ctok setup` | Install claude wrapper + profile; offers to replace `claude` on PATH |
 | `ctok uninstall` | Restore real `claude` binary, remove wrapper |
 | `ctok status` | Pool + proxy health |
+| `ctok mcp [--port N] [--http] [--toolbridge f]` | MCP server. When `DISPLAY` is set and xdotool+scrot/import exist, also exposes `desktop_*` tools (screenshot→MCP image+PNG path, click/move/type/key/scroll/active_window) for driving a virtual XFCE desktop. Used on the server for Unity/GUI agent work. | MCP server. stdio mode exposes `subagent_inf` — forwards prompts through the proxy's `gemini-web:` route (raw text mode), effectively unlimited requests; tools/call runs on threads so parallel calls work. `--http` serves the same dispatch over a minimal HTTP/1.1 JSON-RPC endpoint (for agy's http-only MCP support; prints `ctok-mcp-http <port>` banner). `--toolbridge <file>` swaps `tools/list` to the client's Anthropic `tools` array (input_schema→inputSchema) and executes `tools/call` locally via `toolbridge.c` (Read/Write/Edit/MultiEdit/Bash/Glob/Grep/LS/WebFetch/TodoWrite). |
 
 ## Architecture
 
@@ -74,9 +83,27 @@ Claude Code ──ANTHROPIC_BASE_URL=127.0.0.1:8317──> ctok proxy
 - **`json.c/h`** — minimal JSON parser/serializer (JVal tree)
 - **`tok.c/h`** — CTK1 container: PBKDF2-SHA256 → AES-256-CBC + HMAC-SHA256
   (encrypt-then-MAC), CommonCrypto. Same format the addon exports.
+- **`guard.c/h`** — process hardening, `guard_init()` at top of `main()`:
+  PT_DENY_ATTACH/prctl dumpable-off, env-var stripping (DYLD_*/LD_*),
+  parent-exe check, P_TRACED/TracerPid watchdog, process scanner that
+  SIGKILLs debugger/injector cmdlines referencing our pid (lldb, frida,
+  dtrace, ghidra, proxies, etc — matched on exe name + pid token, never
+  argv text of the parent), dyld image audit (foreign dylib = instant
+  exit), self-integrity hash. `ctok serve --daemon` re-execs self so the
+  watchdog survives (fork drops threads). `make calm` builds with
+  `-DCTOK_CALM` to compile all of it out.
 - **`pool.c/h`** — pool state (`pool.tok`), passphrase → derived key cache,
   account helpers (`acctj_*`)
-- **`claude.c/h`** — upstream client, one `ClaudeAcct` per account:
+- **`acct.c` + `acct_int.h`** — provider-agnostic `ClaudeAcct` wrapper
+  (account JSON node, mutex, status/cooldown accessors, cookie-jar seeding)
+  used for every account type regardless of translator
+- **`prov.c/h`** — provider dylib loader. Each translator builds its own
+  dylib under `libs/libctok_prov_<name>.<ext>` (`claude`, `gemini`
+  [api+web], `acp` [agy+devin], `oauth`, `chatgpt`, `openai`), dlopen'd at
+  runtime via `dlsym`. Missing dylib never crashes: calls fail with
+  `no translater found can't be used`, routing skips those accounts, and
+  `ctok list` tags them. `CTOK_PROV_DIR` overrides the search dir.
+- **`claude.c/h`** — claude.ai translator (provider dylib):
   curl-impersonate `chrome146` TLS fingerprint, cookie jar per account,
   per-account `anthropic-anonymous-id`/`device-id` (deterministic from email),
   warmup, `/api/account` (org/models/plan), conversation create/delete,
@@ -99,6 +126,17 @@ Claude Code ──ANTHROPIC_BASE_URL=127.0.0.1:8317──> ctok proxy
   (max 2, even mid-stream — the retry's thinking blocks are suppressed
   so already-sent content isn't duplicated); exhausted retries surface
   `[tool call rejected: <why>]` as text.
+  Lenient tool-call format: `<tool_call>` also accepts non-JSON args —
+  `ToolName key=value`, `key: value` lines, or `key value` pairs
+  (quoted values may contain spaces; numbers/bools/objects auto-coerced).
+  A `key=` with empty value captures the rest verbatim (no unescape/coerce)
+  until the next line-start `ident=` marker — how large args like Write
+  `content` / Edit `old_string`+`new_string` survive intact.
+  `parse_tool_lenient`/`kv_walk` is the last resort after the JSON salvage
+  ladder, in both streaming and tolerant paths. Prompts steer single calls
+  to the lenient form and `<tool_calls>` JSON only for parallel calls, and
+  require the model to self-verify name/required-params/schema before
+  emitting.
 - **`gemini.c/h`** — Gemini Developer API (`generativelanguage.googleapis.com`)
   provider, native SSE translation via `GeminiCB`. Dispatches to geminiweb.c
   when the account has cookies instead of an `apiKey`. `gemini_best_model`
@@ -123,7 +161,20 @@ Claude Code ──ANTHROPIC_BASE_URL=127.0.0.1:8317──> ctok proxy
   `gemini-<normalized-display>` + `hash`/`mode` fields; unknown model →
   `gwDefId` fallback.
 - **`acp.c/h`** — agy/devin CLI ACP backends; emits Anthropic events into
-  `ClaudeCB` so proxy.c translation is unchanged
+  `ClaudeCB` so proxy.c translation is unchanged. For agy requests carrying
+  `tools`, acp_complete spawns `ctok mcp --http --toolbridge <tools.json>`
+  (ephemeral port, banner `ctok-mcp-http <port>` on stdout) and attaches it
+  as an `{"type":"http"}` mcpServer in `session/new` — agy only supports
+  http MCP (`mcpCapabilities:{http:true}`; stdio entries handshake but their
+  tools never reach the model). `session/request_permission` is allowed only
+  for tool names in the request's `tools` (bridged MCP calls); agy's own
+  built-in tools stay cancelled. The tagged-DSL path remains the fallback
+  when agy emits tool calls as text instead. Spawned+initialized ACP
+  processes are pooled (`g_warm`, max 8, 5min idle reap) keyed by
+  type|bin|model — each request still gets a fresh `session/new`, and
+  `wait_rpc_id` filters `session/update`/permission traffic by sessionId so
+  stale sessions on a reused process can't leak into a new response.
+  Transport/session failures mark the proc bad so it is killed, not pooled.
 - **`oauth.c/h`** — consumer OAuth tokens → `api.anthropic.com/v1/messages`
   with `anthropic-beta: oauth-2025-04-20`; native Anthropic SSE passes straight
   through `ClaudeCB`. Used as the last-resort provider when every other pool
@@ -133,6 +184,20 @@ Claude Code ──ANTHROPIC_BASE_URL=127.0.0.1:8317──> ctok proxy
   field supported for cookie-less accounts) → `POST /backend-api/conversation`
   SSE → translated to synthetic Anthropic events. One 401 retry with a fresh
   token; conversations deleted async (PATCH `is_visible:false`).
+- **Requested-model routing**: explicit `model` values get a strict pass
+  (`pick_account` → `pool_has_model` → `acct_has_model` → `try_route_entries`
+  `strict=1`) that only considers providers whose cached catalogs list that id
+  (prefix/`-thinking`/date normalized), then the original fallback pass. Pin
+  mode (`CTOK_ONLY_PROVIDER`) keeps its old `auto` behavior.
+- **Speed / prewarm**: `prewarm_thread` refreshes stale catalogs (gemini 10 min,
+  agy/devin/chatgpt 6 h) and probes `gemini_best_probe` off the request path on
+  a JSON snapshot (throttled by `bestTriedAt`, 10 min), so requests don't pay
+  refresh/probe latency. Cooldown holds are capped at 2 s. `CTOK_FAST=1`
+  (or `ctok serve --fast`) skips cooldown holds, prewarms every 30 s, and adds
+  `CURLOPT_LOW_SPEED_LIMIT/TIME` (200 B/s, 30 s) to upstream handles.
+- **Joke responses** (always on, off hot path): `GET /v1/teapot` → 418, unknown
+  routes → longer 404 text, upstream transport failures → longer 500 text. No
+  crashes, floods, or obfuscated payloads.
 - **`order.c/h` + `order.json`** — data-driven model→provider routing.
   `order.json` is embedded into the binary at build time (Makefile generates
   `order_json.c`); edit it + `make` to change routing, no C changes needed.
@@ -142,7 +207,25 @@ Claude Code ──ANTHROPIC_BASE_URL=127.0.0.1:8317──> ctok proxy
   `auto`/`pool` requests. Default chain: claude(sonnet-4-5) → gemini_api
   (2.5-flash) → agy → devin → chatgpt → oauth → gemini_web. Debug with
   `ctok routes [model ...]`. `CTOK_POOL_ALL` env override was removed.
-- **`proxy.c/h`** — HTTP server + `/v1/messages` translation, rotation
+- **Single-provider pinning**: env `CTOK_ONLY_PROVIDER=<id>` +
+  `CTOK_PIN_MODEL=<model>` makes `pick_account` skip order.json entirely —
+  used for the gemini-cli second port (`ctok serve --port 8318` with
+  `gemini_web`/`gemini-auto`).
+- **Gemini API shim** (`/v1beta/models/<m>:generateContent` and
+  `:streamGenerateContent?alt=sse`, plus `GET /v1beta/models`): translates
+  Gemini requests ↔ Anthropic `/v1/messages` over a loopback socket
+  (`LB` client in proxy.c), so Google's gemini-cli can use ctok via
+  `GOOGLE_GEMINI_BASE_URL`. Supports text/thinking/functionCall parts,
+  functionDeclarations→tools, generationConfig passthrough, SSE streaming.
+  Auth headers are ignored. Powers `~/.gemini-cli/gemini-cli` wrapper
+  (see `~/.gemini-cli/AGENTS.md`; work lives on branch `gemini-cli`).
+  bind/listen/accept, one thread per conn, header+body parse
+  (content-length + chunked), `x-ctok-shim`/`x-ctok-priority` headers,
+  docker-net taunt, `Client` IO helpers (`csend`/`http_json`/`sse_*`),
+  and `hs_serve(port, bind, route_fn)` dispatch. proxy.c only supplies
+  the route table (`proxy_route`) — transport changes never force a
+  proxy rebuild.
+- **`proxy.c/h`** — `/v1/messages` translation, rotation
   (round-robin, skips cooldowns/expired), 429 → cooldown from
   `message_limit.resets_at` else 1h, error → 2min backoff (`cdSrc` field:
   `"429"` vs `"error"`), exhaustion message with first-cooldown ETA.
@@ -152,6 +235,10 @@ Claude Code ──ANTHROPIC_BASE_URL=127.0.0.1:8317──> ctok proxy
   `gemini_best_model` first.
 - **`main.c`** — CLI; daemon argv renamed to
   `ctok serve — breaking ToS by getting free claude code`
+
+## API-key transition
+
+Session/cookie providers (claude web, chatgpt, gemini web, aimode, oauth) are deprecated and being phased out in favor of API-key providers (gemini apiKey, openai-compatible). `acct_deprecated()` in main.c marks them; `ctok list` tags `[deprecated]`, `ctok serve` prints the transition notice + count. `pool_create()` makes a fresh pool without a .tok import (used by `ctok onboard`).
 
 ## Key behaviors / gotchas
 
@@ -180,14 +267,21 @@ Claude Code ──ANTHROPIC_BASE_URL=127.0.0.1:8317──> ctok proxy
 
 ## Companion addon
 
-Firefox extension "ctok Account Pool Exporter" v3.2.0 — source
+Firefox extension "ctok Account Pool Exporter" v4.0.0 — source
 `~/.ctok/addon/` (load unpacked via `about:debugging` → This Firefox → Load
 Temporary Add-on → `manifest.json`).
 
-- Popup captures credentials from the current site: claude.ai session cookies
-  (needs `sessionKey`), chatgpt.com cookies + `/api/auth/session` accessToken,
-  gemini.google.com Google cookies → web-session account, aistudio.google.com
-  API keys, plus manual Claude OAuth token entry. v3.2.0.
+- **Auto-capture** (`background.js`): content scripts announce every page load
+  on supported hosts; the background grabs cookies + profile identity and
+  stores accounts named by email/name — no buttons needed. Sites:
+  claude.ai (`/api/account` → email_address), chatgpt.com
+  (`/api/auth/session` → user + accessToken), gemini.google.com (Google
+  cookies + `accounts.google.com/ListAccounts` identity), aistudio.google.com
+  (DOM API-key scan → one account per key), plus all `CTOK_PROVIDERS` hosts
+  (pattern scan → openai accounts). `tabs.onUpdated` re-captures on nav
+  complete; popup "Capture this tab" forces a rescan.
+- Popup is a plain account list + export; manual add remains for OAuth tokens
+  and provider keys that can't be auto-detected.
 - Export writes a CTK1 `.tok` via `ctk1.js` — a WebCrypto port of `tok.c`
   (PBKDF2-SHA256 250k iters → AES-256-CBC + HMAC-SHA256 encrypt-then-MAC).
   Verified roundtrip against the C decryptor.
@@ -200,3 +294,9 @@ Temporary Add-on → `manifest.json`).
 ## Repo
 
 Private: `github.com/abmonkey2014/ctok`
+
+## Commits
+
+- NEVER add attribution trailers to commits: no "Generated with …", no
+  "Co-Authored-By: …", no tool/agent branding of any kind. Plain subject +
+  body only.
