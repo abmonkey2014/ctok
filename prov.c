@@ -58,6 +58,7 @@ static struct {
     int (*refresh)(JVal *, char *, size_t);
     char *(*pick)(const JVal *, const char *, int *);
     int (*complete)(const JVal *, const char *, int, const char *, const JVal *, ClaudeCB *, char *, size_t, long *);
+    int (*delegate)(const JVal *, const char *, int, const char *, ClaudeCB *, char *, size_t, long *);
     char *(*resolve_bin)(const JVal *);
 } S_acp;
 
@@ -109,6 +110,7 @@ static Bind binds_acp[] = {
     {"acp_refresh_models", (void **)&S_acp.refresh},
     {"acp_pick_model", (void **)&S_acp.pick},
     {"acp_complete", (void **)&S_acp.complete},
+    {"acp_delegate", (void **)&S_acp.delegate},
     {"acp_resolve_bin", (void **)&S_acp.resolve_bin},
 };
 static Bind binds_oauth[] = {
@@ -330,6 +332,12 @@ int acp_complete(const JVal *acctJson, const char *model, int think, const char 
     prov_ensure();
     if (!S_acp.complete) { snprintf(err, errlen, "%s", PROV_ERR); return -1; }
     return S_acp.complete(acctJson, model, think, promptText, tools, cb, err, errlen, retryAfterMs);
+}
+int acp_delegate(const JVal *acctJson, const char *model, int think, const char *promptText,
+                 ClaudeCB *cb, char *err, size_t errlen, long *retryAfterMs) {
+    prov_ensure();
+    if (!S_acp.delegate) { snprintf(err, errlen, "%s", PROV_ERR); return -1; }
+    return S_acp.delegate(acctJson, model, think, promptText, cb, err, errlen, retryAfterMs);
 }
 char *acp_resolve_bin(const JVal *acctJson) {
     prov_ensure();

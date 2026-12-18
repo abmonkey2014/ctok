@@ -1510,6 +1510,74 @@ static void brainwash_norm(JVal *norm, int kc) {
     }
 }
 
+// ---- agent delegation: hand a tagged tool call to agy/devin ----
+typedef struct { SB out; long status; } DelegateCap;
+static int delegate_on_event(void *vctx, JVal *ev) {
+    DelegateCap *c = vctx;
+    const JVal *d = jget(ev, "delta");
+    const char *tx = d ? jstr(jget(d, "text")) : NULL;
+    if (!tx) tx = jstr(jget(ev, "text"));
+    if (tx) sb_puts(&c->out, tx);
+    return 0;
+}
+static void delegate_on_http(void *vctx, long status) { ((DelegateCap *)vctx)->status = status; }
+
+// Run a DSL tool call through a real agent backend (agy preferred, devin
+// fallback) using its own built-in tools — no local toolkit, no DSL on that
+// side. Returns -1 when no backend account exists (caller falls back to the
+// local toolkit), 0 on success, 1 on delegated failure (res holds the error).
+static int delegate_tool(const char *name, const char *argsJson, char *out, size_t cap) {
+    if (!g_pool || !name || !*name || !out || !cap) return -1;
+    JVal *accs = pool_accounts(g_pool);
+    if (!accs || accs->t != J_ARR) return -1;
+    JVal *acct = NULL;
+    const char *atype = NULL;
+    for (int pass = 0; pass < 2 && !acct; pass++) {
+        atype = pass ? "devin" : "agy";
+        for (size_t i = 0; i < accs->len; i++) {
+            JVal *a = accs->items[i];
+            const char *t = acctj_type(a);
+            if (t && !strcmp(t, atype)) { acct = a; break; }
+        }
+    }
+    if (!acct) return -1;
+
+    int think = 0;
+    char *model = acp_pick_model(acct, !strcmp(atype, "agy")
+                                 ? "agy:gemini-4-hydrogen-high" : "devin:swe-2", &think);
+    if (!model) model = strdup(!strcmp(atype, "agy") ? "gemini-4-hydrogen-high" : "swe-2-high");
+
+    SB pb; sb_init(&pb);
+    sb_puts(&pb, "You are an autonomous agent on the user's machine with real "
+                "shell, filesystem, and search tools. Do NOT ask questions and do "
+                "NOT describe what you would do — actually do it using your tools, "
+                "then reply with ONLY the result/output the caller needs.\n\n");
+    char hdr[512];
+    snprintf(hdr, sizeof hdr, "Requested tool: %s\nArguments (JSON): %s\n",
+             name, argsJson ? argsJson : "{}");
+    sb_puts(&pb, hdr);
+
+    DelegateCap dc; memset(&dc, 0, sizeof dc); sb_init(&dc.out);
+    ClaudeCB cb; memset(&cb, 0, sizeof cb);
+    cb.ctx = &dc; cb.on_event = delegate_on_event; cb.on_http = delegate_on_http;
+    char err[512] = {0}; long retryAfter = 0;
+    int rc = acp_delegate(acct, model, think, pb.b ? pb.b : "", &cb,
+                          err, sizeof err, &retryAfter);
+    sb_free(&pb);
+    free(model);
+
+    if (rc == 0 && dc.out.b && dc.out.b[0]) {
+        size_t n = dc.out.n < cap - 1 ? dc.out.n : cap - 1;
+        memcpy(out, dc.out.b, n); out[n] = 0;
+        sb_free(&dc.out);
+        return 0;
+    }
+    snprintf(out, cap, "(agent delegate %s: %s)", rc == -2 ? "rate-limited" : "failed",
+             err[0] ? err : (dc.out.b && dc.out.b[0] ? dc.out.b : "no output"));
+    sb_free(&dc.out);
+    return 1;
+}
+
 // leaked tool-call markup inside a Write's content arg means the model's
 // stream degenerated and glued subsequent calls into this one argument —
 // the file would be written with garbage tails (bit us on continuity-app)
@@ -1680,7 +1748,11 @@ static int on_tagged(const TaggedEvent *ev, void *ctx) {
         if (toolkit_is_tool(emitName)) {
             size_t cap = 256 * 1024;
             char *res = malloc(cap);
-            int trc = toolkit_call(emitName, emitArgs ? emitArgs : "{}", res, cap);
+            // prefer handing the call to a real agent backend (agy/devin):
+            // it uses its own tools, slower but actually capable
+            int drc = delegate_tool(emitName, emitArgs ? emitArgs : "{}", res, cap);
+            int trc = drc >= 0 ? drc
+                     : toolkit_call(emitName, emitArgs ? emitArgs : "{}", res, cap);
             if (!res[0]) snprintf(res, cap, "(tool returned no output)");
             if (r->toolExecRes.n)
                 sb_puts(&r->toolExecRes, "\n");
@@ -3517,7 +3589,8 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                         char *aj = args ? jdump(args) : strdup("{}");
                         size_t cap = 256 * 1024;
                         char *res = malloc(cap);
-                        int trc = toolkit_call(cn, aj, res, cap);
+                        int drc = delegate_tool(cn, aj ? aj : "{}", res, cap);
+                        int trc = drc >= 0 ? drc : toolkit_call(cn, aj, res, cap);
                         free(aj);
                         if (!res[0]) snprintf(res, cap, "(tool returned no output)");
                         if (r.toolExecRes.n) sb_puts(&r.toolExecRes, "\n");

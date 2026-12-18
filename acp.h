@@ -19,6 +19,12 @@ char *acp_pick_model(const JVal *acctJson, const char *clientModel, int *thinkOu
 int acp_complete(const JVal *acctJson, const char *model, int think, const char *promptText,
                  const JVal *tools, ClaudeCB *cb, char *err, size_t errlen, long *retryAfterMs);
 
+// Delegate mode: no bridged tools — the agent's own built-in tools are
+// auto-allowed and the session cwd is $HOME. Used to hand DSL tool calls to a
+// real agent backend.
+int acp_delegate(const JVal *acctJson, const char *model, int think, const char *promptText,
+                 ClaudeCB *cb, char *err, size_t errlen, long *retryAfterMs);
+
 // Resolve binary path for "agy" or "devin" (checks acctJson["bin"], PATH, and known locations).
 char *acp_resolve_bin(const JVal *acctJson);
 
