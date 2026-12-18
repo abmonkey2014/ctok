@@ -1534,7 +1534,7 @@ static int delegate_agent(const char *promptText, char *out, size_t cap) {
     JVal *acct = NULL;
     const char *atype = NULL;
     for (int pass = 0; pass < 2 && !acct; pass++) {
-        atype = pass ? "devin" : "agy";
+        atype = pass ? "agy" : "devin";
         for (size_t i = 0; i < accs->len; i++) {
             JVal *a = accs->items[i];
             const char *t = acctj_type(a);
