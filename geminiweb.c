@@ -1114,7 +1114,9 @@ static int geminiweb_complete_locked(JVal *acctJson, const char *modelId, int wa
     gw_share_setopt(h);
     curl_easy_setopt(h, CURLOPT_URL, url);
     curl_easy_setopt(h, CURLOPT_POST, 1L);
-    curl_easy_setopt(h, CURLOPT_TIMEOUT, 300L);
+    // thinking-tier models (neon/carbon) can think for >5min on large prompts
+    // while only SSE pings flow — 300s was killing every attempt mid-think
+    curl_easy_setopt(h, CURLOPT_TIMEOUT, 900L);
     curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 30L);
     if (getenv("CTOK_FAST")) {
         curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 200L);
