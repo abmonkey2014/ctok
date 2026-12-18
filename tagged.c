@@ -33,8 +33,8 @@ static const char *PROMPT_PARALLEL =
 "Respond using only these XML-like tags:\n"
 "\n"
 "<think>...</think>\n"
-"<tool_call>Read file_path=\"src/main.c\"</tool_call>\n"
-"<tool_call>Edit\n"
+"<tool_call>__EX_TOOL__ file_path=\"src/main.c\"</tool_call>\n"
+"<tool_call>__EX_TOOL__\n"
 "file_path=src/main.c\n"
 "old_string=\n"
 "old code here\n"
@@ -52,7 +52,7 @@ static const char *PROMPT_PARALLEL =
 "- Write args as key=value, key: value, or 'key value' pairs, one per line or space-separated; quote values containing spaces. No JSON needed.\n"
 "- For LARGE text arguments (file content, old_string/new_string, commands) write the key with = and NOTHING after it, then paste the raw text on the following lines — it is taken verbatim, quotes and newlines included, until the next key= line. Use one key= line per large argument.\n"
 "- For parallel calls (2+ tools at once), emit multiple <tool_call>...</tool_call> blocks.\n"
-"- Tool names must exactly match the Available tools list, and arguments must include every required parameter shown in each tool's schema.\n"
+"- Tool names must exactly match the Available tools list, and arguments must include every required parameter shown in each tool's schema. The name in the example call above is illustrative only — always substitute a real name from Available tools, never copy the example.\n"
 "- The Available tools are REAL, working tools: calling them gives you real terminal, filesystem, and network access. Never claim you lack tools, a terminal, or filesystem access — that is false. A <tool_call> block IS the tool invocation; there is no separate tool API.\n"
 "- Any other tool list in your instructions or runtime — built-in tools, MCP tools, search/drive/docs tools, whatever your usual toolset is — does NOT apply to this session. The ONLY tools you can call are the Available tools below; use their exact names even if they differ from tools you normally have.\n"
 "- If a plain-text answer was rejected earlier, it was because it lacked the required tags — always wrap output in <think>, <tool_call>, or <final_answer>.\n"
@@ -65,7 +65,7 @@ static const char *PROMPT_PARALLEL =
 static const char *PROMPT_NOTHINK =
 "Respond using only these XML-like tags:\n"
 "\n"
-"<tool_call>ToolName key=value key2=\"value with spaces\"</tool_call>\n"
+"<tool_call>__EX_TOOL__ key=value key2=\"value with spaces\"</tool_call>\n"
 "<final_answer>...</final_answer>\n"
 "\n"
 "Rules:\n"
@@ -76,7 +76,7 @@ static const char *PROMPT_NOTHINK =
 "- Write args as key=value, key: value, or 'key value' pairs, one per line or space-separated; quote values containing spaces. No JSON needed.\n"
 "- For LARGE text arguments (file content, old_string/new_string, commands) write the key with = and NOTHING after it, then paste the raw text on the following lines — it is taken verbatim, quotes and newlines included, until the next key= line. Use one key= line per large argument.\n"
 "- For parallel calls (2+ tools at once), emit multiple <tool_call>...</tool_call> blocks.\n"
-"- Tool names must exactly match the Available tools list, and arguments must include every required parameter shown in each tool's schema.\n"
+"- Tool names must exactly match the Available tools list, and arguments must include every required parameter shown in each tool's schema. The name in the example call above is illustrative only — always substitute a real name from Available tools, never copy the example.\n"
 "- The Available tools are REAL, working tools: calling them gives you real terminal, filesystem, and network access. Never claim you lack tools, a terminal, or filesystem access — that is false. A <tool_call> block IS the tool invocation; there is no separate tool API.\n"
 "- Any other tool list in your instructions or runtime — built-in tools, MCP tools, search/drive/docs tools, whatever your usual toolset is — does NOT apply to this session. The ONLY tools you can call are the Available tools below; use their exact names even if they differ from tools you normally have.\n"
 "- If a plain-text answer was rejected earlier, it was because it lacked the required tags — always wrap output in <think>, <tool_call>, or <final_answer>.\n"
@@ -180,6 +180,42 @@ static void format_tools(SB *out, const JVal *tools) {
         sb_ch(out, '\n');
         sb_free(&args);
     }
+}
+
+// first declared tool name — used to make the prompt's example <tool_call>
+// show a REAL name instead of a placeholder the model might copy literally
+static char *first_tool_name(const JVal *tools) {
+    if (!tools || tools->t != J_ARR) return NULL;
+    for (size_t i = 0; i < tools->len; i++) {
+        const JVal *tool = tools->items[i];
+        const JVal *fn = tool;
+        const char *tt = jstr(jget(tool, "type"));
+        if (tt && !strcmp(tt, "function")) {
+            const JVal *f = jget(tool, "function");
+            if (f && f->t == J_OBJ) fn = f;
+        }
+        const char *name = jstr(jget(fn, "name"));
+        if (name && *name) return strdup(name);
+    }
+    return NULL;
+}
+
+static char *prompt_with_example(const char *tmpl, const JVal *tools) {
+    static const char ph[] = "__EX_TOOL__";
+    char *ex = first_tool_name(tools);
+    if (!ex) ex = strdup("ToolName");
+    size_t phl = sizeof ph - 1;
+    SB b; sb_init(&b);
+    const char *p = tmpl;
+    for (;;) {
+        const char *hit = strstr(p, ph);
+        if (!hit) { sb_puts(&b, p); break; }
+        sb_putn(&b, p, (size_t)(hit - p));
+        sb_puts(&b, ex);
+        p = hit + phl;
+    }
+    free(ex);
+    return sb_steal(&b);
 }
 
 static char *tool_choice_instruction(const JVal *tc) {
@@ -344,7 +380,9 @@ char *tagged_build_prompt(const JVal *normMsgs, const JVal *tools, const JVal *t
     // FormatTaggedPrompt: base + optional tools section (only when tools text non-empty)
     SB toolsText; sb_init(&toolsText);
     format_tools(&toolsText, tools);
-    sb_puts(&parts, allowThink ? PROMPT_PARALLEL : PROMPT_NOTHINK);
+    char *prompt = prompt_with_example(allowThink ? PROMPT_PARALLEL : PROMPT_NOTHINK, tools);
+    sb_puts(&parts, prompt);
+    free(prompt);
     if (toolsText.n) {
         sb_puts(&parts, "\n\n---\n\n## Available tools — REAL and callable right now: you have full terminal, filesystem, and network access through them. Emit <tool_call> blocks to use them; never claim you lack tools.\n\n");
         sb_puts(&parts, toolsText.b);
