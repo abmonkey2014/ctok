@@ -958,6 +958,42 @@ static int cmd_setup_agy(int argc, char **argv) {
     const char *home = getenv("HOME");
     if (!home) home = "/tmp";
 
+    // GUI apps (Antigravity.app etc.) don't go through the shell wrapper —
+    // publish the key to the launchd user environment so they inherit it,
+    // and persist it via a LaunchAgent that re-sets it at every login
+    {
+        char sc[600];
+        snprintf(sc, sizeof sc,
+                 "launchctl setenv AGY_LLM_GATEWAY_API_KEY '%s' >/dev/null 2>&1", apikey);
+        system(sc);
+        char ld[1400], pl[1500];
+        snprintf(ld, sizeof ld, "%s/Library/LaunchAgents", home);
+        snprintf(pl, sizeof pl, "%s/com.ctok.env.plist", ld);
+        ensure_dir(ld); mkdir(ld, 0755);
+        FILE *pf = fopen(pl, "w");
+        if (pf) {
+            fprintf(pf,
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                "<plist version=\"1.0\">\n<dict>\n"
+                "    <key>Label</key>\n    <string>com.ctok.env</string>\n"
+                "    <key>ProgramArguments</key>\n    <array>\n"
+                "        <string>/bin/launchctl</string>\n"
+                "        <string>setenv</string>\n"
+                "        <string>AGY_LLM_GATEWAY_API_KEY</string>\n"
+                "        <string>%s</string>\n"
+                "    </array>\n"
+                "    <key>RunAtLoad</key>\n    <true/>\n"
+                "</dict>\n</plist>\n", apikey);
+            fclose(pf);
+            snprintf(sc, sizeof sc,
+                     "launchctl bootstrap gui/%d %s >/dev/null 2>&1 || "
+                     "launchctl kickstart -k gui/%d/com.ctok.env >/dev/null 2>&1",
+                     getuid(), pl, getuid());
+            system(sc);
+        }
+    }
+
     char *agy = which("agy");
     if (agy && is_agy_wrapper(agy)) {
         wrapper_refresh_env(agy, "AGY_LLM_GATEWAY_API_KEY", apikey);
