@@ -784,16 +784,17 @@ static int is_our_wrapper(const char *path) {
     return strstr(head, "ctok claude wrapper") != NULL;
 }
 
-// rewrite the ANTHROPIC_AUTH_TOKEN line in an existing wrapper script
-static void wrapper_refresh_token(const char *path, const char *key) {
-    char tmp[1600];
+// rewrite an `export NAME="..."` line in an existing wrapper script
+static void wrapper_refresh_env(const char *path, const char *envname, const char *val) {
+    char tmp[1600], prefix[128];
     snprintf(tmp, sizeof tmp, "%s.toktmp", path);
+    snprintf(prefix, sizeof prefix, "export %s=", envname);
     FILE *f = fopen(path, "r"), *o = fopen(tmp, "w");
     if (!f || !o) { if (f) fclose(f); if (o) fclose(o); unlink(tmp); return; }
     char line[1024]; int done = 0;
     while (fgets(line, sizeof line, f)) {
-        if (!strncmp(line, "export ANTHROPIC_AUTH_TOKEN=", 28)) {
-            fprintf(o, "export ANTHROPIC_AUTH_TOKEN=\"%s\"\n", key);
+        if (!strncmp(line, prefix, strlen(prefix))) {
+            fprintf(o, "export %s=\"%s\"\n", envname, val);
             done = 1;
         } else fputs(line, o);
     }
@@ -801,6 +802,8 @@ static void wrapper_refresh_token(const char *path, const char *key) {
     chmod(tmp, 0755);
     if (done && rename(tmp, path)) unlink(tmp);
 }
+
+static int cmd_setup_agy(int argc, char **argv);
 
 static int cmd_setup(int argc, char **argv) {
     (void)argc; (void)argv;
@@ -855,7 +858,7 @@ static int cmd_setup(int argc, char **argv) {
     if (real && is_our_wrapper(real)) {
         printf("claude is already the ctok wrapper (%s).\n", real);
         if (*apikey) {
-            wrapper_refresh_token(real, apikey);
+            wrapper_refresh_env(real, "ANTHROPIC_AUTH_TOKEN", apikey);
             printf("API key refreshed in wrapper.\n");
         }
         char *re = resolve_real_claude(real);
@@ -923,6 +926,95 @@ static int cmd_setup(int argc, char **argv) {
     printf("Profile dir: %s\n", ctdir);
     printf("Next: ctok import <addon-export.tok>  then run claude normally.\n");
     free(real);
+    cmd_setup_agy(0, NULL);
+    return 0;
+}
+
+static const char *AGY_WRAPPER_TMPL =
+"#!/bin/sh\n"
+"# ctok agy wrapper — injects the ctok API key for the agy LLM gateway\n"
+"export AGY_LLM_GATEWAY_API_KEY=\"${AGY_LLM_GATEWAY_API_KEY:-%s}\"\n"
+"exec \"%s\" \"$@\"\n";
+
+// true when the file looks like our agy wrapper (carries the gateway key export)
+static int is_agy_wrapper(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line[1024]; int ours = 0;
+    while (fgets(line, sizeof line, f))
+        if (strstr(line, "AGY_LLM_GATEWAY_API_KEY")) { ours = 1; break; }
+    fclose(f);
+    return ours;
+}
+
+// give the agy CLI a working ctok API key: refresh our wrapper's
+// AGY_LLM_GATEWAY_API_KEY, or install a wrapper next to agyreal.
+static int cmd_setup_agy(int argc, char **argv) {
+    (void)argc; (void)argv;
+    ensure_first_key();
+    char apikey[64] = "";
+    api_key_first(apikey, sizeof apikey);
+    if (!*apikey) { fprintf(stderr, "agy setup: no API key available\n"); return 1; }
+    const char *home = getenv("HOME");
+    if (!home) home = "/tmp";
+
+    char *agy = which("agy");
+    if (agy && is_agy_wrapper(agy)) {
+        wrapper_refresh_env(agy, "AGY_LLM_GATEWAY_API_KEY", apikey);
+        printf("agy wrapper API key refreshed (%s).\n", agy);
+        free(agy);
+        return 0;
+    }
+
+    // find the real agy binary for a new wrapper to exec
+    char agyreal[1400] = "";
+    char *r = which("agyreal");
+    if (r) { snprintf(agyreal, sizeof agyreal, "%s", r); free(r); }
+    else {
+        snprintf(agyreal, sizeof agyreal, "%s/.local/bin/agyreal", home);
+        if (access(agyreal, X_OK)) agyreal[0] = 0;
+    }
+    if (!agyreal[0]) {
+        fprintf(stderr, "agy setup: agyreal not found — install agy first\n");
+        free(agy);
+        return 1;
+    }
+    if (agy) {
+        // foreign agy on PATH — don't clobber it; drop our wrapper in ~/.local/bin
+        char wp[1400];
+        snprintf(wp, sizeof wp, "%s/.local/bin/agy", home);
+        if (is_agy_wrapper(wp)) {
+            wrapper_refresh_env(wp, "AGY_LLM_GATEWAY_API_KEY", apikey);
+            printf("agy wrapper API key refreshed (%s).\n", wp);
+        } else {
+            char w[2048];
+            snprintf(w, sizeof w, AGY_WRAPPER_TMPL, apikey, agyreal);
+            char dir[1400]; snprintf(dir, sizeof dir, "%s/.local/bin", home);
+            ensure_dir(dir); mkdir(dir, 0755);
+            if (write_file(wp, w, 0755)) {
+                fprintf(stderr, "agy setup: could not write %s\n", wp);
+            } else {
+                printf("agy wrapper installed: %s -> %s\n", wp, agyreal);
+                printf("note: %s is first on PATH — move it ahead or invoke %s directly\n", agy, wp);
+            }
+        }
+        free(agy);
+        return 0;
+    }
+
+    // no agy on PATH at all — install wrapper in ~/.local/bin
+    char dir[1400], wp[1400];
+    snprintf(dir, sizeof dir, "%s/.local/bin", home);
+    snprintf(wp, sizeof wp, "%s/agy", dir);
+    ensure_dir(dir); mkdir(dir, 0755);
+    char w[2048];
+    snprintf(w, sizeof w, AGY_WRAPPER_TMPL, apikey, agyreal);
+    if (write_file(wp, w, 0755)) {
+        fprintf(stderr, "agy setup: could not write %s\n", wp);
+        return 1;
+    }
+    printf("agy wrapper installed: %s -> %s\n", wp, agyreal);
+    printf("add %s to your PATH to use it\n", dir);
     return 0;
 }
 
@@ -1488,7 +1580,7 @@ static int cmd_onboard(int argc, char **argv) {
     if (!svcs) printf("No services selected.\n");
     if (svcs & (1u << 0)) upsert_svc_gemini(pool);
     if (svcs & (1u << 1)) upsert_svc_openai(pool);
-    if (svcs & (1u << 2)) upsert_svc_acp(pool, "agy");
+    if (svcs & (1u << 2)) { upsert_svc_acp(pool, "agy"); cmd_setup_agy(0, NULL); }
     if (svcs & (1u << 3)) upsert_svc_acp(pool, "devin");
     if (svcs & (1u << 4)) upsert_svc_legacy(pool, 4);
     if (svcs & (1u << 5)) upsert_svc_legacy(pool, 5);
@@ -1564,6 +1656,7 @@ int main(int argc, char **argv) {
             "                                     run local proxy\n"
             "    ctok onboard                     guided setup: API keys + platforms\n"
             "    ctok setup                       install claude wrapper + profile\n"
+            "    ctok setup-agy                  install/refresh agy wrapper API key\n"
             "    ctok setup-codex                 configure Codex CLI\n"
             "    ctok setup-aider                 configure Aider\n"
             "    ctok setup-continue              configure Continue\n"
@@ -1605,6 +1698,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "lock")) return cmd_lock(argc - 1, argv + 1);
     if (!strcmp(cmd, "serve")) return cmd_serve(argc, argv);
     if (!strcmp(cmd, "setup")) return cmd_setup(argc - 1, argv + 1);
+    if (!strcmp(cmd, "setup-agy")) return cmd_setup_agy(argc - 1, argv + 1);
     if (!strcmp(cmd, "setup-codex")) return cmd_setup_codex(argc - 1, argv + 1);
     if (!strcmp(cmd, "setup-aider")) return cmd_setup_aider(argc - 1, argv + 1);
     if (!strcmp(cmd, "setup-continue")) return cmd_setup_continue(argc - 1, argv + 1);
