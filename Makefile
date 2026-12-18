@@ -108,7 +108,7 @@ $(LIBS_DIR)/libctok_prov_aimode.$(SHLIB_EXT): $(PROV_OBJS_aimode) $(CORE_LIB) | 
 $(AITOOL_LIB): $(OUT)/aitool.o $(CORE_LIB) | $(LIBS_DIR)
 	$(CC) $(CFLAGS) $(SHLIB_FLAGS) -o $@ $(OUT)/aitool.o -L$(OUT) -lctok_core $(LDFLAGS) $(PROV_RPATH)
 
-ctok: $(MAIN_OBJS) $(LIBS) $(PROV_LIBS)
+ctok: $(MAIN_OBJS) $(LIBS) $(PROV_LIBS) $(AITOOL_LIB)
 	$(CC) $(CFLAGS) -o $@ $(MAIN_OBJS) -L$(OUT) -lctok_core -lctok_tagged -lctok_proxy -lctok_httpserv $(LDFLAGS) $(RPATH_FLAGS)
 
 $(OUT)/%.o: %.c | $(OUT)
