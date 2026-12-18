@@ -13,6 +13,7 @@
 #include <pthread.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 
 // ---------- tiny string buffer ----------
@@ -434,6 +435,8 @@ int hs_serve(int port, const char *bindAddr, CtRoute route,
     for (;;) {
         int c = accept(fd, NULL, NULL);
         if (c < 0) continue;
+        int one = 1;
+        setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
         pthread_t t;
         if (pthread_create(&t, NULL, conn_thread, (void *)(intptr_t)c) == 0) pthread_detach(t);
         else close(c);

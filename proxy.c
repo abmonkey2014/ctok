@@ -159,6 +159,7 @@ typedef struct {
     int repDead;            // repetition kill: error emitted, abort request
     unsigned long long chatKey; // stable per-conversation key for kill counting
     size_t repN;            // bytes in repBuf sliding window
+    size_t repChecked;      // repN watermark — rep_detect runs at most per ~768B
     char repBuf[4100];      // last ~4KB of emitted text for loop detection
     char servedModel[160];  // real upstream model id that served the request
     char provider[40];      // provider id that served the request
@@ -168,6 +169,7 @@ typedef struct {
     char prioNote[300];     // "priority X exhausted — fell back to Y" text
     int shim;               // request came through the gemini loopback shim
     SB jw;                  // scratch for building SSE JSON frames
+    SB deltaOut;            // scratch for UTF-8-cleaned delta text
 } Req;
 
 // ---------- upstream SSE event -> display text ----------
@@ -406,10 +408,11 @@ static void emit_delta_text(Req *r, const char *dtype, const char *field, const 
     if (!r->utf.n) return;
     char *s = r->utf.b;
     size_t n = r->utf.n, i = 0;
-    SB out; sb_init(&out);
+    SB *out = &r->deltaOut;
+    out->n = 0; if (out->b) out->b[0] = 0;
     while (i < n) {
         unsigned char c = (unsigned char)s[i];
-        if (c < 0x80) { sb_ch(&out, (char)c); i++; continue; }
+        if (c < 0x80) { sb_ch(out, (char)c); i++; continue; }
         int need = (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3
                  : c <= 0xF4 && (c & 0xF8) == 0xF0 ? 4 : 0;
         if (!need) { i++; continue; }                    // stray continuation / invalid lead -> drop
@@ -430,16 +433,15 @@ static void emit_delta_text(Req *r, const char *dtype, const char *field, const 
             if (c == 0xF4 && c1 > 0x8F) ok = 0;
         }
         if (!ok) { i++; continue; }
-        sb_putn(&out, s + i, (size_t)need);
+        sb_putn(out, s + i, (size_t)need);
         i += (size_t)need;
     }
     // keep unconsumed tail (incomplete sequence) for next call
     size_t rem = n - i;
     if (rem) memmove(s, s + i, rem);
     r->utf.n = rem; r->utf.b[rem] = 0;
-    if (!out.n) { sb_free(&out); return; }
-    stream_delta_field(r, dtype, field, out.b, out.n);
-    sb_free(&out);
+    if (!out->n) return;
+    stream_delta_field(r, dtype, field, out->b, out->n);
     r->emitted = 1;
 }
 
@@ -1540,7 +1542,11 @@ static int on_tagged(const TaggedEvent *ev, void *ctx) {
             memcpy(r->repBuf + r->repN, ev->text, el);
             r->repN += el;
             r->repBuf[r->repN] = 0;
-            if (rep_detect(r->repBuf, r->repN)) {
+            // rep_detect rebuilds a 4KB prefix-hash + scans ~1300 periods —
+            // run it at most once per ~768B of new text, not per delta
+            if (r->repN - r->repChecked >= 768) {
+                r->repChecked = r->repN;
+                if (!rep_detect(r->repBuf, r->repN)) goto rep_ok;
                 // degenerate echo loop — kill upstream, escalating note
                 r->repDrop = 1; r->repDead = 1;
                 int kc = chat_kill_count(r->chatKey);
@@ -1554,6 +1560,7 @@ static int on_tagged(const TaggedEvent *ev, void *ctx) {
                 }
                 return 1;
             }
+        rep_ok:
             if (r->blockKind == 1) emit_delta_text(r, "thinking_delta", "thinking", ev->text);
             else emit_delta_text(r, "text_delta", "text", ev->text);
         }
@@ -3734,7 +3741,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     }
 
     if (r.tp) tp_free(r.tp);
-    sb_free(&r.raw); sb_free(&r.utf); sb_free(&r.pend); sb_free(&r.gemThink); sb_free(&r.jw);
+    sb_free(&r.raw); sb_free(&r.utf); sb_free(&r.pend); sb_free(&r.gemThink); sb_free(&r.jw); sb_free(&r.deltaOut);
     if (r.gemCalls) jfree(r.gemCalls);
     for (int i = 0; i < r.nstops; i++) free(r.stops[i]);
     free(r.stops);
