@@ -1525,12 +1525,10 @@ static int delegate_on_event(void *vctx, JVal *ev) {
 }
 static void delegate_on_http(void *vctx, long status) { ((DelegateCap *)vctx)->status = status; }
 
-// Run a DSL tool call through a real agent backend (agy preferred, devin
-// fallback) using its own built-in tools — no local toolkit, no DSL on that
-// side. Returns -1 when no backend account exists (caller falls back to the
-// local toolkit), 0 on success, 1 on delegated failure (res holds the error).
-static int delegate_tool(const char *name, const char *argsJson, char *out, size_t cap) {
-    if (!g_pool || !name || !*name || !out || !cap) return -1;
+// send a free-form task prompt to the agy (fallback devin) agent backend and
+// capture its final text. Returns -1 when no backend account exists.
+static int delegate_agent(const char *promptText, char *out, size_t cap) {
+    if (!g_pool || !promptText || !out || !cap) return -1;
     JVal *accs = pool_accounts(g_pool);
     if (!accs || accs->t != J_ARR) return -1;
     JVal *acct = NULL;
@@ -1550,23 +1548,12 @@ static int delegate_tool(const char *name, const char *argsJson, char *out, size
                                  ? "agy:gemini-4-hydrogen-high" : "devin:swe-2", &think);
     if (!model) model = strdup(!strcmp(atype, "agy") ? "gemini-4-hydrogen-high" : "swe-2-high");
 
-    SB pb; sb_init(&pb);
-    sb_puts(&pb, "You are an autonomous agent on the user's machine with real "
-                "shell, filesystem, and search tools. Do NOT ask questions and do "
-                "NOT describe what you would do — actually do it using your tools, "
-                "then reply with ONLY the result/output the caller needs.\n\n");
-    char hdr[512];
-    snprintf(hdr, sizeof hdr, "Requested tool: %s\nArguments (JSON): %s\n",
-             name, argsJson ? argsJson : "{}");
-    sb_puts(&pb, hdr);
-
     DelegateCap dc; memset(&dc, 0, sizeof dc); sb_init(&dc.out);
     ClaudeCB cb; memset(&cb, 0, sizeof cb);
     cb.ctx = &dc; cb.on_event = delegate_on_event; cb.on_http = delegate_on_http;
     char err[512] = {0}; long retryAfter = 0;
-    int rc = acp_delegate(acct, model, think, pb.b ? pb.b : "", &cb,
+    int rc = acp_delegate(acct, model, think, promptText, &cb,
                           err, sizeof err, &retryAfter);
-    sb_free(&pb);
     free(model);
 
     if (rc == 0 && dc.out.b && dc.out.b[0]) {
@@ -1579,6 +1566,44 @@ static int delegate_tool(const char *name, const char *argsJson, char *out, size
              err[0] ? err : (dc.out.b && dc.out.b[0] ? dc.out.b : "no output"));
     sb_free(&dc.out);
     return 1;
+}
+
+static int delegate_tool(const char *name, const char *argsJson, char *out, size_t cap) {
+    if (!name || !*name) return -1;
+    SB pb; sb_init(&pb);
+    sb_puts(&pb, "You are an autonomous agent on the user's machine with real "
+                "shell, filesystem, and search tools. Do NOT ask questions and do "
+                "NOT describe what you would do — actually do it using your tools, "
+                "then reply with ONLY the result/output the caller needs.\n\n");
+    char hdr[512];
+    snprintf(hdr, sizeof hdr, "Requested tool: %s\nArguments (JSON): %s\n",
+             name, argsJson ? argsJson : "{}");
+    sb_puts(&pb, hdr);
+    int rc = delegate_agent(pb.b ? pb.b : "", out, cap);
+    sb_free(&pb);
+    return rc;
+}
+
+// dump mode: the model's whole <file>/<run> project dump becomes ONE agent
+// task — agy writes every file and runs every command with its own tools,
+// then reports back. Result feeds upstream as a tool_result in-turn.
+static int delegate_dump(const char *dumpText, size_t dumpLen, char *out, size_t cap) {
+    if (!dumpText || !dumpLen) return -1;
+    SB pb; sb_init(&pb);
+    sb_puts(&pb, "You are an autonomous agent on the user's machine with real "
+                "shell, filesystem, and search tools. Another AI planned the work "
+                "below as a list of files to write and shell commands to run. "
+                "Do ALL of it yourself using your tools — write every file "
+                "completely and run every command in order — then reply with a "
+                "report of what succeeded and what failed (include error output "
+                "for failures). Do NOT ask questions.\n\n"
+                "Paths are relative to the project directory unless absolute.\n\n"
+                "=== PLANNED WORK ===\n");
+    sb_putn(&pb, dumpText, dumpLen);
+    sb_puts(&pb, "\n=== END PLANNED WORK ===\n");
+    int rc = delegate_agent(pb.b ? pb.b : "", out, cap);
+    sb_free(&pb);
+    return rc;
 }
 
 // ---------- snake_case tool translation -> agy ----------
@@ -3726,6 +3751,26 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                 r.toolBad = 0; r.toolBadWhy[0] = 0;
                 r.suppressThink = 1;   // client already saw attempt-1 thinking
                 continue;
+            }
+            // dump mode: the model answered with <file>/<run> blocks instead
+            // of tool calls — hand the whole dump to the agy agent as one
+            // task; its report becomes the tool result and the upstream loop
+            // continues in the same turn
+            if (!r.toolExec && !r.toolBad && hasTools && tagged_dump_mode(toolsEff) &&
+                r.raw.n > rawBefore) {
+                const char *seg = r.raw.b + rawBefore;
+                if (strstr(seg, "<file") || strstr(seg, "<run")) {
+                    size_t cap = 256 * 1024;
+                    char *res = malloc(cap); res[0] = 0;
+                    int drc = delegate_dump(seg, r.raw.n - rawBefore, res, cap);
+                    if (drc >= 0) {
+                        if (!res[0]) snprintf(res, cap, "(agent returned no output)");
+                        tool_result_append(&r, "agent_task", res, drc);
+                        fprintf(stderr, "[ctok] dump -> agy delegate (%s)\n",
+                                drc ? "error" : "ok");
+                    }
+                    free(res);
+                }
             }
             // non-stream requests never run the tagged parser during the
             // attempt — detect toolkit calls in the accumulated raw output
