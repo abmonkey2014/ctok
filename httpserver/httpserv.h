@@ -11,6 +11,8 @@
 
 typedef struct {
     int fd; int dead; char prio[64]; int shim;
+    char apikey[160];        // presented API key (authorization / x-api-key)
+    int unauthed;            // route marked this request as keyless
     volatile int ping_on;   // SSE keepalive thread active
     pthread_t ping_tid;
 } Client;

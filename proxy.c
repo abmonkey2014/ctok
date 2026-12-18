@@ -2909,6 +2909,68 @@ static int str_blank(const char *s) {
     return 1;
 }
 
+// ---------- API keys ----------
+// Valid keys live one-per-line in ~/.claude-pool/apikeys.txt (0600).
+// Warn mode (default): keyless requests still work but get a scary warning
+// prepended to the response. Require mode (CTOK_REQUIRE_KEY=1): 401.
+static char g_keyblob[16384];
+static int apikey_ok(const char *key) {
+    if (!key || !*key) return 0;
+    const char *home = getenv("HOME");
+    if (!home) return 0;
+    char path[1200];
+    snprintf(path, sizeof path, "%s/.claude-pool/apikeys.txt", home);
+    struct stat st;
+    static struct stat lst; static int primed;
+    if (stat(path, &st)) { primed = 0; g_keyblob[0] = 0; return 0; }
+    if (!primed || st.st_mtime != lst.st_mtime || st.st_size != lst.st_size) {
+        FILE *f = fopen(path, "r");
+        g_keyblob[0] = 0;
+        size_t kn = 0;
+        if (f) {
+            char line[256];
+            while (kn + 2 < sizeof g_keyblob && fgets(line, sizeof line, f)) {
+                char *s = line;
+                while (*s == ' ' || *s == '\t') s++;
+                size_t l = strlen(s);
+                while (l && (s[l-1] == '\n' || s[l-1] == '\r' || s[l-1] == ' ' || s[l-1] == '\t')) s[--l] = 0;
+                if (!*s || *s == '#') continue;
+                if (l + 1 >= sizeof g_keyblob - kn) break;
+                memcpy(g_keyblob + kn, s, l); kn += l; g_keyblob[kn++] = '\n';
+            }
+            fclose(f);
+        }
+        lst = st; primed = 1;
+    }
+    size_t kl = strlen(key);
+    const char *p = g_keyblob;
+    while (*p) {
+        const char *e = strchr(p, '\n');
+        size_t el = e ? (size_t)(e - p) : strlen(p);
+        if (el == kl && !memcmp(p, key, kl)) return 1;
+        if (!e) break;
+        p = e + 1;
+    }
+    return 0;
+}
+
+static int auth_required(void) {
+    const char *e = getenv("CTOK_REQUIRE_KEY");
+    return e && *e && strcmp(e, "0");
+}
+
+#define AUTH_WARN \
+"\n\n============================================================\n" \
+"  !!  WARNING: UNAUTHENTICATED — NO API KEY  !!\n" \
+"============================================================\n" \
+"You are using ctok WITHOUT an API key. Anyone who can reach\n" \
+"this proxy can spend your pooled accounts' quota.\n" \
+"Get a key:   ctok keygen\n" \
+"Then send it as:   Authorization: Bearer <key>\n" \
+"             or:   x-api-key: <key>\n" \
+"API keys will be REQUIRED in a future release.\n" \
+"============================================================\n\n"
+
 static void handle_messages(Client *c, const char *body, size_t blen) {
     long reqT0 = now_ms();
     JVal *req = jparse(body, blen);
@@ -3073,7 +3135,15 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
 
     // message_start is deferred (ensure_msg_start) until the first content
     // event so it can report the real upstream model in servedModel
-    if (stream) sse_headers(c);
+    if (stream) {
+        sse_headers(c);
+        if (c->unauthed) {
+            r.blockKind = 0;
+            stream_open_block(&r, "{\"type\":\"text\",\"text\":\"\"}");
+            emit_delta_text(&r, "text_delta", "text", AUTH_WARN);
+            stream_close_block(&r);
+        }
+    }
 
     // rotation loop: hold the request across cooldowns instead of erroring;
     // only fail if nothing recovers within the deadline. Keep this short —
@@ -3412,16 +3482,28 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
         if (done) {
             if (rawOut) {
                 char *rc = utf8_clean_str(r.raw.b ? r.raw.b : "", r.raw.n);
-                if (r.prioNote[0]) {
-                    char *nb = malloc(strlen(r.prioNote) + (rc ? strlen(rc) : 0) + 4);
-                    sprintf(nb, "%s\n\n%s", r.prioNote, rc ? rc : "");
+                SB pre; sb_init(&pre);
+                if (c->unauthed) sb_puts(&pre, AUTH_WARN);
+                if (r.prioNote[0]) { sb_puts(&pre, r.prioNote); sb_puts(&pre, "\n\n"); }
+                if (pre.n) {
+                    char *nb = malloc(pre.n + (rc ? strlen(rc) : 0) + 1);
+                    memcpy(nb, pre.b, pre.n);
+                    if (rc) strcpy(nb + pre.n, rc);
+                    else nb[pre.n] = 0;
                     free(rc); rc = nb;
                 }
+                sb_free(&pre);
                 http_text(c, 200, rc ? rc : "", rc ? strlen(rc) : 0);
                 free(rc);
             } else {
             // build content blocks
             JVal *content = jarr_new();
+            if (c->unauthed) {
+                JVal *b = jobj_new();
+                jobj_set(b, "type", jstr_new("text"));
+                jobj_set(b, "text", jstr_new(AUTH_WARN));
+                jarr_push(content, b);
+            }
             char *rawClean = utf8_clean_str(r.raw.b ? r.raw.b : "", r.raw.n);
             const char *rawText = rawClean;
             char *rawTextBuf = NULL;
@@ -3826,7 +3908,7 @@ static void lb_close(LB *l) {
 
 // open connection, send request, consume response headers. returns 0 ok.
 static int lb_open(LB *l, const char *method, const char *path,
-                   const char *reqbody, size_t rblen) {
+                   const char *reqbody, size_t rblen, const char *apikey) {
     memset(l, 0, sizeof *l); l->fd = -1;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
@@ -3836,11 +3918,15 @@ static int lb_open(LB *l, const char *method, const char *path,
     sa.sin_port = htons((uint16_t)g_port);
     if (connect(fd, (struct sockaddr *)&sa, sizeof sa)) { close(fd); return -1; }
     l->fd = fd;
-    char hdr[1024];
+    char keyline[256] = "";
+    if (apikey && *apikey)
+        snprintf(keyline, sizeof keyline, "x-api-key: %s\r\n", apikey);
+    char hdr[1400];
     int hl = snprintf(hdr, sizeof hdr,
         "%s %s HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\n"
-        "x-ctok-shim: 1\r\n"
-        "content-length: %zu\r\nconnection: close\r\n\r\n", method, path, rblen);
+        "x-ctok-shim: 1\r\n%s"
+        "content-length: %zu\r\nconnection: close\r\n\r\n",
+        method, path, keyline, rblen);
     if (send(fd, hdr, (size_t)hl, MSG_NOSIGNAL) != hl ||
         (rblen && send(fd, reqbody, rblen, MSG_NOSIGNAL) != (ssize_t)rblen)) {
         lb_close(l); return -1;
@@ -4306,13 +4392,14 @@ static char *gem_json_response(const char *ajson, size_t alen, const char *model
 }
 
 // POST translated request to loopback /v1/messages; returns LB conn or NULL.
-static LB *gem_upstream(const char *gbody, size_t glen, const char *model, int stream) {
+static LB *gem_upstream(const char *gbody, size_t glen, const char *model, int stream,
+                        const char *apikey) {
     JVal *areq = gem_to_anthropic(gbody, glen, model, &stream);
     if (!areq) return NULL;
     char *js = jdump(areq); jfree(areq);
     if (!js) return NULL;
     LB *l = calloc(1, sizeof *l); l->fd = -1;
-    if (lb_open(l, "POST", "/v1/messages", js, strlen(js))) { free(js); lb_close(l); free(l); return NULL; }
+    if (lb_open(l, "POST", "/v1/messages", js, strlen(js), apikey)) { free(js); lb_close(l); free(l); return NULL; }
     free(js);
     if (l->code != 200) { lb_close(l); free(l); return NULL; }
     return l;
@@ -4344,7 +4431,7 @@ static void handle_gemini(Client *c, const char *path, const char *body, size_t 
         return;
     }
 
-    LB *up = gem_upstream(body, blen, model, wantStream);
+    LB *up = gem_upstream(body, blen, model, wantStream, c->apikey);
     if (!up) { json_err(c, 500, JOKE_500); return; }
 
     if (!wantStream) {
@@ -4505,6 +4592,16 @@ static void gemini_models_serve(Client *c) {
 // this is the route table it dispatches to.
 static void proxy_route(Client *c, const char *method, const char *path,
                         const char *body, size_t blen) {
+    // API key gate on inference endpoints. Warn mode (default): keyless
+    // requests pass but get AUTH_WARN prepended to the response. Require
+    // mode (CTOK_REQUIRE_KEY=1): 401 before any upstream work.
+    int inference = !strcmp(method, "POST") &&
+        (!strncmp(path, "/v1/messages", 12) || !strncmp(path, "/v1beta/models/", 14));
+    c->unauthed = !apikey_ok(c->apikey);
+    if (inference && auth_required() && c->unauthed) {
+        http_json(c, 401, "{\"error\":{\"type\":\"authentication_error\",\"message\":\"ctok API key required — run 'ctok keygen' and send it as 'Authorization: Bearer <key>' or 'x-api-key: <key>'\"}}");
+        return;
+    }
     if (!strcmp(method, "GET") && !strncmp(path, "/v1/teapot", 10)) {
         http_json(c, 418, "{\"error\":{\"type\":\"teapot\",\"message\":\"" JOKE_418 "\"}}");
     } else if (!strcmp(method, "GET") && !strncmp(path, "/health", 7)) {

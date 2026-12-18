@@ -154,6 +154,19 @@ static void *conn_thread(void *arg) {
         if (!strncasecmp(p, "content-length:", 15)) contentLength = atol(p + 15);
         if (!strncasecmp(p, "transfer-encoding:", 18) && strstr(p, "chunked")) chunked = 1;
         if (!strncasecmp(p, "x-ctok-shim:", 12)) c.shim = 1;
+        if (!strncasecmp(p, "x-api-key:", 10) || !strncasecmp(p, "authorization:", 14)) {
+            const char *v = strchr(p, ':');
+            v = v ? v + 1 : p + 10;
+            while (*v == ' ' || *v == '\t') v++;
+            // authorization: Bearer <key> — strip the scheme word
+            if (!strncasecmp(p, "authorization:", 14) &&
+                (!strncasecmp(v, "bearer ", 7) || !strncasecmp(v, "bearer\t", 7)))
+                v += 7;
+            while (*v == ' ' || *v == '\t') v++;
+            size_t vl = strcspn(v, "\r\n");
+            if (vl >= sizeof c.apikey) vl = sizeof c.apikey - 1;
+            memcpy(c.apikey, v, vl); c.apikey[vl] = 0;
+        }
         if (!strncasecmp(p, "x-ctok-priority:", 16)) {
             const char *v = p + 17;
             while (*v == ' ' || *v == '\t') v++;

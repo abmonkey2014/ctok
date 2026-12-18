@@ -574,6 +574,81 @@ static int port_healthy(int port) {
     return ok;
 }
 
+// ---------- API keys ----------
+static void keys_path(char *buf, size_t cap) {
+    const char *home = getenv("HOME");
+    snprintf(buf, cap, "%s/.claude-pool/apikeys.txt", home ? home : ".");
+}
+static void gen_key(char *out, size_t cap) {
+    unsigned char b[12];
+    arc4random_buf(b, sizeof b);
+    static const char *hx = "0123456789abcdef";
+    char *p = out;
+    memcpy(p, "ctok-", 5); p += 5;
+    for (int i = 0; i < 12 && (size_t)(p - out) + 3 < cap; i++) {
+        *p++ = hx[b[i] >> 4]; *p++ = hx[b[i] & 15];
+    }
+    *p = 0;
+}
+static int cmd_keygen(int argc, char **argv) {
+    (void)argc; (void)argv;
+    char path[1200]; keys_path(path, sizeof path);
+    char key[32]; gen_key(key, sizeof key);
+    FILE *f = fopen(path, "a");
+    if (!f) { perror(path); return 1; }
+    fprintf(f, "%s\n", key);
+    fclose(f);
+    chmod(path, 0600);
+    printf("%s\n", key);
+    return 0;
+}
+static int cmd_keys(int argc, char **argv) {
+    (void)argc; (void)argv;
+    char path[1200]; keys_path(path, sizeof path);
+    FILE *f = fopen(path, "r");
+    if (!f) { printf("no keys yet — run: ctok keygen\n"); return 0; }
+    char line[256]; int n = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        size_t l = strlen(s);
+        while (l && (s[l-1] == '\n' || s[l-1] == '\r' || s[l-1] == ' ' || s[l-1] == '\t')) s[--l] = 0;
+        if (!*s || *s == '#') continue;
+        n++;
+        // mask: keep prefix + last 4
+        size_t pl = l > 16 ? 12 : (l > 8 ? l / 2 : l);
+        printf("%.*s…%s\n", (int)pl, s, l > 4 ? s + l - 4 : "");
+    }
+    fclose(f);
+    if (!n) printf("no keys yet — run: ctok keygen\n");
+    return 0;
+}
+// create a key on first serve so warn-mode users have something to send
+static void ensure_first_key(void) {
+    char path[1200]; keys_path(path, sizeof path);
+    FILE *f = fopen(path, "r");
+    int any = 0;
+    if (f) {
+        char line[256];
+        while (fgets(line, sizeof line, f)) {
+            char *s = line;
+            while (*s == ' ' || *s == '\t') s++;
+            size_t l = strlen(s);
+            while (l && (s[l-1] == '\n' || s[l-1] == '\r' || s[l-1] == ' ' || s[l-1] == '\t')) s[--l] = 0;
+            if (*s && *s != '#') { any = 1; break; }
+        }
+        fclose(f);
+    }
+    if (any) return;
+    char key[32]; gen_key(key, sizeof key);
+    f = fopen(path, "a");
+    if (!f) return;
+    fprintf(f, "%s\n", key);
+    fclose(f);
+    chmod(path, 0600);
+    fprintf(stderr, "[ctok] generated first API key: %s (ctok keys lists them masked)\n", key);
+}
+
 static int cmd_serve(int argc, char **argv) {
     // NOTE: called with the real argv (argv[1] == "serve") so rename_argv
     // can use the full arg block — the shifted argv is too small for the title
@@ -591,6 +666,7 @@ static int cmd_serve(int argc, char **argv) {
         printf("ctok proxy already running on :%d\n", port);
         return 0;
     }
+    ensure_first_key();
     JVal *p = load_pool_or_err();
     if (!p) return 1;
     proxy_set_pool(p);
@@ -1468,6 +1544,8 @@ int main(int argc, char **argv) {
             "    ctok list                        list accounts\n"
             "    ctok remove <idx|id>             remove an account\n"
             "    ctok refresh                     reset account state + restart proxy\n"
+            "    ctok keygen                      generate an API key for clients\n"
+            "    ctok keys                        list API keys (masked)\n"
             "    ctok models <idx|id>             refresh + list models for one account\n"
             "    ctok routes [model...]           show provider order from order.json\n"
             "    ctok unlock|lock                 manage key cache\n"
@@ -1508,6 +1586,8 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "providers")) return cmd_providers(argc - 1, argv + 1);
     if (!strcmp(cmd, "remove") || !strcmp(cmd, "rm")) return cmd_remove(argc - 1, argv + 1);
     if (!strcmp(cmd, "refresh")) return cmd_refresh(argc - 1, argv + 1);
+    if (!strcmp(cmd, "keygen")) return cmd_keygen(argc - 1, argv + 1);
+    if (!strcmp(cmd, "keys")) return cmd_keys(argc - 1, argv + 1);
     if (!strcmp(cmd, "list")) return cmd_list(argc - 1, argv + 1);
     if (!strcmp(cmd, "models")) return cmd_models(argc - 1, argv + 1);
     if (!strcmp(cmd, "routes")) return cmd_routes(argc - 1, argv + 1);
