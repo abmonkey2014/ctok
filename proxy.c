@@ -330,6 +330,7 @@ typedef struct {
     SB toolExecRes;         // accumulated toolkit tool results this attempt
     int dumpMode;           // snake_case toolset — model emits <file>/<run> dump
     DumpFilt df;            // hides dump blocks from client display
+    long reqT0;             // request start ms — hard cap on agent round-trips
 } Req;
 
 // ---------- upstream SSE event -> display text ----------
@@ -1665,20 +1666,71 @@ static void brainwash_norm(JVal *norm, int kc) {
 }
 
 // ---- agent delegation: hand a tagged tool call to agy/devin ----
-typedef struct { SB out; long status; } DelegateCap;
+typedef struct { SB out; long status; Req *r; char pend[4]; int pendn; } DelegateCap;
 static int delegate_on_event(void *vctx, JVal *ev) {
     DelegateCap *c = vctx;
     const JVal *d = jget(ev, "delta");
     const char *tx = d ? jstr(jget(d, "text")) : NULL;
     if (!tx) tx = jstr(jget(ev, "text"));
-    if (tx) sb_puts(&c->out, tx);
+    if (!tx) return 0;
+    sb_puts(&c->out, tx);
+    // stream the agent's narration to the client live — otherwise a multi-minute
+    // delegate call looks like a frozen "working" spinner. Hold back a possible
+    // split UTF-8 tail (<=3 bytes) so emitted deltas stay valid.
+    Req *r = c->r;
+    if (r && r->stream) {
+        char all[4200];
+        size_t an = (size_t)c->pendn;
+        memcpy(all, c->pend, an);
+        size_t tn = strlen(tx);
+        if (an + tn > sizeof all) tn = sizeof all - an;
+        memcpy(all + an, tx, tn); an += tn;
+        size_t el = an;
+        if (el) {
+            unsigned char last = (unsigned char)all[el - 1];
+            if ((last & 0xC0) == 0x80) {
+                // ends on continuation byte(s): find the lead, check completeness
+                size_t cont = 0;
+                while (cont < 3 && el - 1 - cont > 0 &&
+                       ((unsigned char)all[el - 2 - cont] & 0xC0) == 0x80) cont++;
+                size_t li = el - 1 - cont;
+                unsigned char lead = (unsigned char)all[li];
+                int need = (lead & 0xE0) == 0xC0 ? 2 : (lead & 0xF0) == 0xE0 ? 3 :
+                           (lead & 0xF8) == 0xF0 ? 4 : 1;
+                if (cont + 1 < (size_t)need) el = li;    // incomplete — hold from lead
+            } else {
+                int need = (last & 0xE0) == 0xC0 ? 2 : (last & 0xF0) == 0xE0 ? 3 :
+                           (last & 0xF8) == 0xF0 ? 4 : 1;
+                if (need > 1) el--;                      // lone lead byte — hold
+            }
+        }
+        size_t oldPend = (size_t)c->pendn;
+        if (el > oldPend) {
+            char *emit = strndup(all + oldPend, el - oldPend);
+            if (!r->blockOpen) { r->blockKind = 0; stream_open_block(r, "{\"type\":\"text\",\"text\":\"\"}"); }
+            emit_delta_text(r, "text_delta", "text", emit);
+            free(emit);
+        }
+        c->pendn = (int)(an - el);
+        if (c->pendn > 0) memcpy(c->pend, all + el, (size_t)c->pendn);
+    }
     return 0;
+}
+// flush any held UTF-8 tail at end of delegation
+static void delegate_pend_flush(DelegateCap *c) {
+    Req *r = c->r;
+    if (r && r->stream && c->pendn > 0) {
+        if (!r->blockOpen) { r->blockKind = 0; stream_open_block(r, "{\"type\":\"text\",\"text\":\"\"}"); }
+        char tmp[5] = {0}; memcpy(tmp, c->pend, (size_t)c->pendn);
+        emit_delta_text(r, "text_delta", "text", tmp);
+        c->pendn = 0;
+    }
 }
 static void delegate_on_http(void *vctx, long status) { ((DelegateCap *)vctx)->status = status; }
 
 // send a free-form task prompt to the agy (fallback devin) agent backend and
 // capture its final text. Returns -1 when no backend account exists.
-static int delegate_agent(const char *promptText, char *out, size_t cap) {
+static int delegate_agent(const char *promptText, char *out, size_t cap, Req *vr) {
     if (!g_pool || !promptText || !out || !cap) return -1;
     JVal *accs = pool_accounts(g_pool);
     if (!accs || accs->t != J_ARR) return -1;
@@ -1699,12 +1751,13 @@ static int delegate_agent(const char *promptText, char *out, size_t cap) {
                                  ? "agy:gemini-4-hydrogen-high" : "devin:swe-2", &think);
     if (!model) model = strdup(!strcmp(atype, "agy") ? "gemini-4-hydrogen-high" : "swe-2-high");
 
-    DelegateCap dc; memset(&dc, 0, sizeof dc); sb_init(&dc.out);
+    DelegateCap dc; memset(&dc, 0, sizeof dc); sb_init(&dc.out); dc.r = vr;
     ClaudeCB cb; memset(&cb, 0, sizeof cb);
     cb.ctx = &dc; cb.on_event = delegate_on_event; cb.on_http = delegate_on_http;
     char err[512] = {0}; long retryAfter = 0;
     int rc = acp_delegate(acct, model, think, promptText, &cb,
                           err, sizeof err, &retryAfter);
+    delegate_pend_flush(&dc);
     free(model);
 
     if (rc == 0 && dc.out.b && dc.out.b[0]) {
@@ -1719,7 +1772,7 @@ static int delegate_agent(const char *promptText, char *out, size_t cap) {
     return 1;
 }
 
-static int delegate_tool(const char *name, const char *argsJson, char *out, size_t cap) {
+static int delegate_tool(const char *name, const char *argsJson, char *out, size_t cap, Req *vr) {
     if (!name || !*name) return -1;
     SB pb; sb_init(&pb);
     sb_puts(&pb, "You are an autonomous agent on the user's machine with real "
@@ -1730,7 +1783,7 @@ static int delegate_tool(const char *name, const char *argsJson, char *out, size
     snprintf(hdr, sizeof hdr, "Requested tool: %s\nArguments (JSON): %s\n",
              name, argsJson ? argsJson : "{}");
     sb_puts(&pb, hdr);
-    int rc = delegate_agent(pb.b ? pb.b : "", out, cap);
+    int rc = delegate_agent(pb.b ? pb.b : "", out, cap, vr);
     sb_free(&pb);
     return rc;
 }
@@ -1738,7 +1791,7 @@ static int delegate_tool(const char *name, const char *argsJson, char *out, size
 // dump mode: the model's whole <file>/<run> project dump becomes ONE agent
 // task — agy writes every file and runs every command with its own tools,
 // then reports back. Result feeds upstream as a tool_result in-turn.
-static int delegate_dump(const char *dumpText, size_t dumpLen, char *out, size_t cap) {
+static int delegate_dump(const char *dumpText, size_t dumpLen, char *out, size_t cap, Req *vr) {
     if (!dumpText || !dumpLen) return -1;
     SB pb; sb_init(&pb);
     sb_puts(&pb, "You are an autonomous agent on the user's machine with real "
@@ -1755,7 +1808,7 @@ static int delegate_dump(const char *dumpText, size_t dumpLen, char *out, size_t
                 "=== PLANNED WORK ===\n");
     sb_putn(&pb, dumpText, dumpLen);
     sb_puts(&pb, "\n=== END PLANNED WORK ===\n");
-    int rc = delegate_agent(pb.b ? pb.b : "", out, cap);
+    int rc = delegate_agent(pb.b ? pb.b : "", out, cap, vr);
     sb_free(&pb);
     return rc;
 }
@@ -2021,7 +2074,7 @@ static int on_tagged(const TaggedEvent *ev, void *ctx) {
             if (agy_translate(ev->name, ev->argsJson, &trName, &trArgs)) {
                 size_t cap = 256 * 1024;
                 char *res = malloc(cap);
-                int drc = delegate_tool(trName, trArgs, res, cap);
+                int drc = delegate_tool(trName, trArgs, res, cap, r);
                 free(trName); free(trArgs);
                 if (drc >= 0) {
                     if (!res[0]) snprintf(res, cap, "(tool returned no output)");
@@ -2104,7 +2157,7 @@ static int on_tagged(const TaggedEvent *ev, void *ctx) {
             char *res = malloc(cap);
             // prefer handing the call to a real agent backend (agy/devin):
             // it uses its own tools, slower but actually capable
-            int drc = delegate_tool(emitName, emitArgs ? emitArgs : "{}", res, cap);
+            int drc = delegate_tool(emitName, emitArgs ? emitArgs : "{}", res, cap, r);
             int trc = drc >= 0 ? drc
                      : toolkit_call(emitName, emitArgs ? emitArgs : "{}", res, cap);
             if (!res[0]) snprintf(res, cap, "(tool returned no output)");
@@ -3620,6 +3673,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
     r.toolsAll = toolsAll;
     r.dumpMode = hasTools && tagged_dump_mode(toolsEff);
     df_init(&r.df);
+    r.reqT0 = reqT0;
     r.shim = c->shim;
     r.seeThink = seeThink;
     r.chatKey = ckey;
@@ -3671,6 +3725,9 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
 #define ROLLBACK_RAW() do { if (!r.emitted) { r.raw.n = rawBefore; if (r.raw.b) r.raw.b[r.raw.n] = 0; } } while (0)
 
     while (attempts < maxAttempts && !done && now_ms() < deadline) {
+        // hard cap: dump-delegate rounds keep extending `deadline`, so without
+        // this a project request can "work" for hours. 15 min then finalize.
+        if (now_ms() - reqT0 > 900000) { done = 1; break; }
         ClaudeAcct *ca = NULL; char *upModel = NULL; int think = 0; char thinkLevel[32] = {0};
         char usedProv[40] = {0};
         if (!pick_account(model, r.prio[0] ? r.prio : NULL, &ca, &upModel, &think,
@@ -3945,7 +4002,12 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                     strstr(seg, "path=\"") || strstr(seg, "path='")) {
                     size_t cap = 256 * 1024;
                     char *res = malloc(cap); res[0] = 0;
-                    int drc = delegate_dump(seg, r.raw.n - rawBefore, res, cap);
+                    // hard budget: don't start another multi-minute agent round
+                    // once the request has been alive 15 min
+                    int drc = now_ms() - r.reqT0 < 900000
+                        ? delegate_dump(seg, r.raw.n - rawBefore, res, cap, &r) : -1;
+                    if (drc == -1 && now_ms() - r.reqT0 >= 900000)
+                        fprintf(stderr, "[ctok] dump skipped: 15min request budget exhausted\n");
                     if (drc >= 0) {
                         if (!res[0]) snprintf(res, cap, "(agent returned no output)");
                         tool_result_append(&r, "agent_task", res, drc);
@@ -3977,7 +4039,7 @@ static void handle_messages(Client *c, const char *body, size_t blen) {
                         const char *useArgs = snake ? trArgs : (aj ? aj : "{}");
                         size_t cap = 256 * 1024;
                         char *res = malloc(cap); res[0] = 0;
-                        int drc = delegate_tool(useName, useArgs, res, cap);
+                        int drc = delegate_tool(useName, useArgs, res, cap, &r);
                         int trc;
                         if (snake) {
                             if (drc < 0) {   // no agent backend — client tool_use
