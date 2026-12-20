@@ -332,3 +332,19 @@ Private: `github.com/abmonkey2014/ctok`
 - NEVER add attribution trailers to commits: no "Generated with …", no
   "Co-Authored-By: …", no tool/agent branding of any kind. Plain subject +
   body only.
+
+## Freebuff shim + LaunchAgents
+
+`freebuff-shim/shim.mjs` (Bun, 127.0.0.1:8319) translates OpenAI chat
+completions → Freebuff's signed agent-run API. Secrets (`config.json`,
+`device-key.json`) stay local; shim sources + `template.json` are committed.
+ctok provider id `freebuff`, default model `freebuff-solar-pro`.
+
+LaunchAgents (all `RunAtLoad`+`KeepAlive` except autoupdate):
+- `com.ctok.fb-shim` — the shim
+- `com.ctok.serve` — `ctok serve --port 8317`
+- `com.ctok.autoupdate` — `auto-update.sh` every 6h: ff-only pull, `make`,
+  `make install`, `ctok refresh`; skips when the tree is dirty
+
+Logs: `freebuff-shim/shim.log`, `~/.claude-pool/serve.log`,
+`autoupdate.log`. Debug: `FB_DEBUG=1` dumps `/tmp/fb-*.txt|json|sse`.
