@@ -103,7 +103,13 @@ $(LIBS_DIR)/libctok_prov_openai.$(SHLIB_EXT): $(PROV_OBJS_openai) $(CORE_LIB) | 
 $(LIBS_DIR)/libctok_prov_aimode.$(SHLIB_EXT): $(PROV_OBJS_aimode) $(CORE_LIB) | $(LIBS_DIR)
 	$(CC) $(CFLAGS) $(SHLIB_FLAGS) -o $@ $(PROV_OBJS_aimode) -L$(OUT) -lctok_core $(LDFLAGS) $(PROV_RPATH)
 
-ctok: $(MAIN_OBJS) $(LIBS) $(PROV_LIBS)
+ifeq ($(UNAME),Linux)
+RUNTIME_LIBS = runtime-libs
+runtime-libs:
+	cp -n deps/lib/libcurl-impersonate* $(OUT)/ 2>/dev/null || true
+endif
+
+ctok: $(MAIN_OBJS) $(LIBS) $(PROV_LIBS) $(RUNTIME_LIBS)
 	$(CC) $(CFLAGS) -o $@ $(MAIN_OBJS) -L$(OUT) -lctok_core -lctok_tagged -lctok_proxy -lctok_httpserv $(LDFLAGS) $(RPATH_FLAGS)
 
 $(OUT)/%.o: %.c | $(OUT)
@@ -118,6 +124,9 @@ install: ctok $(PROV_LIBS)
 	rm -f $(HOME)/.claude-pool/bin/ctok $(HOME)/.claude-pool/bin/libctok_*.$(SHLIB_EXT)
 	cp ctok $(LIBS) $(HOME)/.claude-pool/bin/
 	cp $(PROV_LIBS) $(HOME)/.claude-pool/bin/libs/
+ifeq ($(UNAME),Linux)
+	cp deps/lib/libcurl-impersonate* $(HOME)/.claude-pool/bin/
+endif
 
 # calm build: compiles out the guard protections (anti-debug, injector
 # scanner, self-integrity, __RESTRICT); pool key machine-binding stays on.
@@ -125,4 +134,4 @@ install: ctok $(PROV_LIBS)
 calm: CFLAGS += -DCTOK_CALM
 calm: clean ctok
 
-.PHONY: clean install calm
+.PHONY: clean install calm runtime-libs
