@@ -323,9 +323,9 @@ static void append_tool_call_dsl(SB *out, const char *name, const JVal *args) {
     sb_puts(out, "<tool_call>");
     sb_puts(out, name ? name : "");
     if (args && args->t == J_OBJ) {
-        for (size_t i = 0; i < args->len; i++) {
+        for (size_t i = 0; i < args->klen; i++) {
             const char *k = args->keys[i];
-            const JVal *v = args->items[i];
+            const JVal *v = args->vals[i];
             if (!k || !v) continue;
             if (v->t == J_STR) {
                 const char *s = jstr(v) ? jstr(v) : "";
@@ -1344,7 +1344,8 @@ static void finish_tool_json(TaggedParser *p, int single, int (*cb)(const Tagged
     }
     free(trim);
     ensure_started(p, cb, ctx, ab);
-    p->terminalClosed = 1;
+    // NOT terminal: models may emit several <tool_call> blocks in one reply
+    // (parallel calls) — keep parsing until </final_answer> or stream end
     for (size_t i = 0; i < calls->len; i++) {
         JVal *c = calls->items[i];
         TaggedEvent ev = { .type = TE_TOOL_CALL };

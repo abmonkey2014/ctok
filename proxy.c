@@ -2011,6 +2011,7 @@ static JVal *normalize_messages(const JVal *msgs, int flagged) {
                         free(ij); ij = tj;
                     }
                     jobj_set(c, "arguments", jstr_new(ij));
+                    if (getenv("CTOK_DEBUG")) fprintf(stderr, "[norm] tool_use name=%s input_t=%d ij=%.200s\n", cn?cn:"?", inp?inp->t:-1, ij);
                     free(ij);
                     jarr_push(calls, c);
                 } else if (bt && !strcmp(bt, "tool_result")) {
