@@ -2238,6 +2238,13 @@ static int acct_usable_locked(JVal *aj) {
         const JVal *ck = jget(aj, "cookies");
         return ck && ck->t == J_ARR && ck->len > 0;
     }
+    if (!strcmp(tp, "openai")) {
+        const char *ak = jstr(jget(aj, "apiKey"));
+        if (ak && *ak) return 1;
+        const char *pid = jstr(jget(aj, "providerId"));
+        const OpenProvider *op = openai_provider(pid);
+        return op && (!op->authEnv || (getenv(op->authEnv) != NULL));
+    }
     return !strcmp(tp, "agy") || !strcmp(tp, "devin");
 }
 

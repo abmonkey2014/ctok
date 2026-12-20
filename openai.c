@@ -39,6 +39,7 @@ static const OpenProvider kProviders[] = {
     { "pollinations_anon",   "https://text.pollinations.ai/openai",                NULL, NULL, 0, 21 },
     { "ai_horde",            "https://aihorde.net/api/v2/openai",                  "AI_HORDE_KEY", NULL, 0, 90 },
     { "ollama_local",        "http://localhost:11434/v1",                          NULL, NULL, 1, 99 },
+    { "freebuff",            "http://127.0.0.1:8319/v1",                            NULL, "freebuff-ds-flash", 1, 100 },
 };
 
 int openai_provider_count(void) { return (int)(sizeof kProviders / sizeof kProviders[0]); }

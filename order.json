@@ -68,6 +68,24 @@
             ]
         },
         {
+            "match": "prefix:freebuff:",
+            "providers": [
+                {
+                    "id": "freebuff",
+                    "model": ""
+                }
+            ]
+        },
+        {
+            "match": "exact:freebuff",
+            "providers": [
+                {
+                    "id": "freebuff",
+                    "model": ""
+                }
+            ]
+        },
+        {
             "match": "prefix:claude:",
             "providers": [
                 {
@@ -518,6 +536,10 @@
                     "model": "gemini-2.5-flash"
                 },
                 {
+                    "id": "freebuff",
+                    "model": ""
+                },
+                {
                     "id": "agy",
                     "model": "gemini-4-hydrogen-high"
                 },
@@ -551,6 +573,10 @@
                     "model": "gemini-2.5-flash"
                 },
                 {
+                    "id": "freebuff",
+                    "model": ""
+                },
+                {
                     "id": "agy",
                     "model": "gemini-4-hydrogen-high"
                 },
@@ -582,6 +608,10 @@
                 {
                     "id": "gemini_api",
                     "model": "gemini-2.5-flash"
+                },
+                {
+                    "id": "freebuff",
+                    "model": ""
                 },
                 {
                     "id": "agy",

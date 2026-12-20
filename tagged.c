@@ -198,7 +198,7 @@ static void format_tools(SB *out, const JVal *tools) {
         int trunc = dlen > 160;
         sb_puts(out, "- ");
         sb_puts(out, name);
-        sb_ch(out, '('); sb_puts(&args, args.b ? args.b : ""); sb_ch(out, ')');
+        sb_ch(out, '('); sb_puts(out, args.b ? args.b : ""); sb_ch(out, ')');
         sb_puts(out, ": ");
         if (desc) sb_putn(out, desc, trunc ? 160 : dlen);
         if (trunc) sb_puts(out, "...");
