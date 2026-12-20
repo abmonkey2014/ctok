@@ -24,6 +24,26 @@ Accounts are stored encrypted and rotated when one hits its limit.
 | LaunchAgent | `~/Library/LaunchAgents/com.ctok.serve.plist` |
 | Proxy logs | `~/.claude-pool/serve.log` |
 | Proxy port | `127.0.0.1:8317` |
+| Freebuff shim | `~/.ctok/freebuff-shim/shim.mjs` (Bun, `127.0.0.1:8319`, gitignored — holds token+device key) |
+
+## Freebuff backend
+
+`freebuff-shim/` is an OpenAI-compatible proxy that drives Freebuff's
+signed chat protocol (`www.codebuff.com/api/v1/*`): Ed25519 device key in
+`device-key.json`, session admission (`cli:<uuid>` instance id, 5-slot cap,
+release via `DELETE /api/v1/freebuff/session`), gzip `chat/completions`
+with `fbm1.*` model handles from `/api/v1/freebuff/models`. It parses ctok's
+tagged DSL prompt back into OpenAI messages (`parseHistory`), sends the
+official 19-tool list upstream, and translates native `tool_calls` back
+into `<tool_call>` DSL — internal Freebuff tools get canned results and the
+loop continues (max 12 steps). Only 8 catalog models admit on the free tier
+(DeepSeek V4.1 Flash/Fast 1M ctx, Solar Pro 4/Mini 4.5 500k, plus stealth
+Glyph Cluster/Nemotron 3.5 Lightning/Beam 1.0/Flint 1.1 at 256k); everything
+else returns `409 model_unavailable`. Anti-abuse: repeated near-identical
+prompts earn `403 prompt_policy_refused` strikes (reset at midnight) — vary
+prompts, don't retry loops. `FB_DEBUG=1` dumps `/tmp/fb-prompt.txt`,
+`/tmp/fb-messages.json`, `/tmp/fb-upstream.sse`. Registered in ctok as
+provider id `freebuff` (openai.c `kProviders`, order.json routes).
 
 ## Build & deploy
 
