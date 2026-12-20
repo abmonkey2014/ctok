@@ -1,5 +1,6 @@
 ctok
 *.o
+*.so
 flashwatch
 .DS_Store
 toolkit/*.dylib
@@ -8,3 +9,6 @@ freebuff-shim/config.json
 freebuff-shim/device-key.json
 freebuff-shim/*.log
 autoupdate.log
+deps/
+deps-*/
+dist/

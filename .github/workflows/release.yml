@@ -58,6 +58,22 @@ jobs:
           - os: windows
             arch: x86
             runner: windows-latest
+          - os: android
+            arch: arm32
+            curl_arch: armv7-linux-android
+            runner: ubuntu-latest
+          - os: android
+            arch: arm64
+            curl_arch: aarch64-linux-android
+            runner: ubuntu-latest
+          - os: android
+            arch: x86
+            curl_arch: x86-linux-android
+            runner: ubuntu-latest
+          - os: android
+            arch: x64
+            curl_arch: x86_64-linux-android
+            runner: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -77,10 +93,16 @@ jobs:
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
           if [[ -n "$PREV_TAG" ]]; then
-            git log "${PREV_TAG}..HEAD" --oneline > CHANGELOG.txt
+            RANGE="${PREV_TAG}..HEAD"
+            echo "Changes in $VER (since $PREV_TAG):" > CHANGELOG.txt
           else
-            git log -n 20 --oneline > CHANGELOG.txt
+            RANGE="HEAD"
+            echo "Changes in $VER:" > CHANGELOG.txt
           fi
+          {
+            echo
+            git log --reverse --format='commit %h%nAuthor: %an%nDate: %ad%n%n    %s%n%b' --date=short "$RANGE"
+          } >> CHANGELOG.txt
           {
             echo "ctok $VER"
             echo "commit: $GITHUB_SHA"
@@ -139,6 +161,37 @@ jobs:
           # bundle the impersonate lib so the zip is self-contained
           cp -L deps/lib/libcurl-impersonate.so.4.8.0 dist/libcurl-impersonate.so.4
 
+      - name: Build (Android)
+        if: matrix.os == 'android'
+        shell: bash
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$ANDROID_NDK_ROOT}}"
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            echo "::error::Android NDK not found on runner (ANDROID_NDK_LATEST_HOME unset)"
+            exit 1
+          fi
+          echo "Using NDK: $NDK"
+          mkdir -p deps/lib deps/include/curl-impersonate
+          curl -sL "https://github.com/lexiforest/curl-impersonate/releases/download/v2.4.2/libcurl-impersonate-v2.4.2.${{ matrix.curl_arch }}.tar.gz" \
+            | tar xz -C deps
+          mv deps/libcurl-impersonate.so deps/lib/
+          cp -r deps/include/curl deps/include/curl-impersonate/curl
+          make clean
+          make TARGET=android ANDROID_ABI=${{ matrix.arch }} ANDROID_NDK_HOME="$NDK"
+          HOST_TAG=$(ls "$NDK/toolchains/llvm/prebuilt" | head -n1)
+          case "${{ matrix.arch }}" in
+            arm32) SYSROOT_TRIPLE=arm-linux-androideabi ;;
+            arm64) SYSROOT_TRIPLE=aarch64-linux-android ;;
+            x86)   SYSROOT_TRIPLE=i686-linux-android ;;
+            x64)   SYSROOT_TRIPLE=x86_64-linux-android ;;
+          esac
+          # Android archive: just the binary and its shared libraries
+          mkdir -p dist/libs
+          cp ctok src/libctok_*.so dist/
+          cp libs/*.so dist/libs/
+          cp deps/lib/libcurl-impersonate.so dist/
+          cp "$NDK/toolchains/llvm/prebuilt/$HOST_TAG/sysroot/usr/lib/$SYSROOT_TRIPLE/libc++_shared.so" dist/
+
       - name: Build (Windows)
         if: matrix.os == 'windows'
         shell: pwsh
@@ -183,9 +236,52 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+      - name: Generate release notes (every commit)
+        shell: bash
+        run: |
+          python3 - <<'PY' > RELEASE_BODY.md
+          import subprocess
+
+          def git(*args):
+              return subprocess.run(["git", *args], capture_output=True, text=True)
+
+          r = git("describe", "--tags", "--abbrev=0", "HEAD^")
+          prev = r.stdout.strip() if r.returncode == 0 else ""
+          rng = f"{prev}..HEAD" if prev else "HEAD"
+          out = git("log", "--reverse", "--format=%h%x1f%s%x1f%an%x1f%b%x1e", rng).stdout
+          commits = [c.strip("\n") for c in out.split("\x1e") if c.strip()]
+
+          lines = ["## What's changed", ""]
+          lines.append(f"Commits since `{prev}`:" if prev else "Commits:")
+          lines.append("")
+          for c in commits:
+              parts = c.split("\x1f")
+              h = parts[0] if len(parts) > 0 else ""
+              s = parts[1] if len(parts) > 1 else ""
+              a = parts[2] if len(parts) > 2 else ""
+              b = parts[3].strip() if len(parts) > 3 else ""
+              if s.startswith("Merge branch"):
+                  b = ""
+              lines.append(f"- **{h}** {s} — *{a}*")
+              for bl in b.splitlines():
+                  lines.append(f"  {bl}".rstrip())
+          lines += [
+              "",
+              "## Platforms",
+              "",
+              "- macOS: arm64, x64",
+              "- Linux: x64, arm64, x86",
+              "- Windows: x64, arm64, x86",
+              "- Android: arm32 (armeabi-v7a), arm64 (arm64-v8a), x86, x64 — binary + `.so` libraries",
+              "",
+          ]
+          print("\n".join(lines))
+          PY
+          cat RELEASE_BODY.md
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
           name: "ctok ${{ github.ref_name }}"
-          generate_release_notes: true
+          body_path: RELEASE_BODY.md
+          generate_release_notes: false
           files: artifacts/*.zip

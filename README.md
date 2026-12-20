@@ -66,8 +66,15 @@ Tagged releases (`v*`) are built automatically via GitHub Actions for:
 - **macOS (Darwin):** `arm64`, `x64`
 - **Linux:** `x64`, `arm64`, `x86`
 - **Windows:** `x64`, `arm64`, `x86`
+- **Android:** `arm32` (armeabi-v7a), `arm64` (arm64-v8a), `x86`, `x64`
 
-Each release archive (`.zip`) includes the compiled binary, shared libraries, `README.md`, and commit changelog.
+Each release archive (`.zip`) includes the compiled binary, shared libraries, `README.md`, and commit changelog. Android archives contain only the `ctok` binary and its `.so` libraries. Release notes list every commit and what changed.
+
+Android cross-build with the NDK (uses curl-impersonate's prebuilt Android library in `deps/`):
+```sh
+make TARGET=android ANDROID_ABI=arm64 ANDROID_NDK_HOME=/path/to/ndk
+```
+`ANDROID_ABI` is one of `arm32`, `arm64`, `x86`, `x64`.
 
 To cut a new release:
 ```sh

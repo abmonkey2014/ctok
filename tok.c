@@ -7,6 +7,8 @@
 #ifdef __APPLE__
 #include <CommonCrypto/CommonCryptor.h>
 #include <CommonCrypto/CommonHMAC.h>
+#elif defined(CTOK_MIN_CRYPTO)
+#include "crypto_min.h"
 #else
 #include <openssl/evp.h>
 #include <openssl/core_names.h>
@@ -44,6 +46,34 @@ static void pbkdf2_sha256(const char *pass, size_t passlen,
         done += n;
         blk++;
     }
+}
+static void hmac_sha256(const unsigned char *key, size_t keylen,
+                        const unsigned char *data, size_t datalen,
+                        unsigned char out[MAC_LEN]) {
+    CCHmac(kCCHmacAlgSHA256, key, keylen, data, datalen, out);
+}
+static int aes_cbc(const unsigned char *key, const unsigned char *iv,
+                   const unsigned char *in, size_t inlen,
+                   unsigned char *out, size_t *outlen, int enc) {
+    CCCryptorStatus st = CCCrypt(enc ? kCCEncrypt : kCCDecrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding,
+                                 key, KEY_LEN, iv, in, inlen, out, inlen + 16, outlen);
+    return st == kCCSuccess ? 0 : -1;
+}
+#elif defined(CTOK_MIN_CRYPTO)
+static void pbkdf2_sha256(const char *pass, size_t passlen,
+                          const unsigned char *salt, size_t saltlen,
+                          unsigned char *out, size_t outlen) {
+    min_pbkdf2_sha256(pass, passlen, salt, saltlen, KDF_ITER, out, outlen);
+}
+static void hmac_sha256(const unsigned char *key, size_t keylen,
+                        const unsigned char *data, size_t datalen,
+                        unsigned char out[MAC_LEN]) {
+    min_hmac_sha256(key, keylen, data, datalen, out);
+}
+static int aes_cbc(const unsigned char *key, const unsigned char *iv,
+                   const unsigned char *in, size_t inlen,
+                   unsigned char *out, size_t *outlen, int enc) {
+    return min_aes256_cbc(key, iv, in, inlen, out, outlen, enc);
 }
 #else
 static void pbkdf2_sha256(const char *pass, size_t passlen,
@@ -145,22 +175,12 @@ static JVal *decrypt_payload(const unsigned char *buf, size_t n,
     }
     (void)salt; (void)saltlen;
     unsigned char calc[MAC_LEN];
-#ifdef __APPLE__
-    CCHmac(kCCHmacAlgSHA256, dk + KEY_LEN, KEY_LEN, buf, n - MAC_LEN, calc);
-#else
     hmac_sha256(dk + KEY_LEN, KEY_LEN, buf, n - MAC_LEN, calc);
-#endif
     if (!ct_memeq(calc, mac, MAC_LEN)) { snprintf(err, errlen, "bad password or corrupted file"); return NULL; }
     unsigned char *pt = malloc(ctlen + 16);
     if (!pt) { snprintf(err, errlen, "out of memory"); return NULL; }
     size_t ptlen = 0;
-#ifdef __APPLE__
-    CCCryptorStatus st = CCCrypt(kCCDecrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding,
-                                 dk, KEY_LEN, iv, ct, ctlen, pt, ctlen + 16, &ptlen);
-    if (st != kCCSuccess) { snprintf(err, errlen, "decrypt failed %d", st); free(pt); return NULL; }
-#else
     if (aes_cbc(dk, iv, ct, ctlen, pt, &ptlen, 0)) { snprintf(err, errlen, "decrypt failed"); free(pt); return NULL; }
-#endif
     pt[ptlen] = 0;
     JVal *v = jparse((char *)pt, ptlen);
     free(pt);
@@ -205,13 +225,7 @@ int tok_write_dk(const char *path, const unsigned char salt[16], const unsigned 
     size_t ctcap = ((ptlen / 16) + 2) * 16;
     unsigned char *ct = malloc(ctcap);
     size_t ctlen = 0;
-#ifdef __APPLE__
-    CCCryptorStatus st = CCCrypt(kCCEncrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding,
-                                 dk, KEY_LEN, iv, (const unsigned char *)json, ptlen, ct, ctcap, &ctlen);
-    if (st != kCCSuccess) { snprintf(err, errlen, "aes encrypt failed %d", st); free(json); free(ct); return -1; }
-#else
     if (aes_cbc(dk, iv, (const unsigned char *)json, ptlen, ct, &ctlen, 1)) { snprintf(err, errlen, "aes encrypt failed"); free(json); free(ct); return -1; }
-#endif
 
     size_t total = 8 + 4 + 16 + 4 + 16 + 4 + ctlen + MAC_LEN;
     unsigned char *buf = calloc(1, total);
@@ -222,11 +236,7 @@ int tok_write_dk(const char *path, const unsigned char salt[16], const unsigned 
     wr32(p, 16); p += 4; memcpy(p, iv, 16); p += 16;
     wr32(p, (uint32_t)ctlen); p += 4;
     memcpy(p, ct, ctlen); p += ctlen;
-#ifdef __APPLE__
-    CCHmac(kCCHmacAlgSHA256, dk + KEY_LEN, KEY_LEN, buf, (size_t)(p - buf), p);
-#else
     hmac_sha256(dk + KEY_LEN, KEY_LEN, buf, (size_t)(p - buf), p);
-#endif
 
     char *dir = strdup(path);
     char *slash = strrchr(dir, '/');

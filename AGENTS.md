@@ -59,7 +59,7 @@ make install                      # deploys to ~/.claude-pool/bin/
 
 Always keep GitHub (`origin`) updated after making changes:
 - Commit and push changes to GitHub (`git push`).
-- For versioned releases, run `./release.sh vX.Y.Z` to tag, show commits, and push — this triggers the GitHub Actions workflow (`.github/workflows/release.yml`) which verifies zero-warning compilation and builds `.zip` artifacts for Windows (`x64`, `arm64`, `x86`), Linux (`x64`, `arm64`, `x86`), and macOS (`arm64`, `x64`).
+- For versioned releases, run `./release.sh vX.Y.Z` to tag, show commits, and push — this triggers the GitHub Actions workflow (`.github/workflows/release.yml`) which verifies zero-warning compilation and builds `.zip` artifacts for Windows (`x64`, `arm64`, `x86`), Linux (`x64`, `arm64`, `x86`), macOS (`arm64`, `x64`), and Android (`arm32`/armeabi-v7a, `arm64`, `x86`, `x64`). Android archives hold only the `ctok` binary and its `.so` libs (`libcurl-impersonate.so`, `libc++_shared.so`, `libctok_*.so`, `libs/libctok_prov_*.so`); build with `make TARGET=android ANDROID_ABI=<arm32|arm64|x86|x64> ANDROID_NDK_HOME=<ndk>`. Release notes list every commit since the previous tag with its body.
 
 Requires curl-impersonate: `brew install curl-impersonate` (headers in
 `/opt/homebrew/include`, lib `-lcurl-impersonate`).
@@ -102,7 +102,9 @@ Claude Code ──ANTHROPIC_BASE_URL=127.0.0.1:8317──> ctok proxy
 
 - **`json.c/h`** — minimal JSON parser/serializer (JVal tree)
 - **`tok.c/h`** — CTK1 container: PBKDF2-SHA256 → AES-256-CBC + HMAC-SHA256
-  (encrypt-then-MAC), CommonCrypto. Same format the addon exports.
+  (encrypt-then-MAC), CommonCrypto on macOS, OpenSSL elsewhere, or the
+  self-contained `crypto_min.c` when built with `-DCTOK_MIN_CRYPTO` (Android
+  NDK build, embedded ports). Same format the addon exports.
 - **`guard.c/h`** — process hardening, `guard_init()` at top of `main()`:
   PT_DENY_ATTACH/prctl dumpable-off, env-var stripping (DYLD_*/LD_*),
   parent-exe check, P_TRACED/TracerPid watchdog, process scanner that

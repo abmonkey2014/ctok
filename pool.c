@@ -501,12 +501,12 @@ int pool_upsert_openai(JVal *pool, const char *providerId, const char *apiKey,
                        const char *name, char *err, size_t errlen) {
     const OpenProvider *p = openai_provider(providerId);
     if (!p) { snprintf(err, errlen, "unknown provider: %s", providerId ? providerId : ""); return -1; }
-    unsigned long h = 1469598103934665603UL;
+    unsigned long long h = 1469598103934665603ULL;
     for (const unsigned char *s = (const unsigned char *)(apiKey ? apiKey : providerId); *s; s++) {
-        h ^= *s; h *= 1099511628211UL;
+        h ^= *s; h *= 1099511628211ULL;
     }
     char id[80], label[96];
-    snprintf(id, sizeof id, "%s-%08lx", providerId, (unsigned long)(h & 0xffffffffUL));
+    snprintf(id, sizeof id, "%s-%08llx", providerId, (unsigned long long)(h & 0xffffffffULL));
     snprintf(label, sizeof label, "%s:%s", providerId, apiKey && *apiKey ? "key" : "anon");
     JVal *accs = pool_accounts(pool);
     JVal *ex = acct_by_id(pool, id);

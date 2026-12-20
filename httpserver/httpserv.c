@@ -38,7 +38,10 @@ static int dbg(void) {
 // HTTP, so one port serves both. Cert: ~/.claude-pool/tls/{cert,key}.pem —
 // self-signed, auto-generated with openssl on first use.
 // Clients must skip verification (-k / NODE_TLS_REJECT_UNAUTHORIZED=0).
-#if defined(__APPLE__) || defined(__linux__)
+#if (defined(__APPLE__) || defined(__linux__)) && !defined(__ANDROID__)
+#define CTOK_HTTPS 1
+#endif
+#ifdef CTOK_HTTPS
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 
@@ -135,11 +138,9 @@ static int cwrite(Client *c, const char *p, size_t n) {
     }
     return (int)done;
 }
-#else
-static void tls_init(void) {}
 #endif
 
-#if !defined(__APPLE__) && !defined(__linux__)
+#ifndef CTOK_HTTPS
 static ssize_t cread(Client *c, void *buf, size_t n) {
     (void)c;
     return recv(c->fd, buf, n, 0);
@@ -155,7 +156,7 @@ int csend(Client *c, const char *p, size_t n) {
     int bad = 0;
     pthread_mutex_lock(&g_wmu);
     while (n) {
-#if defined(__APPLE__) || defined(__linux__)
+#ifdef CTOK_HTTPS
         int w = cwrite(c, p, n);
 #else
         ssize_t w = send(c->fd, p, n, MSG_NOSIGNAL);
@@ -247,7 +248,7 @@ static CtRoute g_route;
 static void *conn_thread(void *arg) {
     int fd = (int)(intptr_t)arg;
     Client c = { .fd = fd };
-#if defined(__APPLE__) || defined(__linux__)
+#ifdef CTOK_HTTPS
     // TLS ClientHello starts with 0x16 — anything else is plain HTTP
     if (g_sslctx) {
         unsigned char b = 0;
@@ -264,7 +265,7 @@ static void *conn_thread(void *arg) {
     while (hlen < 65536) {
         ssize_t n = cread(&c, tmp, sizeof tmp);
         if (n <= 0) {
-#if defined(__APPLE__) || defined(__linux__)
+#ifdef CTOK_HTTPS
             tls_drop(&c);
 #endif
             sb_free(&hdr); close(fd); return NULL;
@@ -275,7 +276,7 @@ static void *conn_thread(void *arg) {
     }
     char *hend = strstr(hdr.b ? hdr.b : "", "\r\n\r\n");
     if (!hend) {
-#if defined(__APPLE__) || defined(__linux__)
+#ifdef CTOK_HTTPS
         tls_drop(&c);
 #endif
         sb_free(&hdr); close(fd); return NULL;
@@ -404,7 +405,7 @@ static void *conn_thread(void *arg) {
         c.ping_on = 0;        // never send() on a recycled fd
         pthread_join(c.ping_tid, NULL);
     }
-#if defined(__APPLE__) || defined(__linux__)
+#ifdef CTOK_HTTPS
     tls_drop(&c);
 #endif
     close(fd);
@@ -428,7 +429,7 @@ int hs_serve(int port, const char *bindAddr, CtRoute route,
         snprintf(err, errlen, "bind %s:%d failed: %s", bindAddr, port, strerror(errno));
         close(fd); return -1;
     }
-#if defined(__APPLE__) || defined(__linux__)
+#ifdef CTOK_HTTPS
     tls_init();
 #endif
     fprintf(stderr, "ctok proxy listening on http://%s:%d\n", bindAddr, port);

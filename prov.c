@@ -304,11 +304,11 @@ int gemini_complete(const JVal *acctJson, const char *model, int wantThink, cons
 void gemini_key_meta(const char *apiKey, char *idOut, size_t idCap, char *labelOut, size_t lblCap) {
     prov_ensure();
     if (S_gemini.key_meta) { S_gemini.key_meta(apiKey, idOut, idCap, labelOut, lblCap); return; }
-    unsigned long h = 1469598103934665603UL;
+    unsigned long long h = 1469598103934665603ULL;
     for (const unsigned char *s = (const unsigned char *)(apiKey ? apiKey : ""); *s; s++) {
-        h ^= *s; h *= 1099511628211UL;
+        h ^= *s; h *= 1099511628211ULL;
     }
-    snprintf(idOut, idCap, "gemini-%08lx", h & 0xffffffffUL);
+    snprintf(idOut, idCap, "gemini-%08llx", (unsigned long long)(h & 0xffffffffULL));
     snprintf(labelOut, lblCap, "gemini:unavailable");
 }
 int geminiweb_is_web(const JVal *acctJson) {
