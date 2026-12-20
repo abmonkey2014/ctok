@@ -2,8 +2,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef CTOK_VEX
+#include "vex/vex_platform.h"
+#else
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 #ifdef __APPLE__
 #include <CommonCrypto/CommonCryptor.h>
 #include <CommonCrypto/CommonHMAC.h>
@@ -221,7 +225,11 @@ int tok_write_dk(const char *path, const unsigned char salt[16], const unsigned 
     if (!json) { snprintf(err, errlen, "serialize failed"); return -1; }
     size_t ptlen = strlen(json);
     unsigned char iv[16];
+#ifdef CTOK_VEX
+    ctok_vex_random(iv, sizeof iv);
+#else
     arc4random_buf(iv, sizeof iv);
+#endif
     size_t ctcap = ((ptlen / 16) + 2) * 16;
     unsigned char *ct = malloc(ctcap);
     size_t ctlen = 0;
@@ -238,6 +246,12 @@ int tok_write_dk(const char *path, const unsigned char salt[16], const unsigned 
     memcpy(p, ct, ctlen); p += ctlen;
     hmac_sha256(dk + KEY_LEN, KEY_LEN, buf, (size_t)(p - buf), p);
 
+#ifdef CTOK_VEX
+    int ok = ctok_vex_write_file(path, buf, total) == 0;
+    free(json); free(ct); free(buf);
+    if (!ok) { snprintf(err, errlen, "write failed"); return -1; }
+    return 0;
+#else
     char *dir = strdup(path);
     char *slash = strrchr(dir, '/');
     if (slash) { *slash = 0; ensure_dir(dir); mkdir(dir, 0755); }  // ensure_dir skips last component
@@ -260,9 +274,32 @@ int tok_write_dk(const char *path, const unsigned char salt[16], const unsigned 
     free(json); free(ct); free(buf);
     if (!ok) { snprintf(err, errlen, "write failed"); return -1; }
     return 0;
+#endif
 }
 
 unsigned char *slurp(const char *path, size_t *len) {
+#ifdef CTOK_VEX
+    // chunked read: no fseek/ftell dependency, works on FAT32 SD files
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    size_t cap = 1024, n = 0;
+    unsigned char *b = malloc(cap + 1);
+    if (!b) { fclose(f); return NULL; }
+    for (;;) {
+        if (n == cap) {
+            size_t ncap = cap * 2;
+            unsigned char *nb = realloc(b, ncap + 1);
+            if (!nb) { free(b); fclose(f); return NULL; }
+            b = nb; cap = ncap;
+        }
+        size_t r = fread(b + n, 1, cap - n, f);
+        if (r == 0) break;
+        n += r;
+    }
+    fclose(f);
+    b[n] = 0; *len = n;
+    return b;
+#else
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
     fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
@@ -274,9 +311,14 @@ unsigned char *slurp(const char *path, size_t *len) {
     if (r != (size_t)n) { free(b); return NULL; }
     b[n] = 0; *len = (size_t)n;
     return b;
+#endif
 }
 
 int ensure_dir(const char *path) {
+#ifdef CTOK_VEX
+    (void)path;   // flat SD-card files, no directories to create
+    return 0;
+#else
     char tmp[1200];
     if (strlen(path) >= sizeof tmp) return -1;
     snprintf(tmp, sizeof tmp, "%s", path);
@@ -288,4 +330,5 @@ int ensure_dir(const char *path) {
         }
     }
     return 0;
+#endif
 }

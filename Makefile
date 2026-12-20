@@ -91,7 +91,11 @@ OBJS = $(CORE_OBJS) $(TAGGED_OBJS) $(PROXY_OBJS) $(MAIN_OBJS) \
        $(PROV_OBJS_oauth) $(PROV_OBJS_chatgpt) $(PROV_OBJS_openai) \
        $(PROV_OBJS_aimode)
 
+ifeq ($(TARGET),vex)
+.DEFAULT_GOAL := ctok-vex
+else
 .DEFAULT_GOAL := ctok
+endif
 
 $(OUT) $(LIBS_DIR):
 	mkdir -p $@
@@ -148,6 +152,33 @@ ctok: $(MAIN_OBJS) $(LIBS) $(PROV_LIBS) $(RUNTIME_LIBS)
 $(OUT)/%.o: %.c | $(OUT)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 
+# ---- VEX IQ offline host build (no curl / OpenSSL / dlopen / pthread) ----
+# make TARGET=vex   (alias: make vex-host) -> ./ctok-vex
+VEX_CC ?= cc
+VEX_CFLAGS = -O2 -Wall -Wextra -Werror -std=gnu11 -D_GNU_SOURCE -DCTOK_VEX -DCTOK_MIN_CRYPTO -fPIC -fno-strict-aliasing
+VEX_CPPFLAGS = -I. -Ivex
+VEX_LDFLAGS = -lm
+VEX_ROOT_OBJS = build-vex/json.o build-vex/tok.o build-vex/crypto_min.o build-vex/order.o build-vex/order_json.o build-vex/pool.o
+VEX_VEX_OBJS = build-vex/vex_platform.o build-vex/vex_stubs.o build-vex/vex_main.o
+VEX_OBJS = $(VEX_ROOT_OBJS) $(VEX_VEX_OBJS)
+
+build-vex:
+	mkdir -p $@
+
+$(VEX_ROOT_OBJS): build-vex/%.o: %.c | build-vex
+	$(VEX_CC) $(VEX_CFLAGS) $(VEX_CPPFLAGS) -c $< -o $@
+
+$(VEX_VEX_OBJS): build-vex/%.o: vex/%.c | build-vex
+	$(VEX_CC) $(VEX_CFLAGS) $(VEX_CPPFLAGS) -c $< -o $@
+
+ctok-vex: $(VEX_OBJS)
+	$(VEX_CC) $(VEX_CFLAGS) -o $@ $(VEX_OBJS) $(VEX_LDFLAGS)
+
+vex-host: ctok-vex
+
+clean-vex:
+	rm -rf build-vex ctok-vex
+
 clean:
 	rm -rf $(OUT) $(LIBS_DIR) ctok
 
@@ -169,4 +200,4 @@ endif
 calm: CFLAGS += -DCTOK_CALM
 calm: clean ctok
 
-.PHONY: clean install calm runtime-libs
+.PHONY: clean clean-vex install calm runtime-libs ctok-vex vex-host

@@ -10,30 +10,64 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
+#ifdef CTOK_VEX
+#include "vex/vex_platform.h"
+#ifndef CTOK_VEX_DEVICE
+#include <sys/stat.h>
+#endif
+#else
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <termios.h>
 #include <pthread.h>
-#include <stdint.h>
+#endif
 
+#ifdef CTOK_VEX
+static char g_home[256];
+#else
 static char g_home[1200];
+#endif
 
 static void home_init(void) {
+#ifdef CTOK_VEX
+    snprintf(g_home, sizeof g_home, "%s", ctok_vex_pool_home());
+#ifndef CTOK_VEX_DEVICE
+    if (g_home[0]) {
+        ensure_dir(g_home);
+        mkdir(g_home, 0755);
+    }
+#endif
+#else
     const char *h = getenv("HOME");
     if (!h) h = "/tmp";
     snprintf(g_home, sizeof g_home, "%s/%s", h, POOL_DIR_NAME);
     ensure_dir(g_home);          // parents
     mkdir(g_home, 0755);         // the dir itself
+#endif
 }
 
 const char *pool_home(void) {
+#ifdef CTOK_VEX
+    static int once;
+    if (!once) { home_init(); once = 1; }
+    return g_home;
+#else
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, home_init);
     return g_home;
+#endif
 }
 
 char *pool_file(const char *name) {
+#ifdef CTOK_VEX
+    if (!pool_home()[0]) {
+        char *p = malloc(strlen(name) + 1);
+        if (p) strcpy(p, name);
+        return p;
+    }
+#endif
     char *p = malloc(strlen(pool_home()) + strlen(name) + 2);
     sprintf(p, "%s/%s", pool_home(), name);
     return p;
@@ -65,7 +99,11 @@ static int b64dec(const char *in, unsigned char *out, size_t outcap) {
 }
 
 // atomic write (temp + rename) with mode bits; avoids torn files on crash
-static int write_atomic(const char *path, const void *data, size_t len, mode_t mode) {
+static int write_atomic(const char *path, const void *data, size_t len, int mode) {
+#ifdef CTOK_VEX
+    (void)mode;
+    return ctok_vex_write_file(path, data, len);
+#else
     size_t plen = strlen(path);
     char *tmp = malloc(plen + 32);
     if (!tmp) return -1;
@@ -75,12 +113,13 @@ static int write_atomic(const char *path, const void *data, size_t len, mode_t m
     if (f) {
         ok = fwrite(data, 1, len, f) == len;
         if (fclose(f) != 0) ok = 0;
-        if (ok) chmod(tmp, mode);
+        if (ok) chmod(tmp, (mode_t)mode);
         if (ok && rename(tmp, path) != 0) ok = 0;
     }
     if (!ok) unlink(tmp);
     free(tmp);
     return ok ? 0 : -1;
+#endif
 }
 
 int pool_ensure_salt(unsigned char salt[16]) {
@@ -89,13 +128,20 @@ int pool_ensure_salt(unsigned char salt[16]) {
     unsigned char *b = slurp(sp, &n);
     if (b && n >= 16) { memcpy(salt, b, 16); free(b); free(sp); return 0; }
     free(b);
+#ifdef CTOK_VEX
+    ctok_vex_random(salt, 16);
+#else
     arc4random_buf(salt, 16);
+#endif
     write_atomic(sp, salt, 16, 0600);
     free(sp);
     return 0;
 }
 
 char *prompt_pass(const char *prompt) {
+#ifdef CTOK_VEX
+    return ctok_vex_prompt_pass(prompt);
+#else
     fprintf(stderr, "%s", prompt);
     fflush(stderr);
     struct termios old, nw;
@@ -108,6 +154,7 @@ char *prompt_pass(const char *prompt) {
     buf[strcspn(buf, "\r\n")] = 0;
     if (!buf[0]) return NULL;
     return strdup(buf);
+#endif
 }
 
 void pool_derive(const char *pass, const unsigned char *salt, unsigned char dk[64]) {
@@ -139,7 +186,13 @@ void pool_derive_bound(const char *pass, const unsigned char *salt, unsigned cha
 }
 
 // ---------- canonical pool payload ----------
-static long now_ms(void) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); return ts.tv_sec * 1000L + ts.tv_nsec / 1000000; }
+static long now_ms(void) {
+#ifdef CTOK_VEX
+    return ctok_vex_now_ms();
+#else
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); return ts.tv_sec * 1000L + ts.tv_nsec / 1000000;
+#endif
+}
 
 JVal *pool_accounts(JVal *pool) {
     JVal *a = jget_mut(pool, "accounts");
@@ -198,6 +251,17 @@ int pool_import(const char *tokpath, const char *pass, char *err, size_t errlen)
         if (!pool) snprintf(err, errlen, "%s", err2);
     }
     if (!pool) {
+#ifdef CTOK_VEX
+        if (ctok_vex_file_exists(pp)) {
+            char *bak = malloc(strlen(pp) + 64);
+            sprintf(bak, "%s.corrupt-%ld", pp, ctok_vex_now_ms());
+            if (ctok_vex_rename(pp, bak) == 0)
+                fprintf(stderr, "warning: existing pool.tok unreadable (%s); backed up to %s\n", err, bak);
+            else
+                fprintf(stderr, "warning: existing pool.tok unreadable (%s); backup failed\n", err);
+            free(bak);
+        }
+#else
         struct stat st;
         if (stat(pp, &st) == 0) {
             // existing pool.tok exists but won't decrypt — back it up
@@ -210,13 +274,20 @@ int pool_import(const char *tokpath, const char *pass, char *err, size_t errlen)
                 fprintf(stderr, "warning: existing pool.tok unreadable (%s); backup failed\n", err);
             free(bak);
         }
+#endif
         pool = jobj_new();
     }
     if (pool->t != J_OBJ) {
         // decrypts but isn't a pool object — back up and start fresh
         char *bak = malloc(strlen(pp) + 64);
+#ifdef CTOK_VEX
+        sprintf(bak, "%s.corrupt-%ld", pp, ctok_vex_now_ms());
+        int moved = ctok_vex_rename(pp, bak) == 0;
+#else
         sprintf(bak, "%s.corrupt-%ld", pp, (long)time(NULL));
-        if (rename(pp, bak) == 0)
+        int moved = rename(pp, bak) == 0;
+#endif
+        if (moved)
             fprintf(stderr, "warning: existing pool.tok has unexpected payload; backed up to %s\n", bak);
         else
             fprintf(stderr, "warning: existing pool.tok has unexpected payload; backup failed\n");
@@ -428,7 +499,11 @@ int pool_unlock(const char *pass, char *err, size_t errlen) {
 
 void pool_lock(void) {
     char *kp = pool_file(POOL_KEY);
+#ifdef CTOK_VEX
+    ctok_vex_remove(kp);
+#else
     unlink(kp);
+#endif
     free(kp);
 }
 
@@ -437,7 +512,11 @@ void pool_lock(void) {
 int pool_create(const char *pass, char *err, size_t errlen) {
     if (!pass || !*pass) { snprintf(err, errlen, "empty passphrase"); return -1; }
     char *pp = pool_file(POOL_TOK);
+#ifdef CTOK_VEX
+    if (ctok_vex_file_exists(pp)) {
+#else
     if (access(pp, F_OK) == 0) {
+#endif
         snprintf(err, errlen, "pool already exists at %s", pp);
         free(pp);
         return -1;

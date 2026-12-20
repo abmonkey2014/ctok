@@ -3,6 +3,15 @@
 #define JSON_H
 #include <stddef.h>
 
+// Bare-metal Arm (VEX IQ 2nd gen / VEXcode, arm-none-eabi) auto-config:
+// no POSIX, no curl/OpenSSL. Host VEX build passes these on the command line.
+#if !defined(CTOK_VEX) && (defined(__arm__) || defined(__thumb__)) && \
+    !defined(__linux__) && !defined(__APPLE__) && !defined(_WIN32)
+#define CTOK_VEX 1
+#define CTOK_VEX_DEVICE 1
+#define CTOK_MIN_CRYPTO 1
+#endif
+
 typedef enum { J_NULL, J_BOOL, J_NUM, J_STR, J_ARR, J_OBJ } JType;
 
 typedef struct JVal JVal;

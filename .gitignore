@@ -1,4 +1,6 @@
 ctok
+ctok-vex
+build-vex/
 *.o
 *.so
 flashwatch

@@ -4,6 +4,13 @@
 #ifndef CTOK_CRYPTO_MIN_H
 #define CTOK_CRYPTO_MIN_H
 
+#if !defined(CTOK_VEX) && (defined(__arm__) || defined(__thumb__)) && \
+    !defined(__linux__) && !defined(__APPLE__) && !defined(_WIN32)
+#define CTOK_VEX 1
+#define CTOK_VEX_DEVICE 1
+#define CTOK_MIN_CRYPTO 1
+#endif
+
 #include <stddef.h>
 #include <stdint.h>
 

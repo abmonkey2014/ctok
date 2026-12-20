@@ -5,8 +5,13 @@
 
 #define POOL_DIR_NAME ".claude-pool"
 #define POOL_TOK "pool.tok"
+#ifdef CTOK_VEX
+#define POOL_SALT "pool.salt"      // flat SD-card names (FAT32 root)
+#define POOL_KEY "pool.key"
+#else
 #define POOL_SALT ".salt"
 #define POOL_KEY ".key"          // cached derived key (b64), 0600
+#endif
 #define POOL_PROFILE "profile"   // CLAUDE_CONFIG_DIR for the wrapped claude
 #define POOL_PORT 8317
 

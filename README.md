@@ -80,3 +80,11 @@ To cut a new release:
 ```sh
 ./release.sh v0.1.0
 ```
+
+## VEX IQ (2nd gen) offline port
+
+Branch `vex-iq-v2` adds a dependency-free, offline build of the core for the
+VEX IQ (2nd gen) Brain: CTK1 decrypt/import, `list`, `routes`, `status` and
+local `refresh` work, while network commands fail cleanly with
+`no network access on VEX IQ brain`. See [VEX.md](VEX.md); host build is
+`make TARGET=vex`.
