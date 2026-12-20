@@ -1020,7 +1020,7 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, '127.0.0.1', async () => {
+server.listen(PORT, process.env.FB_SHIM_HOST || '127.0.0.1', async () => {
   console.log(`[fb-shim] listening on 127.0.0.1:${PORT}`);
   try {
     await ensureDeviceKey();
