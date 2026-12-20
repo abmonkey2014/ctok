@@ -4,4 +4,6 @@ flashwatch
 .DS_Store
 toolkit/*.dylib
 toolkit/*.so
-freebuff-shim/
+freebuff-shim/config.json
+freebuff-shim/device-key.json
+freebuff-shim/*.log
