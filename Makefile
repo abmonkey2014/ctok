@@ -38,6 +38,11 @@ CC = clang
 CFLAGS = -O2 -Wall -Wextra -std=gnu11 -D_DARWIN_C_SOURCE -fPIC
 CPPFLAGS = -I/opt/homebrew/include -I.
 LDFLAGS = -L/opt/homebrew/lib -lcurl-impersonate -lpthread -lssl -lcrypto -Wl,-rpath,/opt/homebrew/lib
+OPENSSL_PREFIX := $(firstword $(wildcard /opt/homebrew/opt/openssl@3 /usr/local/opt/openssl@3))
+ifneq ($(OPENSSL_PREFIX),)
+CPPFLAGS += -I$(OPENSSL_PREFIX)/include
+LDFLAGS += -L$(OPENSSL_PREFIX)/lib -Wl,-rpath,$(OPENSSL_PREFIX)/lib
+endif
 SHLIB_EXT = dylib
 SHLIB_FLAGS = -dynamiclib -Wl,-install_name,@rpath/$(notdir $@)
 EXE_FLAGS =
