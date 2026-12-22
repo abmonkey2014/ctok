@@ -12,3 +12,10 @@ autoupdate.log
 deps/
 deps-*/
 dist/
+CtOk.app/
+macos/libctok_gui.dylib
+macos/*.swiftmodule
+macos/*.swiftdoc
+macos/*.swiftsourceinfo
+macos/*.abi.json
+macos/*.o

@@ -254,8 +254,19 @@ static int image_path_ok(const char *p) {
         snprintf(pref, sizeof pref, "%s/.ctok/", home);
         if (!strncmp(p, pref, strlen(pref))) return 1;
     }
-    // the main executable itself and its repo dir
+    // the main executable itself, its own directory (app bundles keep
+    // their dylibs next to the exe), and its repo dir
     if (g_exepath[0] && !strncmp(p, g_exepath, strlen(g_exepath))) return 1;
+    if (g_exepath[0]) {
+        char dir[4096];
+        snprintf(dir, sizeof dir, "%s", g_exepath);
+        char *sl = strrchr(dir, '/');
+        if (sl) {
+            *sl = 0;
+            size_t dl = strlen(dir);
+            if (dl && !strncmp(p, dir, dl) && p[dl] == '/') return 1;
+        }
+    }
     return 0;
 }
 #endif // __APPLE__

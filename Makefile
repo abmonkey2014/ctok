@@ -69,6 +69,11 @@ endif
 OUT = src
 LIBS_DIR = libs
 
+# SwiftUI frontend (optional — needs swiftc from Xcode CLT)
+SWIFTC := $(shell command -v swiftc 2>/dev/null)
+GUI_LIB = macos/libctok_gui.dylib
+APP = CtOk.app
+
 CORE_OBJS = $(OUT)/json.o $(OUT)/tok.o $(OUT)/crypto_min.o $(OUT)/order.o $(OUT)/order_json.o \
             $(OUT)/pool.o $(OUT)/acct.o $(OUT)/prov.o $(OUT)/guard.o
 TAGGED_OBJS = $(OUT)/tagged.o
@@ -162,6 +167,7 @@ install: ctok $(PROV_LIBS)
 	rm -f $(HOME)/.claude-pool/bin/ctok $(HOME)/.claude-pool/bin/libctok_*.$(SHLIB_EXT)
 	cp ctok $(LIBS) $(HOME)/.claude-pool/bin/
 	cp $(PROV_LIBS) $(HOME)/.claude-pool/bin/libs/
+	if [ -f $(GUI_LIB) ]; then cp $(GUI_LIB) $(HOME)/.claude-pool/bin/; fi
 ifneq ($(TARGET),android)
 ifeq ($(UNAME),Linux)
 	cp deps/lib/libcurl-impersonate* $(HOME)/.claude-pool/bin/
@@ -174,4 +180,29 @@ endif
 calm: CFLAGS += -DCTOK_CALM
 calm: clean ctok
 
-.PHONY: clean install calm runtime-libs
+# SwiftUI frontend dylib — dlopen'd by `ctok gui`; only built on demand
+gui: $(GUI_LIB)
+
+$(GUI_LIB): macos/CtOkGUI.swift
+	@if [ -z "$(SWIFTC)" ]; then echo "swiftc not found — install Xcode CLT (xcode-select --install)"; exit 1; fi
+	$(SWIFTC) -O -emit-library -emit-module -module-name CtOkGUI \
+	  -o $@ macos/CtOkGUI.swift \
+	  -Xlinker -install_name -Xlinker @rpath/libctok_gui.dylib
+
+# CtOk.app — self-contained macOS app: launcher execs `ctok gui`, which
+# loads the bundled libctok_gui.dylib. All dylibs sit under Contents/MacOS
+# so the guard's image audit accepts them wherever the app is installed.
+app: ctok $(PROV_LIBS) $(GUI_LIB)
+	rm -rf $(APP)
+	mkdir -p $(APP)/Contents/MacOS/src $(APP)/Contents/MacOS/libs
+	cp ctok $(APP)/Contents/MacOS/ctok
+	cp $(GUI_LIB) $(APP)/Contents/MacOS/
+	cp $(OUT)/libctok_httpserv.$(SHLIB_EXT) $(OUT)/libctok_core.$(SHLIB_EXT) \
+	   $(OUT)/libctok_tagged.$(SHLIB_EXT) $(OUT)/libctok_proxy.$(SHLIB_EXT) \
+	   $(APP)/Contents/MacOS/src/
+	cp $(PROV_LIBS) $(APP)/Contents/MacOS/libs/
+	$(CC) -O2 -o $(APP)/Contents/MacOS/ctok-gui macos/app_launcher.c
+	cp macos/Info.plist $(APP)/Contents/Info.plist
+	@echo "built $(APP) — run: open $(APP)"
+
+.PHONY: clean install calm runtime-libs gui app

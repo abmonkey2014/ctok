@@ -33,6 +33,7 @@ int cmd_mcp(int argc, char **argv);
 #include <stdint.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
+#include <dlfcn.h>
 #endif
 #include <time.h>
 
@@ -52,6 +53,13 @@ static int self_path(char *buf, size_t n) {
 #endif
 }
 
+// passphrase from env (for GUI/agents) or interactive prompt
+static char *pass_env_or_prompt(const char *env, const char *prompt) {
+    const char *e = getenv(env);
+    if (e && *e) return strdup(e);
+    return prompt_pass(prompt);
+}
+
 static int ensure_unlocked(void) {
     if (pool_is_unlocked()) return 0;
     char *pp = pool_file(POOL_TOK);
@@ -61,7 +69,7 @@ static int ensure_unlocked(void) {
         fprintf(stderr, "No pool yet. Run: ctok onboard (guided) or ctok import <file.tok>\n");
         return -1;
     }
-    char *pass = prompt_pass("Pool passphrase: ");
+    char *pass = pass_env_or_prompt("CTOK_POOL_PASS", "Pool passphrase: ");
     if (!pass) { fprintf(stderr, "cancelled\n"); return -1; }
     char err[256];
     int rc = pool_unlock(pass, err, sizeof err);
@@ -149,7 +157,7 @@ static void restart_proxy(void) {
 
 static int cmd_import(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: ctok import <file.tok>\n"); return 2; }
-    char *pass = prompt_pass("Token file password: ");
+    char *pass = pass_env_or_prompt("CTOK_IMPORT_PASS", "Token file password: ");
     if (!pass) { fprintf(stderr, "cancelled\n"); return 1; }
     char err[512];
     int rc = pool_import(argv[1], pass, err, sizeof err);
@@ -511,14 +519,67 @@ static int cmd_remove(int argc, char **argv) {
 
 static int cmd_unlock(int argc, char **argv) {
     (void)argc; (void)argv;
-    char *pass = prompt_pass("Pool passphrase: ");
+    char *pass = pass_env_or_prompt("CTOK_POOL_PASS", "Pool passphrase: ");
     if (!pass) { fprintf(stderr, "cancelled\n"); return 1; }
     char err[256];
-    int rc = pool_unlock(pass, err, sizeof err);
+    // no pool.tok yet + passphrase supplied (e.g. from the GUI) → create one
+    char *pp = pool_file(POOL_TOK);
+    int have = access(pp, R_OK) == 0;
+    free(pp);
+    int rc = have ? pool_unlock(pass, err, sizeof err)
+                  : pool_create(pass, err, sizeof err);
     memset(pass, 0, strlen(pass)); free(pass);
     if (rc) { fprintf(stderr, "%s\n", err); return 1; }
-    printf("Unlocked.\n");
+    printf(have ? "Unlocked.\n" : "Pool created.\n");
     return 0;
+}
+
+// `ctok gui` — load the SwiftUI frontend dylib and hand over the process.
+// The GUI only ever appears via this explicit subcommand (or the .app,
+// whose launcher execs `ctok gui`); normal CLI use never shows it.
+static int cmd_gui(int argc, char **argv) {
+    (void)argc; (void)argv;
+    char self[4096];
+    self_path(self, sizeof self);
+    char dir[4096];
+    snprintf(dir, sizeof dir, "%s", self);
+    char *sl = strrchr(dir, '/');
+    if (sl) *sl = 0;
+
+    char cand[4200];
+    const char *env = getenv("CTOK_GUI_LIB");
+    const char *home = getenv("HOME");
+    char *owned[4] = {0};
+    const char *paths[8];
+    int np = 0;
+    if (env && *env) paths[np++] = env;
+    snprintf(cand, sizeof cand, "%s/libctok_gui.dylib", dir);
+    owned[np] = strdup(cand); paths[np++] = owned[np - 1];
+    if (home) {
+        snprintf(cand, sizeof cand, "%s/.claude-pool/bin/libctok_gui.dylib", home);
+        owned[np] = strdup(cand); paths[np++] = owned[np - 1];
+    }
+    paths[np++] = "./macos/libctok_gui.dylib";
+    paths[np++] = "./libctok_gui.dylib";
+    paths[np] = NULL;
+
+    void *h = NULL;
+    for (int i = 0; paths[i] && !h; i++) {
+        if (access(paths[i], R_OK) != 0) continue;
+        h = dlopen(paths[i], RTLD_NOW | RTLD_LOCAL);
+        if (!h) fprintf(stderr, "ctok gui: dlopen %s failed: %s\n", paths[i], dlerror());
+    }
+    for (int i = 0; i < 4; i++) free(owned[i]);
+    if (!h) {
+        fprintf(stderr, "ctok gui: libctok_gui.dylib not found — build it with `make gui`\n");
+        return 1;
+    }
+    int (*gui_main)(void) = (int (*)(void))dlsym(h, "ctok_gui_main");
+    if (!gui_main) {
+        fprintf(stderr, "ctok gui: libctok_gui.dylib has no ctok_gui_main entry point\n");
+        return 1;
+    }
+    return gui_main();
 }
 
 static int cmd_lock(int argc, char **argv) {
@@ -1684,6 +1745,7 @@ int main(int argc, char **argv) {
             "    ctok models <idx|id>             refresh + list models for one account\n"
             "    ctok routes [model...]           show provider order from order.json\n"
             "    ctok unlock|lock                 manage key cache\n"
+            "    ctok gui                          open the macOS app interface\n"
             "    ctok serve [--port N] [--daemon] [--fast]\n"
             "                                     run local proxy\n"
             "    ctok onboard                     guided setup: API keys + platforms\n"
@@ -1727,6 +1789,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "models")) return cmd_models(argc - 1, argv + 1);
     if (!strcmp(cmd, "routes")) return cmd_routes(argc - 1, argv + 1);
     if (!strcmp(cmd, "unlock")) return cmd_unlock(argc - 1, argv + 1);
+    if (!strcmp(cmd, "gui")) return cmd_gui(argc - 1, argv + 1);
     if (!strcmp(cmd, "lock")) return cmd_lock(argc - 1, argv + 1);
     if (!strcmp(cmd, "serve")) return cmd_serve(argc, argv);
     if (!strcmp(cmd, "setup")) return cmd_setup(argc - 1, argv + 1);
