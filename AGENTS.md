@@ -52,8 +52,31 @@ cd ~/.ctok
 make                              # produces ./ctok + src/libctok_*.dylib + libs/libctok_prov_*.dylib
 make calm                         # debug build: compiles out guard protections (-DCTOK_CALM)
 make install                      # deploys to ~/.claude-pool/bin/
+make gui                          # builds macos/libctok_gui.dylib (needs swiftc/Xcode CLT)
+make app                          # assembles CtOk.app (self-contained GUI bundle)
 ./ctok refresh                    # reset account state + restart proxy
 ```
+
+## macOS app / GUI
+
+`ctok gui` dlopens `libctok_gui.dylib` (SwiftUI, `macos/CtOkGUI.swift`,
+built via `swiftc -emit-library`) and runs the app interface — it is the
+only path that shows a GUI; plain CLI commands never load it. `make app`
+produces `CtOk.app`: `Contents/MacOS/ctok-gui` (tiny launcher, named so
+to avoid the case-insensitive `ctok` collision) execs `ctok gui`, with
+`ctok` + all libctok dylibs under `Contents/MacOS/{,src,libs}` so the
+guard image audit accepts them wherever the app lives. `make install`
+copies `libctok_gui.dylib` into `~/.claude-pool/bin/` when built.
+
+Non-interactive secrets for agents/GUI: `CTOK_POOL_PASS` supplies the
+pool passphrase to `unlock` (creates pool.tok if missing) and
+`ensure_unlocked`; `CTOK_IMPORT_PASS` supplies the .tok password to
+`import`. The GUI stores the passphrase in the login Keychain
+(service `com.ctok.pool`) only on opt-in. Provisioning (Setup tab)
+runs brew deps → bun shim symlink → repo pull/clone → make →
+make install → LaunchAgents (embedded `@@HOME@@` plist templates) →
+proxy start; freebuff `config.json`/`device-key.json` are flagged as
+manual since they can't be invented.
 
 ## GitHub & Releases
 
@@ -84,6 +107,7 @@ Requires curl-impersonate: `brew install curl-impersonate` (headers in
 | `ctok setup` | Install claude wrapper + profile; offers to replace `claude` on PATH |
 | `ctok uninstall` | Restore real `claude` binary, remove wrapper |
 | `ctok status` | Pool + proxy health |
+| `ctok gui` | Open the macOS GUI (dlopens libctok_gui.dylib; see "macOS app / GUI") |
 | `ctok mcp [--port N] [--http] [--toolbridge f]` | MCP server. When `DISPLAY` is set and xdotool+scrot/import exist, also exposes `desktop_*` tools (screenshot→MCP image+PNG path, click/move/type/key/scroll/active_window) for driving a virtual XFCE desktop. Used on the server for Unity/GUI agent work. | MCP server. stdio mode exposes `subagent_inf` — forwards prompts through the proxy's `gemini-web:` route (raw text mode), effectively unlimited requests; tools/call runs on threads so parallel calls work. `--http` serves the same dispatch over a minimal HTTP/1.1 JSON-RPC endpoint (for agy's http-only MCP support; prints `ctok-mcp-http <port>` banner). `--toolbridge <file>` swaps `tools/list` to the client's Anthropic `tools` array (input_schema→inputSchema) and executes `tools/call` locally via `toolbridge.c` (Read/Write/Edit/MultiEdit/Bash/Glob/Grep/LS/WebFetch/TodoWrite). |
 
 ## Architecture
